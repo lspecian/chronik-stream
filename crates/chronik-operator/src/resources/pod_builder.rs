@@ -687,6 +687,21 @@ pub fn build_cluster_node_pod(
     let tls = kafka_tls_parts(spec.tls.as_ref(), spec.pod_security_context.as_ref());
     env_vars.extend(tls.env.iter().cloned());
 
+    // The Unified API port the node Services expose (`spec.unified_api_port`).
+    // Without it a cluster broker binds `6091 + node_id` (6092, 6093, 6094 —
+    // so several nodes can share one host) and its peers address each other
+    // there, but each node's Service forwards only 6092: every cross-node
+    // `/_search`, `/_sql` and `/_vector` request failed, and each node answered
+    // with its own partitions after waiting for peers that never replied.
+    // Clusters that set it themselves keep their pod spec unchanged.
+    if !spec.env.iter().any(|e| e.name == "CHRONIK_UNIFIED_API_PORT") {
+        env_vars.push(EnvVar {
+            name: "CHRONIK_UNIFIED_API_PORT".into(),
+            value: Some(spec.unified_api_port.to_string()),
+            ..Default::default()
+        });
+    }
+
     // User-defined env vars
     for user_env in &spec.env {
         if let Some(ref val) = user_env.value {
@@ -1239,6 +1254,35 @@ mod tests {
                 .claim_name,
             "test-data"
         );
+    }
+
+    /// A cluster node binds the Unified API port its Service exposes; a spec
+    /// that sets it itself keeps exactly one entry (and its pod spec).
+    #[test]
+    fn cluster_nodes_bind_the_unified_api_port_their_service_exposes() {
+        use crate::crds::cluster::ChronikClusterSpec;
+        let owner = test_owner_ref();
+        let api_port = |pod: &Pod| -> Vec<String> {
+            pod.spec.as_ref().unwrap().containers[0]
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|e| e.name == "CHRONIK_UNIFIED_API_PORT")
+                .map(|e| e.value.clone().unwrap_or_default())
+                .collect()
+        };
+
+        let spec: ChronikClusterSpec = serde_json::from_str("{}").unwrap();
+        for node in 1..=3 {
+            let pod = build_cluster_node_pod("c", "ns", node, &spec, owner.clone(), None);
+            assert_eq!(api_port(&pod), vec![spec.unified_api_port.to_string()], "node {node}");
+        }
+
+        let set: ChronikClusterSpec =
+            serde_json::from_str(r#"{"env":[{"name":"CHRONIK_UNIFIED_API_PORT","value":"6092"}]}"#).unwrap();
+        let pod = build_cluster_node_pod("c", "ns", 2, &set, owner, None);
+        assert_eq!(api_port(&pod), vec!["6092".to_string()]);
     }
 
     #[test]
