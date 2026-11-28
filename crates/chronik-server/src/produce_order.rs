@@ -33,20 +33,23 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{oneshot, Notify};
 
+/// Wakes one queued ticket when it reaches the front of a partition queue.
+type TurnSignal = Arc<Notify>;
+
 type PartitionKey = (String, i32);
 
 /// The ordering state of one connection's Produce requests.
 #[derive(Default)]
 pub struct ProduceOrder {
     state: Mutex<OrderState>,
-    turn_passed: Notify,
 }
 
 #[derive(Default)]
 struct OrderState {
     next_ticket: u64,
-    /// Tickets waiting to enter each partition's append lock, oldest first.
-    queues: HashMap<PartitionKey, VecDeque<u64>>,
+    /// Tickets waiting to enter each partition's append lock, oldest first,
+    /// each with the signal that wakes it when it reaches the front.
+    queues: HashMap<PartitionKey, VecDeque<(u64, TurnSignal)>>,
     /// Completes when the previous ticket holds its concurrency permit.
     previous_permit: Option<oneshot::Receiver<()>>,
 }
@@ -63,8 +66,11 @@ impl ProduceOrder {
         let id = state.next_ticket;
         state.next_ticket += 1;
         let pending: HashSet<PartitionKey> = partitions.into_iter().collect();
+        let mut signals = HashMap::with_capacity(pending.len());
         for key in &pending {
-            state.queues.entry(key.clone()).or_default().push_back(id);
+            let signal = TurnSignal::default();
+            state.queues.entry(key.clone()).or_default().push_back((id, Arc::clone(&signal)));
+            signals.insert(key.clone(), signal);
         }
         let (permit_taken, next) = oneshot::channel();
         let previous_permit = state.previous_permit.replace(next);
@@ -72,6 +78,7 @@ impl ProduceOrder {
             order: Arc::clone(self),
             id,
             pending: Mutex::new(pending),
+            signals,
             previous_permit: Mutex::new(previous_permit),
             permit_taken: Mutex::new(Some(permit_taken)),
         }
@@ -79,21 +86,40 @@ impl ProduceOrder {
 
     fn is_front(&self, key: &PartitionKey, id: u64) -> bool {
         let state = self.state.lock().unwrap();
-        state.queues.get(key).and_then(|q| q.front()) == Some(&id)
+        state.queues.get(key).and_then(|q| q.front()).map(|(front, _)| *front) == Some(id)
     }
 
+    /// Take `id` off the partition's queue and, if it was at the front, wake
+    /// only the ticket that is now at the front.
+    ///
+    /// Waking every waiting request of the connection on each pass (one shared
+    /// `Notify`, `notify_waiters`) made a pass cost O(waiters), all of them
+    /// taking this mutex to find they were not next: with 1024 producers
+    /// multiplexed over a few connections, acks=1 on a 3-node cluster over
+    /// 1 GbE fell from ~90,000 to ~1,700 msg/s (p99 ~2 s), the brokers busy on
+    /// about one core. The queue deepened as service slowed, which slowed it
+    /// more; on loopback it drained before that happened, so local benchmarks
+    /// never showed it.
     fn remove(&self, key: &PartitionKey, id: u64) {
         let mut state = self.state.lock().unwrap();
+        let mut next = None;
         if let Some(queue) = state.queues.get_mut(key) {
-            if let Some(i) = queue.iter().position(|t| *t == id) {
+            if let Some(i) = queue.iter().position(|(t, _)| *t == id) {
                 queue.remove(i);
+                if i == 0 {
+                    next = queue.front().map(|(_, signal)| Arc::clone(signal));
+                }
             }
             if queue.is_empty() {
                 state.queues.remove(key);
             }
         }
         drop(state);
-        self.turn_passed.notify_waiters();
+        if let Some(signal) = next {
+            // Stores a permit if the ticket is not waiting yet, so the wake is
+            // never lost.
+            signal.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -114,6 +140,8 @@ pub struct ProduceTicket {
     id: u64,
     /// Partitions whose turn this request has not passed yet.
     pending: Mutex<HashSet<PartitionKey>>,
+    /// This request's wake-up per partition, rung when it reaches the front.
+    signals: HashMap<PartitionKey, TurnSignal>,
     previous_permit: Mutex<Option<oneshot::Receiver<()>>>,
     permit_taken: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -194,16 +222,14 @@ impl PartitionTurn {
     /// turn on this partition.
     pub async fn wait(&self) {
         let order = &self.ticket.order;
-        loop {
-            let passed = order.turn_passed.notified();
-            tokio::pin!(passed);
-            // Register before checking, so a pass between the check and the
-            // await is not missed.
-            passed.as_mut().enable();
-            if order.is_front(&self.key, self.ticket.id) {
-                return;
-            }
-            passed.await;
+        let Some(signal) = self.ticket.signals.get(&self.key) else {
+            return;
+        };
+        // A pass that lands between the check and the await stored a permit
+        // in `signal` (`notify_one`), so it is not missed; a stale permit only
+        // costs one more check.
+        while !order.is_front(&self.key, self.ticket.id) {
+            signal.notified().await;
         }
     }
 }

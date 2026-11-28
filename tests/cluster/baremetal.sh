@@ -22,7 +22,10 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$ROOT/target/release/chronik-server"
 BENCH="$ROOT/target/release/chronik-bench"
-REMOTE=/home/ubuntu/chronik-baremetal
+# Where the brokers keep their binary, config and data on each node. Since
+# 2026-11-28 the Dells run Chronik from their NVMe (/nvme); the default stays
+# on the root disk for machines without one.
+REMOTE="${BAREMETAL_REMOTE:-/home/ubuntu/chronik-baremetal}"
 
 NODES=("${BAREMETAL_NODES:-192.168.1.31 192.168.1.32 192.168.1.33}")
 read -r -a HOSTS <<< "${NODES[0]}"
@@ -109,8 +112,12 @@ up() {
     # the broker is still in the ssh session's process group and dies when the
     # session closes — intermittently, so some hosts come up and others silently
     # do not, and the cluster then waits forever for a quorum that will not form.
-    sshq "$host" "rm -rf $REMOTE/data && mkdir -p $REMOTE/data && \
-      cd $REMOTE && RUST_LOG=warn CHRONIK_UNIFIED_API_PORT=6092 \
+    # The `&` must apply to the broker alone, whose output is all redirected:
+    # after `a && b && c &` the whole list runs in a background subshell whose
+    # stdout is the ssh session, which then stays open until `sshq` times out
+    # (120 s per host).
+    sshq "$host" "rm -rf $REMOTE/data && mkdir -p $REMOTE/data && cd $REMOTE || exit 1; \
+      RUST_LOG=warn CHRONIK_UNIFIED_API_PORT=6092 \
       setsid nohup ./chronik-server start --config $REMOTE/node.toml \
       > $REMOTE/node.log 2>&1 < /dev/null & echo started"
   done
