@@ -694,7 +694,11 @@ pub fn build_cluster_node_pod(
     // `/_search`, `/_sql` and `/_vector` request failed, and each node answered
     // with its own partitions after waiting for peers that never replied.
     // Clusters that set it themselves keep their pod spec unchanged.
-    if !spec.env.iter().any(|e| e.name == "CHRONIK_UNIFIED_API_PORT") {
+    if !spec
+        .env
+        .iter()
+        .any(|e| e.name == "CHRONIK_UNIFIED_API_PORT")
+    {
         env_vars.push(EnvVar {
             name: "CHRONIK_UNIFIED_API_PORT".into(),
             value: Some(spec.unified_api_port.to_string()),
@@ -1276,11 +1280,16 @@ mod tests {
         let spec: ChronikClusterSpec = serde_json::from_str("{}").unwrap();
         for node in 1..=3 {
             let pod = build_cluster_node_pod("c", "ns", node, &spec, owner.clone(), None);
-            assert_eq!(api_port(&pod), vec![spec.unified_api_port.to_string()], "node {node}");
+            assert_eq!(
+                api_port(&pod),
+                vec![spec.unified_api_port.to_string()],
+                "node {node}"
+            );
         }
 
         let set: ChronikClusterSpec =
-            serde_json::from_str(r#"{"env":[{"name":"CHRONIK_UNIFIED_API_PORT","value":"6092"}]}"#).unwrap();
+            serde_json::from_str(r#"{"env":[{"name":"CHRONIK_UNIFIED_API_PORT","value":"6092"}]}"#)
+                .unwrap();
         let pod = build_cluster_node_pod("c", "ns", 2, &set, owner, None);
         assert_eq!(api_port(&pod), vec!["6092".to_string()]);
     }
