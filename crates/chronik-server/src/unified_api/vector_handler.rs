@@ -911,67 +911,31 @@ pub async fn hybrid_search(
 
     let vector_results_count = vector_results.len();
 
-    // Step 2: Text search via Tantivy (BM25)
-    // VO-4.8: Wire real Tantivy results into hybrid RRF fusion
+    // Step 2: Text search (BM25), through the same search `/{topic}/_search`
+    // runs: hot index and archives (see `search_handler::text_hits`). It read
+    // only the hot index and the index layouts from before v2.20, so once
+    // records were archived the text side found nothing and hybrid silently
+    // ranked by vector alone. A peer answering a forwarded hybrid request
+    // searches what it holds; otherwise the whole cluster is searched, so a
+    // node that answers alone does not miss partitions it does not hold.
     let text_results: Vec<(i32, i64, Option<String>)> = {
         #[cfg(feature = "search")]
         {
-            let mut results = Vec::new();
-            if let Some(ref search_api) = state.search_api {
-                // Search in-memory indices
-                if let Some(index_state) = search_api.indices.get(&topic) {
-                    match search_tantivy_for_hybrid(&topic, &index_state, &request.query, search_k) {
-                        Ok(hits) => results.extend(hits),
-                        Err(e) => {
-                            debug!(topic = %topic, error = %e, "In-memory text search failed in hybrid");
-                        }
-                    }
+            let scope = if super::query_router::is_forwarded_request(&headers) {
+                super::search_handler::TextScope::Local(None)
+            } else {
+                super::search_handler::TextScope::Cluster
+            };
+            match super::search_handler::text_hits(&state, &topic, &request.query, search_k, scope).await {
+                Ok(hits) => hits
+                    .into_iter()
+                    .map(|h| (h.partition, h.offset, (!h.value.is_empty()).then_some(h.value)))
+                    .collect(),
+                Err(e) => {
+                    debug!(topic = %topic, error = %e, "Text search failed in hybrid");
+                    Vec::new()
                 }
-                // Search WAL-created indices on disk
-                if let Some(base_path) = search_api.get_index_base_path() {
-                    match search_wal_tantivy_for_hybrid(base_path, &topic, &request.query, search_k) {
-                        Ok(hits) => results.extend(hits),
-                        Err(e) => {
-                            debug!(topic = %topic, error = %e, "WAL text search failed in hybrid");
-                        }
-                    }
-                    // Also check real-time indices at sibling directory
-                    let realtime_path = base_path.replace("tantivy_indexes", "index");
-                    match search_wal_tantivy_for_hybrid(&realtime_path, &topic, &request.query, search_k) {
-                        Ok(hits) => results.extend(hits),
-                        Err(e) => {
-                            debug!(topic = %topic, error = %e, "Real-time text search failed in hybrid");
-                        }
-                    }
-                }
-                // HP-2 follow-up C: include hot text index hits so NRT
-                // documents participate in RRF fusion alongside the BM25 side.
-                if let Some(ref api) = state.search_api {
-                    if let Some(ref hot_text) = api.hot_text_index {
-                        if let Ok(hot_hits) = hot_text
-                            .search_topic(&topic, &request.query, search_k)
-                            .await
-                        {
-                            // Prepend so the earliest ranks go to hot — matches
-                            // the "hot wins on conflict" policy from /_search.
-                            let mut prefixed: Vec<(i32, i64, Option<String>)> = hot_hits
-                                .into_iter()
-                                .map(|h| (h.partition, h.offset, Some(h.value)))
-                                .collect();
-                            prefixed.append(&mut results);
-                            // dedup by (partition, offset) preserving first occurrence
-                            use std::collections::HashSet;
-                            let mut seen: HashSet<(i32, i64)> =
-                                HashSet::with_capacity(prefixed.len());
-                            prefixed.retain(|(p, o, _)| seen.insert((*p, *o)));
-                            results = prefixed;
-                        }
-                    }
-                }
-                // Sort by score (carried implicitly by insertion order from TopDocs) and deduplicate
-                results.truncate(search_k);
             }
-            results
         }
         #[cfg(not(feature = "search"))]
         {
@@ -1190,205 +1154,6 @@ async fn apply_hybrid_reranking(
 // ============================================================================
 // VO-4.8: Tantivy BM25 helpers for hybrid search
 // ============================================================================
-
-/// Search a Tantivy in-memory IndexState and return (partition, offset, text_preview) tuples.
-///
-/// Used by hybrid search to get BM25 text results for RRF fusion with vector results.
-#[cfg(feature = "search")]
-fn search_tantivy_for_hybrid(
-    _topic: &str,
-    state: &chronik_search::api::IndexState,
-    query_text: &str,
-    k: usize,
-) -> Result<Vec<(i32, i64, Option<String>)>, String> {
-    use tantivy::collector::TopDocs;
-    use tantivy::query::QueryParser;
-    use tantivy::schema::{FieldType, Value};
-
-    let searcher = state.reader.searcher();
-
-    let text_fields: Vec<_> = state.schema.fields()
-        .filter_map(|(field, entry)| {
-            match entry.field_type() {
-                FieldType::Str(_) | FieldType::JsonObject(_) => Some(field),
-                _ => None,
-            }
-        })
-        .collect();
-
-    if text_fields.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let query_parser = QueryParser::for_index(&state.index, text_fields);
-    let parsed_query = query_parser.parse_query(query_text)
-        .map_err(|e| format!("Query parse failed: {}", e))?;
-
-    let top_docs = searcher.search(&*parsed_query, &TopDocs::with_limit(k).order_by_score())
-        .map_err(|e| format!("Search failed: {}", e))?;
-
-    let mut results = Vec::new();
-    for (_score, doc_address) in &top_docs {
-        let doc: tantivy::TantivyDocument = match searcher.doc(*doc_address) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        let offset_field = state.schema.get_field("offset").ok()
-            .or_else(|| state.schema.get_field("_offset").ok());
-        let partition_field = state.schema.get_field("partition").ok()
-            .or_else(|| state.schema.get_field("_partition").ok());
-
-        let offset = offset_field
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-            .unwrap_or(results.len() as i64);
-        let partition = partition_field
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-
-        let preview = state.schema.get_field("_value").ok()
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            .or_else(|| {
-                state.schema.get_field("_json_content").ok()
-                    .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            })
-            .or_else(|| {
-                state.schema.get_field("_content").ok()
-                    .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            })
-            .map(|text| {
-                if text.len() > 300 { format!("{}...", &text[..300]) } else { text }
-            });
-
-        results.push((partition, offset, preview));
-    }
-
-    Ok(results)
-}
-
-/// Search WAL-created Tantivy indices on disk for a specific topic.
-///
-/// Returns (partition, offset, text_preview) tuples for hybrid RRF fusion.
-/// WAL indices are stored as `{base_path}/{topic}-{partition}/` directories.
-#[cfg(feature = "search")]
-fn search_wal_tantivy_for_hybrid(
-    base_path: &str,
-    topic: &str,
-    query_text: &str,
-    k: usize,
-) -> Result<Vec<(i32, i64, Option<String>)>, String> {
-    use std::path::Path;
-    use tantivy::collector::TopDocs;
-    use tantivy::query::QueryParser;
-    use tantivy::schema::{FieldType, Value};
-    use tantivy::Index;
-
-    let base = Path::new(base_path);
-    if !base.exists() {
-        return Ok(vec![]);
-    }
-
-    let entries = std::fs::read_dir(base)
-        .map_err(|e| format!("Failed to read index directory: {}", e))?;
-
-    let mut all_results = Vec::new();
-
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let dir_name = path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-
-        if !dir_name.starts_with(topic) {
-            continue;
-        }
-        let suffix = &dir_name[topic.len()..];
-        if !suffix.is_empty() && !suffix.starts_with('-') {
-            continue;
-        }
-
-        let index = match Index::open_in_dir(&path) {
-            Ok(idx) => idx,
-            Err(_) => continue,
-        };
-        chronik_storage::register_analyzer(&index);
-
-        let reader = match index.reader() {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let searcher = reader.searcher();
-        let schema = index.schema();
-
-        let text_fields: Vec<_> = schema.fields()
-            .filter_map(|(field, entry)| {
-                match entry.field_type() {
-                    FieldType::Str(_) | FieldType::JsonObject(_) => Some(field),
-                    _ => None,
-                }
-            })
-            .collect();
-
-        if text_fields.is_empty() {
-            continue;
-        }
-
-        let query_parser = QueryParser::for_index(&index, text_fields);
-        let parsed_query = match query_parser.parse_query(query_text) {
-            Ok(q) => q,
-            Err(_) => continue,
-        };
-
-        let top_docs = match searcher.search(&*parsed_query, &TopDocs::with_limit(k).order_by_score()) {
-            Ok(docs) => docs,
-            Err(_) => continue,
-        };
-
-        let dir_partition: i32 = suffix.strip_prefix('-')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(0);
-
-        for (_score, doc_address) in &top_docs {
-            let doc: tantivy::TantivyDocument = match searcher.doc(*doc_address) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            let offset_field = schema.get_field("offset").ok()
-                .or_else(|| schema.get_field("_offset").ok());
-
-            let offset = offset_field
-                .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-                .unwrap_or(all_results.len() as i64);
-
-            let preview = schema.get_field("_value").ok()
-                .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                .or_else(|| {
-                    schema.get_field("_json_content").ok()
-                        .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                })
-                .or_else(|| {
-                    schema.get_field("_content").ok()
-                        .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                })
-                .map(|text| {
-                    if text.len() > 300 { format!("{}...", &text[..300]) } else { text }
-                });
-
-            all_results.push((dir_partition, offset, preview));
-        }
-    }
-
-    Ok(all_results)
-}
 
 // ============================================================================
 // Vector Embedding Backfill (v2.3.1)

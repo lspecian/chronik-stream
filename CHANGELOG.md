@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`/_query` text mode and the text side of hybrid search could not find
+  archived records (since v2.20).** Both read only the hot index and the index
+  layouts from before v2.20 (in-memory REST indexes, `{topic}-{partition}`
+  directories), never the archive tier that holds almost every searchable
+  record. `/_query/capabilities` reported `text_search: false` for every topic
+  and a text query was refused (400, "No executable nodes"); hybrid search
+  found nothing on its text side and ranked by vector alone, saying
+  `text_results_count: 0`. Both now run the same search as
+  `/{topic}/_search` (hot index and archives, a `match` on the record's
+  value): `/_query` over the partitions each node leads (it merges the nodes'
+  answers), hybrid over the whole cluster. Capabilities now follow the
+  topic's configuration: `text_search` when it is searchable, `vector_search`
+  when vector search is enabled on it (it was reported for every topic as soon
+  as a vector manager existed). Found benchmarking on a 3-node cluster: 16.6M
+  records searchable through `/_search`, none through `/_query`. Test:
+  `tests/cluster/e2e/query_text_archived.sh` (60 archived records: 0 on
+  2.20.10 through `/_query` and hybrid, 60 now through every node).
+
 ## [2.20.10] - 2026-11-28
 
 ### Fixed

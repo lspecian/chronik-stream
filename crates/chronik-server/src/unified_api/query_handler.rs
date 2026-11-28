@@ -135,83 +135,53 @@ impl BackendAdapter for ServerBackendAdapter {
     ) -> Result<Vec<Candidate>, BackendError> {
         #[cfg(feature = "search")]
         {
-            let search_api = self.state.search_api.as_ref()
-                .ok_or_else(|| BackendError::NotAvailable("Text search not enabled".into()))?;
+            // `/_query` fans out and merges each node's answer, so each node
+            // searches the partitions it leads (a single node: all of them),
+            // through the same search `/{topic}/_search` runs — hot index and
+            // archives (see `text_hits`).
+            let partitions = match &self.state.query_router {
+                Some(router) if !router.all_peers().is_empty() => {
+                    router.refresh_partition_map(self.state.metadata_store.as_ref(), topic).await;
+                    router.led_partitions(topic).await.map(|led| {
+                        let mut led: Vec<i32> = led.into_iter().collect();
+                        led.sort_unstable();
+                        led
+                    })
+                }
+                _ => None,
+            };
+            let hits = super::search_handler::text_hits(
+                &self.state,
+                topic,
+                query,
+                k,
+                super::search_handler::TextScope::Local(partitions),
+            )
+            .await
+            .map_err(BackendError::NotAvailable)?;
 
-            // HP-Query: hot text hits first. Earlier rank assignment doesn't
-            // matter — we re-rank after the sort below. Hot wins on dedup.
-            let mut candidates: Vec<Candidate> = Vec::new();
-            if let Some(ref hot_idx) = search_api.hot_text_index {
-                match hot_idx.search_topic(topic, query, k).await {
-                    Ok(hits) => {
-                        for (rank, h) in hits.into_iter().enumerate() {
-                            let mut c = Candidate::new(
-                                topic.to_string(),
-                                h.partition,
-                                h.offset,
-                                QueryMode::Text,
-                                h.score as f64,
-                                rank,
-                            );
-                            if h.timestamp > 0 {
-                                c = c.with_timestamp(h.timestamp);
-                            }
-                            if !h.value.is_empty() {
-                                let cleaned = strip_system_fields(&h.value);
-                                c = c.with_text_preview(truncate_preview(
-                                    &cleaned,
-                                    PREVIEW_MAX_BYTES,
-                                ));
-                            }
-                            candidates.push(c);
-                        }
+            let candidates: Vec<Candidate> = hits
+                .into_iter()
+                .enumerate()
+                .map(|(rank, h)| {
+                    let mut c = Candidate::new(
+                        topic.to_string(),
+                        h.partition,
+                        h.offset,
+                        QueryMode::Text,
+                        h.score as f64,
+                        rank,
+                    );
+                    if h.timestamp > 0 {
+                        c = c.with_timestamp(h.timestamp);
                     }
-                    Err(e) => debug!(topic = %topic, error = %e, "Hot text search failed"),
-                }
-            }
-
-            // 1. Search in-memory indices (created via REST API)
-            if let Some(state) = search_api.indices.get(topic) {
-                match search_index_for_candidates(topic, &state, query, k) {
-                    Ok(hits) => candidates.extend(hits),
-                    Err(e) => warn!(topic = %topic, error = %e, "In-memory index search failed"),
-                }
-            }
-
-            // 2. Search WAL-created indices on disk (topic-specific directories)
-            if let Some(base_path) = search_api.get_index_base_path() {
-                // WAL indices are stored as {base_path}/{topic}-{partition}/
-                match search_wal_topic_for_candidates(base_path, topic, query, k) {
-                    Ok(hits) => candidates.extend(hits),
-                    Err(e) => debug!(topic = %topic, error = %e, "WAL index search returned no results"),
-                }
-
-                // Also check real-time indices at sibling directory
-                let realtime_path = base_path.replace("tantivy_indexes", "index");
-                match search_wal_topic_for_candidates(&realtime_path, topic, query, k) {
-                    Ok(hits) => candidates.extend(hits),
-                    Err(e) => debug!(topic = %topic, error = %e, "Real-time index search returned no results"),
-                }
-            }
-
-            // HP-Query: dedup by (partition, offset) preserving first occurrence.
-            // Because hot entries were pushed first, they win on conflict — the
-            // same "hot wins" semantics as /_search.
-            {
-                use std::collections::HashSet;
-                let mut seen: HashSet<(i32, i64)> = HashSet::with_capacity(candidates.len());
-                candidates.retain(|c| seen.insert((c.partition, c.offset)));
-            }
-
-            // Sort by score descending and truncate
-            candidates.sort_by(|a, b| b.raw_score.partial_cmp(&a.raw_score).unwrap_or(std::cmp::Ordering::Equal));
-            candidates.truncate(k);
-
-            // Reassign ranks after sort
-            for (i, c) in candidates.iter_mut().enumerate() {
-                c.rank = i;
-            }
-
+                    if !h.value.is_empty() {
+                        let cleaned = strip_system_fields(&h.value);
+                        c = c.with_text_preview(truncate_preview(&cleaned, PREVIEW_MAX_BYTES));
+                    }
+                    c
+                })
+                .collect();
             debug!(topic = %topic, results = candidates.len(), "Text search completed");
             Ok(candidates)
         }
@@ -462,306 +432,28 @@ impl BackendAdapter for ServerBackendAdapter {
 }
 
 
-/// Search a Tantivy IndexState and return Candidates.
-///
-/// Builds a query from the text using QueryParser, executes it, and extracts
-/// offset/partition/timestamp from stored fields to build Candidates.
-#[cfg(feature = "search")]
-fn search_index_for_candidates(
-    topic: &str,
-    state: &chronik_search::api::IndexState,
-    query_text: &str,
-    k: usize,
-) -> Result<Vec<Candidate>, BackendError> {
-    use tantivy::collector::TopDocs;
-    use tantivy::query::QueryParser;
-    use tantivy::schema::{FieldType, Value};
-
-    let searcher = state.reader.searcher();
-
-    // Find all searchable fields: text (Str) AND JSON object fields
-    // JSON object fields (like _json_content) store structured data that is tokenized
-    // and searchable across all paths within the JSON
-    let text_fields: Vec<_> = state.schema.fields()
-        .filter_map(|(field, entry)| {
-            match entry.field_type() {
-                FieldType::Str(_) | FieldType::JsonObject(_) => Some(field),
-                _ => None,
-            }
-        })
-        .collect();
-
-    if text_fields.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let query_parser = QueryParser::for_index(&state.index, text_fields);
-    let parsed_query = query_parser.parse_query(query_text)
-        .map_err(|e| BackendError::ExecutionFailed(format!("Query parse failed: {}", e)))?;
-
-    let top_docs = searcher.search(&*parsed_query, &TopDocs::with_limit(k).order_by_score())
-        .map_err(|e| BackendError::ExecutionFailed(format!("Search failed: {}", e)))?;
-
-    let mut candidates = Vec::new();
-    for (rank, (score, doc_address)) in top_docs.iter().enumerate() {
-        let doc: tantivy::TantivyDocument = searcher.doc(*doc_address)
-            .map_err(|e| BackendError::ExecutionFailed(format!("Doc retrieval failed: {}", e)))?;
-
-        // Extract offset and partition from stored fields
-        // Try both with and without underscore prefix (different index schemas)
-        let offset_field = state.schema.get_field("offset").ok()
-            .or_else(|| state.schema.get_field("_offset").ok());
-        let partition_field = state.schema.get_field("partition").ok()
-            .or_else(|| state.schema.get_field("_partition").ok());
-        let timestamp_field = state.schema.get_field("timestamp").ok()
-            .or_else(|| state.schema.get_field("_timestamp").ok());
-
-        let offset = offset_field
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-            .unwrap_or(rank as i64);
-
-        let partition = partition_field
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-
-        let mut candidate = Candidate::new(
-            topic.to_string(),
-            partition,
-            offset,
-            QueryMode::Text,
-            *score as f64,
-            rank,
-        );
-
-        if let Some(ts) = timestamp_field.and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64())) {
-            candidate = candidate.with_timestamp(ts);
-        }
-
-        // Extract text preview from stored content fields
-        let preview = state.schema.get_field("_value").ok()
-            .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            .or_else(|| {
-                state.schema.get_field("_json_content").ok()
-                    .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            })
-            .or_else(|| {
-                state.schema.get_field("_content").ok()
-                    .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-            });
-        if let Some(text) = preview {
-            // Strip system fields from JSON content for cleaner preview
-            let cleaned = strip_system_fields(&text);
-            let truncated = truncate_preview(&cleaned, PREVIEW_MAX_BYTES);
-            candidate = candidate.with_text_preview(truncated);
-        }
-
-        candidates.push(candidate);
-    }
-
-    Ok(candidates)
-}
-
-/// Search WAL-created Tantivy indices on disk for a specific topic.
-///
-/// WAL indices are stored as `{base_path}/{topic}-{partition}/` directories.
-/// This searches all partition indices for the given topic.
-#[cfg(feature = "search")]
-fn search_wal_topic_for_candidates(
-    base_path: &str,
-    topic: &str,
-    query_text: &str,
-    k: usize,
-) -> Result<Vec<Candidate>, BackendError> {
-    use std::path::Path;
-    use tantivy::collector::TopDocs;
-    use tantivy::query::QueryParser;
-    use tantivy::schema::{FieldType, Value};
-    use tantivy::Index;
-
-    let base = Path::new(base_path);
-    if !base.exists() {
-        return Ok(vec![]);
-    }
-
-    let entries = std::fs::read_dir(base)
-        .map_err(|e| BackendError::ExecutionFailed(format!("Failed to read index directory: {}", e)))?;
-
-    let mut all_candidates = Vec::new();
-
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| BackendError::ExecutionFailed(format!("Failed to read entry: {}", e)))?;
-        let path = entry.path();
-
-        if !path.is_dir() {
-            continue;
-        }
-
-        // Check if this directory matches the topic (format: "topic-partition" or just "topic")
-        let dir_name = path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-
-        if !dir_name.starts_with(topic) {
-            continue;
-        }
-        // Verify exact match: dir_name should be "topic" or "topic-N"
-        let suffix = &dir_name[topic.len()..];
-        if !suffix.is_empty() && !suffix.starts_with('-') {
-            continue;
-        }
-
-        // Try to open and search this index
-        let index = match Index::open_in_dir(&path) {
-            Ok(idx) => idx,
-            Err(_) => continue,
-        };
-        chronik_storage::register_analyzer(&index);
-
-        let reader = match index.reader() {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let searcher = reader.searcher();
-        let schema = index.schema();
-
-        let text_fields: Vec<_> = schema.fields()
-            .filter_map(|(field, entry)| {
-                match entry.field_type() {
-                    FieldType::Str(_) | FieldType::JsonObject(_) => Some(field),
-                    _ => None,
-                }
-            })
-            .collect();
-
-        if text_fields.is_empty() {
-            continue;
-        }
-
-        let query_parser = QueryParser::for_index(&index, text_fields);
-        let parsed_query = match query_parser.parse_query(query_text) {
-            Ok(q) => q,
-            Err(_) => continue,
-        };
-
-        let top_docs = match searcher.search(&*parsed_query, &TopDocs::with_limit(k).order_by_score()) {
-            Ok(docs) => docs,
-            Err(_) => continue,
-        };
-
-        // Extract partition from directory name
-        let dir_partition: i32 = suffix.strip_prefix('-')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(0);
-
-        for (rank, (score, doc_address)) in top_docs.iter().enumerate() {
-            let doc: tantivy::TantivyDocument = match searcher.doc(*doc_address) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            let offset_field = schema.get_field("offset").ok()
-                .or_else(|| schema.get_field("_offset").ok());
-            let timestamp_field = schema.get_field("timestamp").ok()
-                .or_else(|| schema.get_field("_timestamp").ok());
-
-            let offset = offset_field
-                .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64()))
-                .unwrap_or(rank as i64);
-
-            let mut candidate = Candidate::new(
-                topic.to_string(),
-                dir_partition,
-                offset,
-                QueryMode::Text,
-                *score as f64,
-                all_candidates.len() + rank,
-            );
-
-            if let Some(ts) = timestamp_field.and_then(|f| doc.get_all(f).next().and_then(|v| v.as_i64())) {
-                candidate = candidate.with_timestamp(ts);
-            }
-
-            // Extract text preview from stored content fields
-            let preview = schema.get_field("_value").ok()
-                .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                .or_else(|| {
-                    schema.get_field("_json_content").ok()
-                        .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                })
-                .or_else(|| {
-                    schema.get_field("_content").ok()
-                        .and_then(|f| doc.get_all(f).next().and_then(|v| v.as_str().map(|s| s.to_string())))
-                });
-            if let Some(text) = preview {
-                let cleaned = strip_system_fields(&text);
-                let truncated = truncate_preview(&cleaned, PREVIEW_MAX_BYTES);
-                candidate = candidate.with_text_preview(truncated);
-            }
-
-            all_candidates.push(candidate);
-        }
-    }
-
-    Ok(all_candidates)
-}
-
-/// Check if a specific topic has a Tantivy text search index available.
-#[cfg(feature = "search")]
-fn topic_has_text_index(search_api: &chronik_search::SearchApi, topic: &str) -> bool {
-    // Check in-memory indices
-    if search_api.indices.contains_key(topic) {
-        return true;
-    }
-    // Check WAL-created indices on disk
-    if let Some(base_path) = search_api.get_index_base_path() {
-        let base = std::path::Path::new(base_path);
-        if base.exists() {
-            if let Ok(entries) = std::fs::read_dir(base) {
-                for entry in entries.flatten() {
-                    let dir_name = entry.file_name();
-                    let dir_name = dir_name.to_string_lossy();
-                    if dir_name == topic || dir_name.starts_with(&format!("{}-", topic)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        // Also check real-time index directory
-        let realtime = base_path.replace("tantivy_indexes", "index");
-        let rt_base = std::path::Path::new(&realtime);
-        if rt_base.exists() {
-            if let Ok(entries) = std::fs::read_dir(rt_base) {
-                for entry in entries.flatten() {
-                    let dir_name = entry.file_name();
-                    let dir_name = dir_name.to_string_lossy();
-                    if dir_name == topic || dir_name.starts_with(&format!("{}-", topic)) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Detect per-topic capabilities from the actual server state.
-fn detect_topic_capabilities(
+async fn detect_topic_capabilities(
     state: &UnifiedApiState,
     topic: &str,
 ) -> TopicCapabilities {
+    // What the topic is configured for — the same rules the produce path and
+    // the indexer follow. These looked for index directories instead: text
+    // only for the layouts from before v2.20 (so every topic reported
+    // `text_search: false` and text queries were refused), vector for any
+    // topic as soon as a vector manager existed.
+    let config = state.metadata_store.get_topic(topic).await.ok().flatten().map(|t| t.config);
     let text_search = {
         #[cfg(feature = "search")]
         {
-            state.search_api.as_ref()
-                .map(|api| topic_has_text_index(api, topic))
-                .unwrap_or(false)
+            state.search_api.is_some() && config.as_ref().is_some_and(|c| c.is_searchable())
         }
         #[cfg(not(feature = "search"))]
         { false }
     };
 
-    let vector_search = state.vector_index_manager.is_some();
+    let vector_search =
+        state.vector_index_manager.is_some() && config.as_ref().is_some_and(|c| c.is_vector_enabled());
 
     let sql_query = if let Some(engine) = &state.query_engine {
         // SQL tables use sanitized names (e.g., "e2e-logs" → "e2e_logs")
@@ -890,7 +582,7 @@ async fn run_local_query(
     // Per-topic capability detection
     let mut capabilities = HashMap::new();
     for source in &request.sources {
-        let cap = detect_topic_capabilities(&state, &source.topic);
+        let cap = detect_topic_capabilities(&state, &source.topic).await;
         capabilities.insert(source.topic.clone(), cap);
     }
 
@@ -992,7 +684,7 @@ pub async fn handle_capabilities(
 
     let mut capabilities = Vec::new();
     for topic_meta in &topics {
-        let cap = detect_topic_capabilities(&state, &topic_meta.name);
+        let cap = detect_topic_capabilities(&state, &topic_meta.name).await;
         capabilities.push(cap);
     }
 

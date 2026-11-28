@@ -177,7 +177,27 @@ where
     F: std::future::Future<Output = chronik_search::handlers::SearchResult>,
 {
     use axum::response::IntoResponse;
+    match search_everywhere_merged(&state, path, request, local, what).await {
+        Ok(merged) => axum::Json(merged).into_response(),
+        Err(error_response) => error_response,
+    }
+}
 
+/// [`search_everywhere`], returning the merged answer instead of a response:
+/// for callers inside this API (`/_query` and hybrid text legs) that need the
+/// hits themselves.
+#[cfg(feature = "search")]
+#[allow(clippy::result_large_err)] // axum error response, built once per failed request
+async fn search_everywhere_merged<F>(
+    state: &SearchFanoutState,
+    path: String,
+    request: chronik_search::api::SearchRequest,
+    local: F,
+    what: &'static str,
+) -> Result<chronik_search::api::SearchResponse, axum::response::Response>
+where
+    F: std::future::Future<Output = chronik_search::handlers::SearchResult>,
+{
     let (from, size) = (request.from, request.size);
     let sort = chronik_search::sort::SortSpec::of(request.sort.as_deref());
     let shard = shard_request(&request);
@@ -201,9 +221,9 @@ where
             Ok(resp) => {
                 let mut merged = super::query_router::merge_search_responses(resp, Vec::new(), from, size, sort.as_ref());
                 finish_counts(&request, &mut merged, 0);
-                axum::Json(merged).into_response()
+                Ok(merged)
             }
-            Err(error_response) => error_response,
+            Err(error_response) => Err(error_response),
         };
     };
     let unanswered = fan_out.failures.len();
@@ -225,9 +245,9 @@ where
             // indistinguishable from one where that node held no match (issue #57).
             super::query_router::note_unanswered_peers(&mut merged, unanswered);
             finish_counts(&request, &mut merged, unanswered);
-            axum::Json(merged).into_response()
+            Ok(merged)
         }
-        Err(error_response) if fan_out.responses.is_empty() => error_response,
+        Err(error_response) if fan_out.responses.is_empty() => Err(error_response),
         Err(_) => {
             let mut merged = super::query_router::merge_search_responses(
                 empty_search_response(),
@@ -240,7 +260,7 @@ where
             // too — count it with the peers that did not reply.
             super::query_router::note_unanswered_peers(&mut merged, unanswered + 1);
             finish_counts(&request, &mut merged, unanswered + 1);
-            axum::Json(merged).into_response()
+            Ok(merged)
         }
     }
 }
@@ -334,3 +354,110 @@ async fn search_index_fanout(
     search_everywhere(state, format!("/{}/_search", index), request, local, "index _search").await
 }
 
+
+/// What a text leg of `/_query` or hybrid search reads.
+#[cfg(feature = "search")]
+pub(crate) enum TextScope {
+    /// Every node, merged — as `/{topic}/_search` answers.
+    Cluster,
+    /// This node only: the partitions given, or every partition it holds.
+    Local(Option<Vec<i32>>),
+}
+
+/// One record a text leg found.
+#[cfg(feature = "search")]
+#[derive(Debug, Clone)]
+pub(crate) struct TextHit {
+    pub partition: i32,
+    pub offset: i64,
+    pub score: f32,
+    pub timestamp: i64,
+    pub value: String,
+}
+
+/// Full-text hits for `query` over a topic's records: the hot index and the
+/// archives, through the same search `/{topic}/_search` runs (a `match` on the
+/// record's value).
+///
+/// `/_query` and hybrid search used to read only the hot index and the index
+/// layouts from before v2.20 (in-memory REST indexes and `{topic}-{partition}`
+/// directories), never the archive tier that holds almost every record since
+/// v2.20: once a record was archived and trimmed from the hot index, these
+/// endpoints could not find it, and `/_query` reported `text_search: false`
+/// for every topic and refused text queries outright.
+#[cfg(feature = "search")]
+pub(crate) async fn text_hits(
+    state: &super::UnifiedApiState,
+    topic: &str,
+    query: &str,
+    k: usize,
+    scope: TextScope,
+) -> Result<Vec<TextHit>, String> {
+    let api = state
+        .search_api
+        .clone()
+        .ok_or_else(|| "text search is not enabled".to_string())?;
+    let mut request: chronik_search::api::SearchRequest =
+        serde_json::from_value(serde_json::json!({ "query": { "match": { "value": query } }, "size": k }))
+            .map_err(|e| format!("building the text query: {e}"))?;
+
+    let response = match (scope, state.query_router.clone()) {
+        (TextScope::Cluster, Some(router)) if !router.all_peers().is_empty() => {
+            let fanout = SearchFanoutState {
+                search_api: api.clone(),
+                query_router: router.clone(),
+                metadata_store: state.metadata_store.clone(),
+            };
+            // As `search_index_fanout`: this node answers the partitions it
+            // leads, every peer its own, and the merge pages the result.
+            let mut local_request = shard_request(&request);
+            router.refresh_partition_map(state.metadata_store.as_ref(), topic).await;
+            local_request._chronik_partitions = router.led_partitions(topic).await.map(|led| {
+                let mut led: Vec<i32> = led.into_iter().collect();
+                led.sort_unstable();
+                led
+            });
+            let local_topic = topic.to_string();
+            let local = async move {
+                chronik_search::handlers::search_index(
+                    axum::extract::Path(local_topic),
+                    axum::extract::State(api),
+                    axum::Json(local_request),
+                )
+                .await
+            };
+            search_everywhere_merged(&fanout, format!("/{}/_search", topic), request, local, "text leg")
+                .await
+                .map_err(|_| format!("text search of {topic} failed"))?
+        }
+        (scope, _) => {
+            if let TextScope::Local(partitions) = scope {
+                request._chronik_partitions = partitions;
+            }
+            chronik_search::handlers::search_index(
+                axum::extract::Path(topic.to_string()),
+                axum::extract::State(api),
+                axum::Json(request),
+            )
+            .await
+            .map(|axum::Json(resp)| resp)
+            .map_err(|_| format!("text search of {topic} failed"))?
+        }
+    };
+
+    Ok(response
+        .hits
+        .hits
+        .into_iter()
+        .filter_map(|hit| {
+            let source = &hit._source;
+            Some(TextHit {
+                partition: source.get("partition")?.as_i64()? as i32,
+                offset: source.get("offset")?.as_i64()?,
+                score: hit._score.unwrap_or(0.0),
+                timestamp: source.get("timestamp").and_then(|t| t.as_i64()).unwrap_or(0),
+                value: source.get("value").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            })
+        })
+        .collect())
+}
