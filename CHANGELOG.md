@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Produce throughput collapsed under many concurrent requests on one
+  connection (since v2.17.0).** v2.17.0 made a connection's pipelined Produce
+  requests take offsets in the order they were sent: each waits for its turn
+  on a partition. Every turn that passed woke every waiting request of the
+  connection, and each took the same lock to find it was not next, so a pass
+  cost as much as the queue was long, and a slower queue grew longer. On the
+  3-node Dell cluster over 1 GbE, `chronik-bench` with 1024 producers (a few
+  connections) at `acks=1` fell from ~92,000 msg/s (the commit before) to
+  ~1,700 msg/s with p99 ~1.9 s, the brokers busy on about one core; at 64
+  producers it was unaffected. On one machine over loopback the queue drained
+  before it ran away, so local benchmarks never showed it. A pass now wakes
+  only the request that is next on that partition: 104,000–115,000 msg/s with
+  p99 ~30 ms at 1024 producers, 65,000 msg/s at 64 as before. Order is kept:
+  1M numbered records through kcat, 0 inversions at `acks=1` and `acks=all`
+  (`tests/cluster/e2e/produce_order.sh`).
+- `tests/cluster/baremetal.sh` waited 120 s per broker start (the background
+  start kept the ssh session open), and takes `BAREMETAL_REMOTE` for where the
+  brokers keep their data.
+
 ## [2.20.9] - 2026-11-28
 
 ### Fixed
