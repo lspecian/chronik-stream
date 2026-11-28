@@ -29,7 +29,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.20.9"
+version = "2.20.10"
 edition = "2021"
 authors = ["Chronik Stream Contributors"]
 license = "Apache-2.0"
