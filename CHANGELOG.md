@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/cluster/e2e/query_text_archived.sh` (60 archived records: 0 on
   2.20.10 through `/_query` and hybrid, 60 now through every node).
 
+- **Operator: a ChronikCluster that did not set `CHRONIK_UNIFIED_API_PORT`
+  could not search, query or vector-search across its nodes.** A cluster
+  broker binds the Unified API on `6091 + node_id` unless told otherwise (so
+  several nodes can share one host), and addresses its peers there; the
+  operator's node Services forward only `spec.unified_api_port` (6092). Every
+  cross-node `/_search`, `/_sql` and `/_vector` request failed, and each node
+  answered with its own partitions after waiting for the peers. Found on a
+  fresh benchmark cluster: a `match_all` count did not answer in 10 minutes;
+  with the port set, 16.6M records counted in 70 ms. Existing clusters that set
+  the variable themselves (all four live ones did) are unaffected and do not
+  roll. The operator now sets it to `spec.unified_api_port` when the spec does
+  not.
+
 ## [2.20.10] - 2026-11-28
 
 ### Fixed
