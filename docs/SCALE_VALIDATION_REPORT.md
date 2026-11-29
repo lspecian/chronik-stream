@@ -5,7 +5,7 @@
 ## Re-measured 2026-11-28 (v2.20.10, clients inside the cluster)
 
 A dedicated 3-node ChronikCluster on the Dell MicroK8s cluster (one broker per
-node, 4–16 CPU and 8–32 GB each, data on the second PERC hard disk), next to the
+node, 4–16 CPU and 8–32 GB each, data on the second PERC volume), next to the
 live clusters on the same machines. Load from k6 pods (k6 operator) on the same
 nodes.
 

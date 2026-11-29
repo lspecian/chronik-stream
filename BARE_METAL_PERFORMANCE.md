@@ -55,7 +55,7 @@ runs at 56% of `acks=1`.
 | 1 KB `acks=1` | 12,727 | 67,950 | 5.3× |
 | 1 KB `acks=all` | 10,624 | 38,114 | 3.6× |
 
-The August run kept broker data in the home directory, on the root disk; the
+The August run kept broker data in the home directory, on the root volume; the
 same PERC controller fronts both, so the storage is comparable. The gains are
 the replication and produce-path fixes since (v2.16–v2.17: follower lag bound,
 acks=all fencing; v2.20.10: the produce-order fix below).
@@ -73,9 +73,9 @@ before it ran away, so `BASELINE_PERFORMANCE.md` never showed it. Bisected to
 one commit on this cluster; fixed in v2.20.10, where a turn wakes only the next
 request (CHANGELOG 2.20.10).
 
-### Storage: PERC hard disk versus consumer NVMe
+### Storage: PERC volume versus consumer NVMe
 
-Each Dell has two hard disks behind a PERC H730P controller with a
+Each Dell has two SATA SSDs behind a PERC H730P RAID controller with a
 non-volatile write cache, and a consumer NVMe SSD (Kingston NV3 / Crucial P3,
 T500 — no power-loss protection). The same benchmark with broker data on the
 NVMe:
@@ -90,11 +90,14 @@ NVMe:
 | 1 KB `acks=all` | 38,114 (p99 52 ms) | 26,054 (p99 168 ms) | −32% |
 
 Every acknowledged write waits for an fsync, and a synchronous 4 KB write takes
-**0.15 ms** on the PERC disk (the controller's cache acknowledges it) against
-**1.87 ms** on the NVMe, which must flush its volatile cache to flash
-(`dd oflag=dsync`, 2,000 writes). `acks=0` does not wait and is the same on
-both. For the write-ahead log, a controller with a non-volatile write cache beats a
-consumer SSD; the SSD wins at random reads (archive fetches, rebuilds).
+**0.15 ms** on the PERC volume against **1.87 ms** on the NVMe (`dd oflag=dsync`,
+2,000 writes). The SSDs behind the PERC are slower than the NVMe at raw writes;
+the difference is the controller's protected cache, which confirms a write as
+soon as it holds it, while the consumer NVMe has no protected cache and must
+commit to flash first. `acks=0` does not wait and is the same on both. For the
+write-ahead log, a controller with a non-volatile write cache beats a consumer
+NVMe without power-loss protection; the NVMe's raw speed shows in bulk
+throughput and reads.
 
 ---
 
@@ -285,7 +288,7 @@ Three identical cluster nodes, plus a fourth machine for the load generator.
 | Server | Dell PowerEdge R630 |
 | CPU | Intel Xeon E5-2667 v4 (3.20 GHz), 32 threads per node |
 | Memory | 251 GB DDR4 ECC |
-| Storage | 2× 1.8 TB HDD behind a PERC H730P (non-volatile write cache); 1 TB consumer NVMe SSD |
+| Storage | 2× 1.8 TB SATA SSD behind a PERC H730P (non-volatile write cache); 1 TB consumer NVMe SSD |
 | Client link | 1 GbE |
 | Replication link | 2× 10 GbE (2026-08 only; no link in 2026-11) |
 | Load generator | laptop, Ryzen 9 5900HX (8C/16T), 1 GbE |

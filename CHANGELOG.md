@@ -134,7 +134,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acks=all write with `min.insync.replicas=2` could not complete, for hours on
   the largest (1.8 M records). Every rebuild also re-reads its partition from
   the leader, twice when both followers rebuild; on a leader holding it as
-  about 21,000 small archived segments on a hard disk shared with other
+  about 21,000 small archived segments on a disk shared with other
   clusters, the disk saturated (5 s read latency) and acks=all writes to every
   cluster with a replica there slowed from milliseconds to seconds. Now a
   follower rebuilds only when every replica is in sync (one less remains),
