@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Searches of the hot text index waited behind produce batches, and
+  searchable topics wrote at a quarter of plain throughput.** Profiled with
+  1024 producers to a searchable topic on one broker (74K msg/s against 307K
+  plain): about three quarters of the CPU went to the in-memory hot text index,
+  half of it merging segments that a commit every 100 ms closed ten times a
+  second, and request handling got 8%. Searches took the partition's lock
+  behind every queued produce batch: p50 ~100 ms, p95 ~260–430 ms, and the
+  10 s client timeout once throughput rose.
+  - Searches no longer take the partition lock: they read through the
+    partition's index and reader handles directly (the reader is reloaded in
+    place at each commit, so they see the same committed data). p95 under the
+    same load: 3–7 ms.
+  - A partition adding 500+ records per tick commits every 500 ms instead of
+    every 100 ms (`CHRONIK_HOT_TEXT_BUSY_COMMIT_TICKS`,
+    `CHRONIK_HOT_TEXT_BUSY_DOCS_PER_TICK`); quiet partitions still commit every
+    tick, so a single record is searchable in ~20 ms.
+  - Burst writers are capped by total threads, at most half the cores
+    (`CHRONIK_HOT_TEXT_MAX_BURST_WRITERS` defaulted to 4 writers of up to 8
+    threads each, which starved request handling and made throughput swing
+    between ~97K and ~190K msg/s), and a partition that qualifies for one
+    commits at once instead of being deferred, so a 1M-record burst on one
+    partition is still searchable ~5 s after it ends (4.1–4.7 s before; 9.3 s
+    with deferral alone). New: `CHRONIK_HOT_TEXT_BURST_WRITER_THREADS`.
+
+  Result: 134–162K msg/s on a searchable topic (was 74K). When ingest outruns
+  indexing this way, the backlog becomes searchable 20–40 s after the load ends;
+  every record still is, and `searchable.throttle.enabled` bounds the lag for
+  topics that need it.
+
 ## [2.20.11] - 2026-11-29
 
 ### Fixed

@@ -130,6 +130,13 @@ pub struct HotTextConfig {
     /// Records added between two commits (100 ms apart) that make a partition
     /// a burst.
     pub burst_threshold_docs: usize,
+    /// Under heavy ingest, commit every this many timer ticks instead of every
+    /// tick (`CHRONIK_HOT_TEXT_BUSY_COMMIT_TICKS`; 1 commits every tick). See
+    /// `HotPartitionIndex::defer_commit`.
+    pub busy_commit_ticks: u32,
+    /// Records per tick, on average since the last commit, that make a
+    /// partition busy (`CHRONIK_HOT_TEXT_BUSY_DOCS_PER_TICK`).
+    pub busy_docs_per_tick: usize,
 }
 
 impl HotTextConfig {
@@ -140,58 +147,53 @@ impl HotTextConfig {
     }
 }
 
+impl HotTextConfig {
+    /// Burst writers at once by default: as many as fit in half the cores at
+    /// `threads` indexing threads each, at least one. Four writers of eight
+    /// threads on a 16-core broker took the CPU from request handling: under
+    /// 1024 producers to three searchable partitions, one run in three fell
+    /// from ~190,000 to ~97,000 msg/s.
+    pub fn default_max_burst_writers(threads: usize) -> usize {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        (cores / 2 / threads.max(1)).max(1)
+    }
+}
+
 impl Default for HotTextConfig {
     fn default() -> Self {
+        let burst_writer_threads =
+            std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(1).clamp(1, 8);
         Self {
             writer_heap_bytes: TANTIVY_MIN_HEAP,
             max_docs_per_partition: 100_000,
             hard_max_docs_per_partition: Self::default_hard_max(100_000),
             burst_writer_heap_bytes: 256 * 1024 * 1024,
-            burst_writer_threads: std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(1).clamp(1, 8),
-            max_burst_writers: 4,
+            burst_writer_threads,
+            max_burst_writers: Self::default_max_burst_writers(burst_writer_threads),
             burst_threshold_docs: 2_000,
+            busy_commit_ticks: 5,
+            busy_docs_per_tick: 500,
         }
     }
 }
 
-/// Per-partition in-memory Tantivy index.
-struct HotPartitionIndex {
+/// What a search of one hot partition needs: its index, its reader and the
+/// schema fields — all handles that never change for the partition. Searches
+/// use this instead of locking the partition.
+///
+/// They used to take the partition's read lock, behind every produce batch
+/// queued for its write lock (tokio's lock is fair), so a search waited for
+/// every batch ahead of it: under a 1024-producer load on a searchable topic,
+/// hot searches took p50 ~100 ms and p95 ~400 ms, and up to the 10 s client
+/// timeout once more batches were in flight. The reader is shared with the
+/// partition and reloaded in place at each commit, so a search sees exactly
+/// what the locked path saw: the last commit.
+#[derive(Clone)]
+struct HotSearchView {
     topic: String,
-    /// Shared live-writer counter owned by the parent HotTextIndex; updated by
-    /// ensure_writer/release_writer so add_batch can enforce the burst cap.
-    live_writers: Arc<std::sync::atomic::AtomicUsize>,
     partition: i32,
-    /// Burst writers live across all partitions (shared, capped).
-    burst_writers: Arc<std::sync::atomic::AtomicUsize>,
-    /// This partition holds (or will create) a burst writer.
-    burst: bool,
-    /// Records added since the last commit: the indexing rate.
-    adds_since_commit: usize,
-    /// Consecutive commits a burst writer saw little work.
-    quiet_ticks: u32,
     index: Index,
-    /// Lazily-held writer. A Tantivy writer costs a >=15MB heap budget plus
-    /// indexing threads PER INSTANCE, and one instance per (topic, partition)
-    /// held forever is what OOM-killed nodes at a few thousand topics
-    /// (measured: hot text alone added ~11GB for 2000 topics). The writer is
-    /// only needed while writes are pending: it is created on demand by
-    /// `ensure_writer` and dropped by the commit timer once the partition goes
-    /// idle. The in-RAM `index`/`reader` stay alive, so searchability is
-    /// unaffected — only the mutation machinery is released.
-    writer: Option<IndexWriter>,
-    /// Uncommitted adds/deletes since the last visibility flip. Lets the
-    /// commit timer skip idle partitions instead of churning every writer
-    /// (and lets it know when it is safe to release the writer).
-    dirty: bool,
-    /// Consecutive commit-timer ticks with no pending work. The writer is
-    /// released after a short grace period rather than immediately, so a
-    /// steady producer slightly slower than the tick interval does not
-    /// recreate its writer every other tick.
-    idle_ticks: u8,
     reader: IndexReader,
-    /// HP-3 Item 2: most recent produce timestamp (ms since epoch) added to
-    /// this partition. Sampled at commit time to report visibility lag.
-    last_add_produce_ts_ms: Option<i64>,
     topic_field: Field,
     partition_field: Field,
     offset_field: Field,
@@ -199,208 +201,9 @@ struct HotPartitionIndex {
     key_field: Field,
     value_field: Field,
     headers_field: Field,
-    /// Field-level index of JSON-object values; same field and options as the
-    /// archived segments, so a field query means the same thing hot and cold.
-    json_field: Field,
-    doc_count: usize,
-    min_offset: Option<i64>,
-    max_offset: Option<i64>,
-    config: HotTextConfig,
 }
 
-impl Drop for HotPartitionIndex {
-    /// A partition dropped with a writer (its topic deleted, `forget_topic`)
-    /// gives back its writer counts, or the caps on live and burst writers
-    /// would count it forever.
-    fn drop(&mut self) {
-        if self.writer.take().is_some() {
-            self.live_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if std::mem::take(&mut self.burst) {
-            self.burst_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
-impl HotPartitionIndex {
-    fn new(
-        topic: String,
-        partition: i32,
-        config: HotTextConfig,
-        live_writers: Arc<std::sync::atomic::AtomicUsize>,
-        burst_writers: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Result<Self> {
-        let mut schema_builder = Schema::builder();
-        let topic_field = schema_builder.add_text_field("topic", STRING | STORED);
-        // Fast: `sort` by partition reads it (crate::sort). The index lives in
-        // memory and is rebuilt at boot, so the schema can change freely.
-        let partition_field = schema_builder.add_i64_field(
-            "partition",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        let offset_field = schema_builder.add_i64_field(
-            "offset",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        let timestamp_field = schema_builder.add_i64_field(
-            "timestamp",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        // `key` is STRING — Kafka keys are opaque identifiers, not prose. Indexing
-        // them through the English analyzer drops stopword-shaped keys (e.g. "A",
-        // "the") entirely and mangles everything else by stemming/lowercasing. Keep
-        // this consistent with the cold Tantivy schema, where `_key` is also
-        // STRING; otherwise hot and cold paths return different hit sets for the same
-        // query. See docs/SEARCH_FIELD_MODEL_INVESTIGATION.md.
-        let key_field = schema_builder.add_text_field("key", STRING | STORED);
-        let value_field = schema_builder.add_text_field("value", TEXT | STORED);
-        let headers_field = schema_builder.add_text_field("headers", TEXT | STORED);
-        let json_field = schema_builder.add_json_field(
-            chronik_storage::json_index::JSON_FIELD,
-            chronik_storage::json_index::json_field_options(),
-        );
-        let schema = schema_builder.build();
-
-        let index = Index::create_in_ram(schema);
-        chronik_storage::register_analyzer(&index);
-
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::OnCommitWithDelay)
-            .try_into()
-            .map_err(|e| anyhow!("create hot reader for {}-{}: {}", topic, partition, e))?;
-
-        Ok(Self {
-            topic,
-            partition,
-            index,
-            live_writers,
-            burst_writers,
-            burst: false,
-            adds_since_commit: 0,
-            quiet_ticks: 0,
-            // Created on first write by ensure_writer(), not up front: most
-            // partitions in a many-topic deployment are idle at any moment.
-            writer: None,
-            dirty: false,
-            idle_ticks: 0,
-            reader,
-            last_add_produce_ts_ms: None,
-            topic_field,
-            partition_field,
-            offset_field,
-            timestamp_field,
-            key_field,
-            value_field,
-            headers_field,
-            json_field,
-            doc_count: 0,
-            min_offset: None,
-            max_offset: None,
-            config,
-        })
-    }
-
-    /// Get the writer, creating it if this partition has none. See the field
-    /// docs on `writer` for why it is lazy.
-    fn ensure_writer(&mut self) -> Result<&mut IndexWriter> {
-        if self.writer.is_none() {
-            let writer = if self.burst {
-                let threads = self.config.burst_writer_threads.max(1);
-                let heap = self.config.burst_writer_heap_bytes.max(TANTIVY_MIN_HEAP * threads);
-                self.index.writer_with_num_threads(threads, heap)
-            } else {
-                self.index.writer(self.config.writer_heap_bytes.max(TANTIVY_MIN_HEAP))
-            };
-            let writer = writer
-                .map_err(|e| anyhow!("create hot writer for {}-{}: {}", self.topic, self.partition, e))?;
-            self.writer = Some(writer);
-            self.live_writers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(self.writer.as_mut().expect("writer just ensured"))
-    }
-
-    /// Drop the writer, freeing its heap arena and indexing threads. Committed
-    /// docs remain searchable through `reader`; the next write recreates the
-    /// writer via `ensure_writer`. Callers must only release a clean writer —
-    /// dropping one with uncommitted adds would lose them.
-    fn release_writer(&mut self) {
-        debug_assert!(!self.dirty, "releasing a dirty hot writer would drop pending docs");
-        if self.writer.take().is_some() {
-            self.live_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if std::mem::take(&mut self.burst) {
-            self.burst_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.quiet_ticks = 0;
-    }
-
-    fn add_batch(&mut self, docs: &[HotDoc]) -> Result<()> {
-        // Build documents first (immutable borrows of the schema fields), then
-        // feed them to the lazily-created writer.
-        let mut tantivy_docs = Vec::with_capacity(docs.len());
-        for d in docs {
-            let mut doc = tantivy::TantivyDocument::default();
-            doc.add_text(self.topic_field, &self.topic);
-            doc.add_i64(self.partition_field, self.partition as i64);
-            doc.add_i64(self.offset_field, d.offset);
-            doc.add_i64(self.timestamp_field, d.timestamp);
-            if let Some(k) = &d.key {
-                doc.add_text(self.key_field, k);
-            }
-            doc.add_text(self.value_field, &d.value);
-            if let Some(object) = chronik_storage::json_index::json_object(d.value.as_bytes()) {
-                doc.add_object(
-                    self.json_field,
-                    object.into_iter().map(|(k, v)| (k, v.into())).collect(),
-                );
-            }
-            if let Some(h) = &d.headers {
-                doc.add_text(self.headers_field, h);
-            }
-            tantivy_docs.push(doc);
-        }
-
-        let writer = self.ensure_writer()?;
-        for doc in tantivy_docs {
-            writer
-                .add_document(doc)
-                .map_err(|e| anyhow!("hot add_document: {}", e))?;
-        }
-        self.dirty = true;
-        self.idle_ticks = 0;
-        self.adds_since_commit += docs.len();
-
-        for d in docs {
-            self.doc_count += 1;
-            self.min_offset = Some(self.min_offset.map_or(d.offset, |o| o.min(d.offset)));
-            self.max_offset = Some(self.max_offset.map_or(d.offset, |o| o.max(d.offset)));
-            // HP-3 Item 2: track the newest produce timestamp added since
-            // the last commit; consumed there to compute visibility lag.
-            self.last_add_produce_ts_ms = Some(
-                self.last_add_produce_ts_ms.map_or(d.timestamp, |t| t.max(d.timestamp)),
-            );
-        }
-        Ok(())
-    }
-
-    /// Flip in-memory buffer visibility. Tantivy name is `commit` — no disk writes.
-    /// Returns whether there was pending work: a clean partition is a no-op, so
-    /// the commit timer does not churn thousands of idle writers every tick.
-    fn make_visible(&mut self) -> Result<bool> {
-        if !self.dirty {
-            return Ok(false);
-        }
-        self.ensure_writer()?
-            .commit()
-            .map_err(|e| anyhow!("hot writer commit: {}", e))?;
-        self.reader
-            .reload()
-            .map_err(|e| anyhow!("hot reader reload: {}", e))?;
-        self.dirty = false;
-        Ok(true)
-    }
-
+impl HotSearchView {
     fn search(
         &self,
         query_str: &str,
@@ -510,6 +313,314 @@ impl HotPartitionIndex {
             value: get_text(self.value_field).unwrap_or_default(),
             sort: None,
         })
+    }
+}
+
+/// Per-partition in-memory Tantivy index.
+struct HotPartitionIndex {
+    topic: String,
+    /// Shared live-writer counter owned by the parent HotTextIndex; updated by
+    /// ensure_writer/release_writer so add_batch can enforce the burst cap.
+    live_writers: Arc<std::sync::atomic::AtomicUsize>,
+    partition: i32,
+    /// Burst writers live across all partitions (shared, capped).
+    burst_writers: Arc<std::sync::atomic::AtomicUsize>,
+    /// This partition holds (or will create) a burst writer.
+    burst: bool,
+    /// Records added since the last commit: the indexing rate.
+    adds_since_commit: usize,
+    /// Consecutive commits a burst writer saw little work.
+    quiet_ticks: u32,
+    index: Index,
+    /// Lazily-held writer. A Tantivy writer costs a >=15MB heap budget plus
+    /// indexing threads PER INSTANCE, and one instance per (topic, partition)
+    /// held forever is what OOM-killed nodes at a few thousand topics
+    /// (measured: hot text alone added ~11GB for 2000 topics). The writer is
+    /// only needed while writes are pending: it is created on demand by
+    /// `ensure_writer` and dropped by the commit timer once the partition goes
+    /// idle. The in-RAM `index`/`reader` stay alive, so searchability is
+    /// unaffected — only the mutation machinery is released.
+    writer: Option<IndexWriter>,
+    /// Uncommitted adds/deletes since the last visibility flip. Lets the
+    /// commit timer skip idle partitions instead of churning every writer
+    /// (and lets it know when it is safe to release the writer).
+    dirty: bool,
+    /// Consecutive commit-timer ticks with no pending work. The writer is
+    /// released after a short grace period rather than immediately, so a
+    /// steady producer slightly slower than the tick interval does not
+    /// recreate its writer every other tick.
+    idle_ticks: u8,
+    /// Commit ticks skipped in a row while busy (see `defer_commit`).
+    deferred_ticks: u32,
+    reader: IndexReader,
+    /// HP-3 Item 2: most recent produce timestamp (ms since epoch) added to
+    /// this partition. Sampled at commit time to report visibility lag.
+    last_add_produce_ts_ms: Option<i64>,
+    topic_field: Field,
+    partition_field: Field,
+    offset_field: Field,
+    timestamp_field: Field,
+    key_field: Field,
+    value_field: Field,
+    headers_field: Field,
+    /// Field-level index of JSON-object values; same field and options as the
+    /// archived segments, so a field query means the same thing hot and cold.
+    json_field: Field,
+    doc_count: usize,
+    min_offset: Option<i64>,
+    max_offset: Option<i64>,
+    config: HotTextConfig,
+}
+
+impl Drop for HotPartitionIndex {
+    /// A partition dropped with a writer (its topic deleted, `forget_topic`)
+    /// gives back its writer counts, or the caps on live and burst writers
+    /// would count it forever.
+    fn drop(&mut self) {
+        if self.writer.take().is_some() {
+            self.live_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.burst) {
+            self.burst_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl HotPartitionIndex {
+    fn new(
+        topic: String,
+        partition: i32,
+        config: HotTextConfig,
+        live_writers: Arc<std::sync::atomic::AtomicUsize>,
+        burst_writers: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<Self> {
+        let mut schema_builder = Schema::builder();
+        let topic_field = schema_builder.add_text_field("topic", STRING | STORED);
+        // Fast: `sort` by partition reads it (crate::sort). The index lives in
+        // memory and is rebuilt at boot, so the schema can change freely.
+        let partition_field = schema_builder.add_i64_field(
+            "partition",
+            NumericOptions::default().set_indexed().set_stored().set_fast(),
+        );
+        let offset_field = schema_builder.add_i64_field(
+            "offset",
+            NumericOptions::default().set_indexed().set_stored().set_fast(),
+        );
+        let timestamp_field = schema_builder.add_i64_field(
+            "timestamp",
+            NumericOptions::default().set_indexed().set_stored().set_fast(),
+        );
+        // `key` is STRING — Kafka keys are opaque identifiers, not prose. Indexing
+        // them through the English analyzer drops stopword-shaped keys (e.g. "A",
+        // "the") entirely and mangles everything else by stemming/lowercasing. Keep
+        // this consistent with the cold Tantivy schema, where `_key` is also
+        // STRING; otherwise hot and cold paths return different hit sets for the same
+        // query. See docs/SEARCH_FIELD_MODEL_INVESTIGATION.md.
+        let key_field = schema_builder.add_text_field("key", STRING | STORED);
+        let value_field = schema_builder.add_text_field("value", TEXT | STORED);
+        let headers_field = schema_builder.add_text_field("headers", TEXT | STORED);
+        let json_field = schema_builder.add_json_field(
+            chronik_storage::json_index::JSON_FIELD,
+            chronik_storage::json_index::json_field_options(),
+        );
+        let schema = schema_builder.build();
+
+        let index = Index::create_in_ram(schema);
+        chronik_storage::register_analyzer(&index);
+
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .try_into()
+            .map_err(|e| anyhow!("create hot reader for {}-{}: {}", topic, partition, e))?;
+
+        Ok(Self {
+            topic,
+            partition,
+            index,
+            live_writers,
+            burst_writers,
+            burst: false,
+            adds_since_commit: 0,
+            quiet_ticks: 0,
+            // Created on first write by ensure_writer(), not up front: most
+            // partitions in a many-topic deployment are idle at any moment.
+            writer: None,
+            dirty: false,
+            idle_ticks: 0,
+            deferred_ticks: 0,
+            reader,
+            last_add_produce_ts_ms: None,
+            topic_field,
+            partition_field,
+            offset_field,
+            timestamp_field,
+            key_field,
+            value_field,
+            headers_field,
+            json_field,
+            doc_count: 0,
+            min_offset: None,
+            max_offset: None,
+            config,
+        })
+    }
+
+    /// Get the writer, creating it if this partition has none. See the field
+    /// docs on `writer` for why it is lazy.
+    fn ensure_writer(&mut self) -> Result<&mut IndexWriter> {
+        if self.writer.is_none() {
+            let writer = if self.burst {
+                let threads = self.config.burst_writer_threads.max(1);
+                let heap = self.config.burst_writer_heap_bytes.max(TANTIVY_MIN_HEAP * threads);
+                self.index.writer_with_num_threads(threads, heap)
+            } else {
+                self.index.writer(self.config.writer_heap_bytes.max(TANTIVY_MIN_HEAP))
+            };
+            let writer = writer
+                .map_err(|e| anyhow!("create hot writer for {}-{}: {}", self.topic, self.partition, e))?;
+            self.writer = Some(writer);
+            self.live_writers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(self.writer.as_mut().expect("writer just ensured"))
+    }
+
+    /// Drop the writer, freeing its heap arena and indexing threads. Committed
+    /// docs remain searchable through `reader`; the next write recreates the
+    /// writer via `ensure_writer`. Callers must only release a clean writer —
+    /// dropping one with uncommitted adds would lose them.
+    fn release_writer(&mut self) {
+        debug_assert!(!self.dirty, "releasing a dirty hot writer would drop pending docs");
+        if self.writer.take().is_some() {
+            self.live_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.burst) {
+            self.burst_writers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.quiet_ticks = 0;
+    }
+
+    fn add_batch(&mut self, docs: &[HotDoc]) -> Result<()> {
+        // Build documents first (immutable borrows of the schema fields), then
+        // feed them to the lazily-created writer.
+        let mut tantivy_docs = Vec::with_capacity(docs.len());
+        for d in docs {
+            let mut doc = tantivy::TantivyDocument::default();
+            doc.add_text(self.topic_field, &self.topic);
+            doc.add_i64(self.partition_field, self.partition as i64);
+            doc.add_i64(self.offset_field, d.offset);
+            doc.add_i64(self.timestamp_field, d.timestamp);
+            if let Some(k) = &d.key {
+                doc.add_text(self.key_field, k);
+            }
+            doc.add_text(self.value_field, &d.value);
+            if let Some(object) = chronik_storage::json_index::json_object(d.value.as_bytes()) {
+                doc.add_object(
+                    self.json_field,
+                    object.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                );
+            }
+            if let Some(h) = &d.headers {
+                doc.add_text(self.headers_field, h);
+            }
+            tantivy_docs.push(doc);
+        }
+
+        let writer = self.ensure_writer()?;
+        for doc in tantivy_docs {
+            writer
+                .add_document(doc)
+                .map_err(|e| anyhow!("hot add_document: {}", e))?;
+        }
+        self.dirty = true;
+        self.idle_ticks = 0;
+        self.adds_since_commit += docs.len();
+
+        for d in docs {
+            self.doc_count += 1;
+            self.min_offset = Some(self.min_offset.map_or(d.offset, |o| o.min(d.offset)));
+            self.max_offset = Some(self.max_offset.map_or(d.offset, |o| o.max(d.offset)));
+            // HP-3 Item 2: track the newest produce timestamp added since
+            // the last commit; consumed there to compute visibility lag.
+            self.last_add_produce_ts_ms = Some(
+                self.last_add_produce_ts_ms.map_or(d.timestamp, |t| t.max(d.timestamp)),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether to skip this commit tick: the partition is ingesting fast
+    /// (`busy_docs_per_tick` records per tick or more, on average since its
+    /// last commit) and fewer than `busy_commit_ticks` ticks have
+    /// passed.
+    ///
+    /// Every commit closes a segment, and the merges that follow cost about as
+    /// much CPU as indexing the records: with a commit every 100 ms, a searchable
+    /// topic under 1024 producers spent ~38% of the broker's CPU merging hot
+    /// segments and wrote 71,600 msg/s; committing every 500 ms wrote 104,000
+    /// (+40%), with hot searches as fast. A quiet partition still commits every
+    /// tick, so a single record stays searchable within ~20 ms; a busy one
+    /// within `busy_commit_ticks` ticks.
+    fn defer_commit(&mut self) -> bool {
+        let every = self.config.busy_commit_ticks.max(1);
+        if !self.dirty || every <= 1 {
+            self.deferred_ticks = 0;
+            return false;
+        }
+        // A partition that qualifies for a burst writer, while one is free,
+        // commits now: the writer is swapped only after a commit
+        // (`adapt_writer`), and deferring left a 1M-record burst on the small
+        // writer until its backlog drained: searchable after 9.3 s instead of
+        // 4.5 s.
+        if !self.burst
+            && self.adds_since_commit >= self.config.burst_threshold_docs.max(1)
+            && self.burst_writers.load(std::sync::atomic::Ordering::Relaxed) < self.config.max_burst_writers
+        {
+            self.deferred_ticks = 0;
+            return false;
+        }
+        let ticks = self.deferred_ticks + 1;
+        let busy = self.adds_since_commit >= self.config.busy_docs_per_tick.max(1).saturating_mul(ticks as usize);
+        if busy && ticks < every {
+            self.deferred_ticks = ticks;
+            return true;
+        }
+        self.deferred_ticks = 0;
+        false
+    }
+
+    /// Flip in-memory buffer visibility. Tantivy name is `commit` — no disk writes.
+    /// Returns whether there was pending work: a clean partition is a no-op, so
+    /// the commit timer does not churn thousands of idle writers every tick.
+    fn make_visible(&mut self) -> Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.ensure_writer()?
+            .commit()
+            .map_err(|e| anyhow!("hot writer commit: {}", e))?;
+        self.reader
+            .reload()
+            .map_err(|e| anyhow!("hot reader reload: {}", e))?;
+        self.dirty = false;
+        Ok(true)
+    }
+
+    /// The handles a search needs, cloned: see [`HotSearchView`].
+    fn view(&self) -> HotSearchView {
+        HotSearchView {
+            topic: self.topic.clone(),
+            partition: self.partition,
+            index: self.index.clone(),
+            reader: self.reader.clone(),
+            topic_field: self.topic_field,
+            partition_field: self.partition_field,
+            offset_field: self.offset_field,
+            timestamp_field: self.timestamp_field,
+            key_field: self.key_field,
+            value_field: self.value_field,
+            headers_field: self.headers_field,
+        }
     }
 
     /// After a commit (nothing pending): give a bursting partition a large
@@ -729,6 +840,10 @@ impl HotPartitionIndex {
 /// Per-(topic, partition) in-memory Tantivy indexes for NRT search.
 pub struct HotTextIndex {
     partitions: DashMap<(String, i32), Arc<RwLock<HotPartitionIndex>>>,
+    /// Each partition's search handles, kept beside `partitions` so searches
+    /// do not take the partition lock (see `HotSearchView`). Inserted and
+    /// removed with the partition.
+    views: DashMap<(String, i32), HotSearchView>,
     /// Each topic's partitions in `partitions`. Finding a topic's partitions
     /// walked every entry, and a search across all topics did that once per
     /// topic: on 5,903 partitions of ~2,000 topics most of an all-topic
@@ -761,6 +876,7 @@ impl HotTextIndex {
     pub fn new(config: HotTextConfig) -> Self {
         Self {
             partitions: DashMap::new(),
+            views: DashMap::new(),
             by_topic: DashMap::new(),
             config,
             live_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -795,11 +911,15 @@ impl HotTextIndex {
         // One entry per partition even when two callers create it at once:
         // a second insert replaced the first, and records added to it were
         // lost.
-        let arc = self
-            .partitions
-            .entry((topic.to_string(), partition))
-            .or_insert_with(|| Arc::new(RwLock::new(part)))
-            .clone();
+        let arc = match self.partitions.entry((topic.to_string(), partition)) {
+            dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                // Under the partition's entry: no search can find a view whose
+                // partition is not the one stored.
+                self.views.insert((topic.to_string(), partition), part.view());
+                v.insert(Arc::new(RwLock::new(part))).clone()
+            }
+        };
         self.by_topic.entry(topic.to_string()).or_default().insert(partition);
         Ok(arc)
     }
@@ -863,7 +983,16 @@ impl HotTextIndex {
     /// The topic was deleted: drop everything held for it, its archived
     /// watermarks included, so a topic recreated under the name starts clean.
     pub fn forget_topic(&self, topic: &str) {
-        self.partitions.retain(|(t, _), _| t != topic);
+        // Views go under their partition's entry, as they are inserted: a
+        // partition re-created meanwhile keeps its new view.
+        self.partitions.retain(|(t, p), _| {
+            if t == topic {
+                self.views.remove(&(t.clone(), *p));
+                false
+            } else {
+                true
+            }
+        });
         self.by_topic.remove(topic);
         self.archived.retain(|(t, _), _| t != topic);
         self.held.retain(|(t, _), _| t != topic);
@@ -968,6 +1097,9 @@ impl HotTextIndex {
             let part = entry.clone();
             drop(entry);
             let mut guard = part.write().await;
+            if guard.defer_commit() {
+                return Ok(());
+            }
             let had_work = guard.make_visible()?;
 
             if had_work {
@@ -1026,7 +1158,11 @@ impl HotTextIndex {
             }
         };
         if remove_entry {
-            self.partitions.remove(&(topic.to_string(), partition));
+            let key = (topic.to_string(), partition);
+            self.partitions.remove_if(&key, |_, _| {
+                self.views.remove(&key);
+                true
+            });
             self.held.remove(&(topic.to_string(), partition));
             // Checked under the topic's entry: a produce re-creating the
             // partition meanwhile either is seen here, or adds it back to
@@ -1076,13 +1212,10 @@ impl HotTextIndex {
     /// A searcher on each partition of `topic`, for the statistics of a
     /// search over the topic (crate::corpus_stats).
     pub async fn searchers(&self, topic: &str) -> Vec<tantivy::Searcher> {
-        let parts: Vec<_> =
-            self.topic_keys(topic).iter().filter_map(|k| self.partitions.get(k).map(|e| e.value().clone())).collect();
-        let mut out = Vec::with_capacity(parts.len());
-        for part in parts {
-            out.push(part.read().await.reader.searcher());
-        }
-        out
+        self.topic_keys(topic)
+            .iter()
+            .filter_map(|k| self.views.get(k).map(|v| v.reader.searcher()))
+            .collect()
     }
 
     /// Search a single (topic, partition).
@@ -1105,14 +1238,11 @@ impl HotTextIndex {
         stats: Option<&CorpusStats>,
         sort: Option<&SortSpec>,
     ) -> Result<Vec<HotHit>> {
-        let Some(entry) = self.partitions.get(&(topic.to_string(), partition)) else {
+        let Some(view) = self.views.get(&(topic.to_string(), partition)).map(|v| v.clone()) else {
             return Ok(Vec::new());
         };
-        let part = entry.clone();
-        drop(entry);
-        let guard = part.read().await;
         let start = std::time::Instant::now();
-        let result = guard.search(query, top_k, stats, sort);
+        let result = view.search(query, top_k, stats, sort);
         chronik_monitoring::MetricsRecorder::record_hot_text_search(start.elapsed());
         result
     }
@@ -1173,13 +1303,10 @@ impl HotTextIndex {
             self.topic_keys(topic);
         let mut out = Vec::new();
         for (t, p) in keys {
-            let Some(entry) = self.partitions.get(&(t.clone(), p)) else { continue };
-            let part = entry.clone();
-            drop(entry);
+            let Some(view) = self.views.get(&(t.clone(), p)).map(|v| v.clone()) else { continue };
             let archived = self.archived_through(&t, p);
-            let guard = part.read().await;
-            let searcher = guard.reader.searcher();
-            if let Some(r) = f(p, archived, &guard.index, &searcher) {
+            let searcher = view.reader.searcher();
+            if let Some(r) = f(p, archived, &view.index, &searcher) {
                 out.push(r);
             }
         }
@@ -1218,15 +1345,12 @@ impl HotTextIndex {
 
         let mut all = Vec::new();
         for (t, p) in keys {
-            let Some(entry) = self.partitions.get(&(t.clone(), p)) else {
+            let Some(view) = self.views.get(&(t.clone(), p)).map(|v| v.clone()) else {
                 continue;
             };
-            let part = entry.clone();
-            drop(entry);
-            let guard = part.read().await;
             // Build the Tantivy query per partition using that partition's
             // Index/Schema instance (Tantivy queries bind to a specific Index).
-            let query = match build_query(&guard.index.schema(), &guard.index) {
+            let query = match build_query(&view.index.schema(), &view.index) {
                 Ok(q) => q,
                 Err(e) => {
                     trace!(topic = %t, partition = p, "hot structured build: {}", e);
@@ -1234,7 +1358,7 @@ impl HotTextIndex {
                 }
             };
             let start = std::time::Instant::now();
-            match guard.search_with_query(query.as_ref(), top_k, stats, sort) {
+            match view.search_with_query(query.as_ref(), top_k, stats, sort) {
                 Ok(mut hits) => all.append(&mut hits),
                 Err(e) => trace!(topic = %t, partition = p, "hot structured search: {}", e),
             }
@@ -1515,7 +1639,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_1k_docs_and_query() {
-        let idx = HotTextIndex::new(HotTextConfig::default());
+        let idx = HotTextIndex::new(HotTextConfig { busy_commit_ticks: 1, ..HotTextConfig::default() });
         let docs: Vec<HotDoc> = (0..1000)
             .map(|i| {
                 let v = if i % 7 == 0 {
@@ -1651,6 +1775,9 @@ mod tests {
             burst_writer_threads: 2,
             max_burst_writers: 1,
             burst_threshold_docs: 50,
+            // Commit every tick: this tests the writer swap, not commit timing
+            // (a busy partition otherwise defers the commit the swap follows).
+            busy_commit_ticks: 1,
             ..HotTextConfig::default()
         });
         let burst = |p: i32| {
@@ -1686,6 +1813,8 @@ mod tests {
             writer_heap_bytes: 15_000_000,
             max_docs_per_partition: max,
             hard_max_docs_per_partition: hard,
+            // Every commit visible: these tests are about trimming, not timing.
+            busy_commit_ticks: 1,
             ..HotTextConfig::default()
         })
     }
@@ -1864,6 +1993,77 @@ mod tests {
         assert_eq!(hits.len(), 2);
         let hits_old = idx.search_partition("t", 0, "old", 10).await.unwrap();
         assert!(hits_old.is_empty());
+    }
+
+    /// A search does not wait for the partition's lock: produce batches queue
+    /// for it, and a search behind them took up to the client timeout.
+    #[tokio::test]
+    async fn searches_do_not_wait_for_the_partition_lock() {
+        let idx = HotTextIndex::new(HotTextConfig { busy_commit_ticks: 1, ..HotTextConfig::default() });
+        let docs: Vec<HotDoc> = (0..10).map(|i| make_doc(i, "payload")).collect();
+        idx.add_batch("t", 0, &docs).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+
+        let part = idx.partitions.get(&("t".to_string(), 0)).unwrap().clone();
+        let _held = part.write().await; // a produce batch holding the lock
+        let hits = tokio::time::timeout(std::time::Duration::from_millis(500), idx.search_partition("t", 0, "payload", 100))
+            .await
+            .expect("search waited for the partition lock")
+            .unwrap();
+        assert_eq!(hits.len(), 10);
+        let counted = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            idx.collect_topic("t", |_, _, _, searcher| Some(searcher.num_docs())),
+        )
+        .await
+        .expect("collect_topic waited for the partition lock");
+        assert_eq!(counted, vec![10]);
+    }
+
+    /// A partition ingesting at the burst rate commits every
+    /// `busy_commit_ticks` ticks; a quiet one every tick.
+    #[tokio::test]
+    async fn busy_partitions_commit_less_often_quiet_ones_every_tick() {
+        let idx = HotTextIndex::new(HotTextConfig {
+            burst_threshold_docs: 100,
+            busy_commit_ticks: 3,
+            busy_docs_per_tick: 100,
+            max_burst_writers: 0,
+            ..HotTextConfig::default()
+        });
+        let visible = |p: i32| {
+            let idx = &idx;
+            async move { idx.search_partition("t", p, "payload", 10_000).await.unwrap().len() }
+        };
+
+        // Busy: 500 records in one tick (5x the threshold).
+        let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
+        idx.add_batch("t", 0, &docs).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(visible(0).await, 0, "deferred on the first tick");
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(visible(0).await, 0, "and the second");
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(visible(0).await, 500, "committed on the third");
+
+        // Quiet: 10 records — visible after one tick.
+        let docs: Vec<HotDoc> = (0..10).map(|i| make_doc(i, "payload")).collect();
+        idx.add_batch("t", 1, &docs).await.unwrap();
+        idx.commit("t", 1).await.unwrap();
+        assert_eq!(visible(1).await, 10);
+
+        // busy_commit_ticks = 1: never deferred.
+        let every_tick = HotTextIndex::new(HotTextConfig {
+            burst_threshold_docs: 100,
+            busy_commit_ticks: 1,
+            busy_docs_per_tick: 100,
+            max_burst_writers: 0,
+            ..HotTextConfig::default()
+        });
+        let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
+        every_tick.add_batch("t", 0, &docs).await.unwrap();
+        every_tick.commit("t", 0).await.unwrap();
+        assert_eq!(every_tick.search_partition("t", 0, "payload", 10_000).await.unwrap().len(), 500);
     }
 
     #[tokio::test]
