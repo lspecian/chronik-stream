@@ -267,34 +267,42 @@ Stated up front, so you don't have to dig for them:
 - **Vector search needs an embedding provider** (OpenAI or an external endpoint); embedding calls add latency and cost.
 - **Default-off features.** Agent memory (`/memory/v1/*`) and the ontology layer are experimental. They are compiled only with `--features memory` (the Docker image and the `-gnu` release tarballs; not the static `linux-amd64`/`linux-arm64` tarballs or a default `cargo build`), and are switched on at runtime (`CHRONIK_MEMORY_ENABLED`, `CHRONIK_ONTOLOGY_ENABLED=true`). See [Optional add-ons](#optional-add-ons).
 - **The HTTP query API is open by default.** `/_sql`, `/_search`, `/_vector` and `/_query` on port 6092 need no credentials unless you set `CHRONIK_API_KEY`; Chronik logs a warning at startup when it is unset. Kafka-port SASL and ACLs do not apply to this port. The key is a single shared secret: whoever holds it can query every topic. Set it, or keep 6092 off untrusted networks. See [Security](#security).
-- **Benchmarks have caveats.** Cluster streaming throughput is withdrawn pending re-measurement. The search comparison below is one node, one partition, one run, on a synthetic corpus. Read the caveats next to each table.
+- **Benchmarks have caveats.** The streaming figures come from one developer machine (three brokers sharing it) and from three Dell servers over 1 GbE. The search comparison below is one node, one partition, on a synthetic corpus. Read the caveats next to each table.
 
 ## Benchmarks and Validation
 
-### Search Latency vs OpenSearch (v2.20.2, 2026-11-26)
+### Search Latency vs OpenSearch (v2.20.9, 2026-11-28)
 
-p50 latency under load, from [PR #111](https://github.com/lspecian/chronik-stream/pull/111):
+p50 latency under load:
 
-| p50 | Chronik v2.20.2 | OpenSearch 2.19.1 |
+| p50 | Chronik v2.20.9 | OpenSearch 2.19.1 |
 |---|---|---|
-| query rounds in 60 s | **61,425** | 14,250 |
-| match (text) | **0.55 ms** | 0.96 ms |
-| term | **0.44 ms** | 17.96 ms |
-| bool (text + filter) | **0.44 ms** | 4.56 ms |
-| match_all | **0.26 ms** | 0.65 ms |
-| date_histogram | **4.64 ms** | 6.70 ms |
+| query rounds in 60 s | **58,528** | 13,910 |
+| match (text) | **0.58 ms** | 0.97 ms |
+| term | **0.47 ms** | 18.40 ms |
+| bool (text + filter) | **0.48 ms** | 4.68 ms |
+| match_all | **0.28 ms** | 0.71 ms |
+| range + terms aggregation | **0.18 ms** | 0.50 ms |
+| date_histogram | **4.84 ms** | 6.74 ms |
 
-**Method:** 10M synthetic log records, one Chronik node, one partition, 3 merged archives; 8 virtual users (k6) for 60 s; same machine and same day as OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap.
+| 10M-record burst | Chronik | OpenSearch |
+|---|---|---|
+| ingest | 29.7 s (Kafka, 8 producers) | 32.3 s (`_bulk`, 8 senders) |
+| last record searchable after the burst | 58.6 s | 1.3 s |
+| disk | 3.3 GB | 2.3 GB |
+| memory (RSS) | 5.8 GB | 7.4 GB |
+
+**Method:** 10M synthetic log records, one Chronik node, one partition, merged to 3 archives; 8 virtual users (k6) for 60 s; same machine, same day, OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap. Once every record was searchable, both answered the selective checks identically (5,059 / 20,148 / 2,038 hits; a 1-minute `date_histogram` over all records summing to 10,000,001). Hardware: AMD Ryzen 9 5900HX (8C/16T), 30 GB, NVMe, Linux 7.0. The v2.20.2 run (2026-11-26) measured 0.55 / 0.44 / 0.44 / 0.26 / 4.64 ms for match / term / bool / match_all / date_histogram.
 
 **Caveats:**
 
-- One run, one machine. The hardware was not recorded.
+- One machine.
 - Synthetic corpus (a 2,000-word vocabulary, many score ties). Chronik's newest-first early termination benefits most on exactly this shape.
 - Chronik's archives were merged (3) and written newest-first; OpenSearch was **not** force-merged.
 - The same few query bodies repeat for 60 s. Chronik caches per-archive count/aggregation results (`CHRONIK_SEARCH_RESULT_CACHE_BYTES`, 64 MB default); OpenSearch's request cache only applies to `size: 0`.
-- **Freshness is the trade-off.** After the 10M burst, a marker record was searchable after ~22 s on Chronik vs ~2.5 s on OpenSearch. Every Chronik record was searchable 54–57 s after the burst by default (about 2 s with the opt-in `searchable.throttle.enabled` topic config, at ~4.5× slower ingest).
+- **Freshness is the trade-off.** After the 10M burst, a marker record sent last was searchable after 24.5 s on Chronik vs 0.3 s on OpenSearch, and every record after 58.6 s vs 1.3 s. With the opt-in `searchable.throttle.enabled` topic config every record stayed searchable during a burst, at ~4.5× slower ingest (measured 2026-11-25, not re-taken).
 
-**Reproduce:** the scripts are in [tests/search_bench](tests/search_bench) (`gen.sh` builds the deterministic corpus, `run.sh` runs Chronik, `opensearch.sh` runs OpenSearch, `queries.js` is the k6 query mix). They need `KAFKA_HOME`, `kcat`, `jq` and Docker. The method and intermediate tables are in [docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md](docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md) §11. A one-command repro with recorded hardware and raw results is coming.
+**Reproduce:** the scripts are in [tests/search_bench](tests/search_bench) (`gen.sh` builds the deterministic corpus, `run.sh` runs Chronik, `opensearch.sh` runs OpenSearch, `queries.js` is the k6 query mix). They need `KAFKA_HOME`, `kcat`, `jq` and Docker. This run: `gen.sh <dir> 10000000`, then `AGGS=1 SETTLE_SECS=600 CHRONIK_ARCHIVE_MERGE_DELAY_SECS=60 CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS=60 run.sh <binary> <dir> <work>` and `AGGS=1 opensearch.sh <dir> <work>`. The method and intermediate tables are in [docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md](docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md) §11.
 
 ### Search Quality (WANDS, v2.4.0, 2026-03-04)
 
@@ -315,19 +323,19 @@ Measured on the [WANDS dataset](https://github.com/wayfair/WANDS) (42,994 produc
 
 Run on v2.4.0 (March 2026), before the replication fixes above, on a 3-node bare-metal cluster (Dell Xeon E5-2667v4, 32 cores, 256 GB RAM, 1 GbE, MicroK8s). Kept for history; not re-measured on current releases.
 
-### Streaming Throughput
+### Streaming Throughput (v2.20.10, 2026-11-28)
 
-> ⚠️ **Withdrawn pending re-measurement (2026-08-12).** The cluster figures
-> previously published here were measured on v2.2.25, which carried a bug
-> (fixed in PR #29) that made `acks=1` and `acks=all` replicate **nothing**.
-> The cluster was reporting `isr:[1,2,3]` while holding a single copy, so those
-> numbers describe a 3-node cluster doing one node's work. They are not
-> comparable to anything measured after the fix, and are not reproduced here.
->
-> Re-measurement against the rebuilt replication path is a release gate — see
-> [docs/ROADMAP_REPLICATION.md](docs/ROADMAP_REPLICATION.md). The historical
-> report is kept, with the same caveat, in
-> [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
+Produce throughput with `chronik-bench`: 1024 producers, each waiting for its acknowledgement, 256-byte messages, 3 partitions, median of three runs on fresh clusters. One developer machine (Ryzen 9 5900HX, NVMe); the 3-node cluster runs all three brokers on it.
+
+| msg/s | acks=0 | acks=1 | acks=all |
+|---|---:|---:|---:|
+| single node | 1,097,474 | 319,124 | 310,730 |
+| 3 nodes, RF=3, min ISR 2 | 230,674 | 108,234 | 88,555 |
+| 3 nodes, batched (kcat, 200K × 100 B) | 1,111,111 | 680,272 | 406,504 |
+
+On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10).
+
+Single-record `acks=all` latency on the 3-node cluster: 13 ms (`acks=1`: 12 ms). Method, samples and the comparison with the August measurement: [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md). Dell cluster, in-cluster clients and storage comparison: [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
 
 ## Use Cases
 
@@ -669,7 +677,8 @@ See [docs/ROADMAP_RELEVANCE_ENGINE.md](docs/ROADMAP_RELEVANCE_ENGINE.md) and [do
 | [docs/ADMIN_API_SECURITY.md](docs/ADMIN_API_SECURITY.md) | Admin API security |
 | [docs/TANTIVY_FORK.md](docs/TANTIVY_FORK.md) | Why search builds against a Tantivy fork |
 | [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md) | Performance benchmarks |
-| [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md) | Cluster throughput testing (historical, withdrawn figures) |
+| [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md) | 3-node Dell cluster throughput, storage comparison |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Columnar, SQL and HNSW microbenchmarks |
 
 ## Contributing
 

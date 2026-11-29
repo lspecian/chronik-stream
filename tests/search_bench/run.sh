@@ -80,6 +80,20 @@ done
 echo "  every record searchable ${all_s}s after the marker was sent"
 
 sleep "${SETTLE_SECS:-60}" # background archiving / merges settle
+
+# The answers again, now that every record is searchable: these are the ones
+# to compare with OpenSearch's (the first set measures freshness, not
+# exactness).
+answers=$(for q in \
+  '{"query":{"bool":{"must":[{"match":{"message":"refused"}}],"filter":[{"term":{"service":"svc-3"}}]}},"size":10000,"track_total_hits":true}' \
+  '{"query":{"bool":{"filter":[{"term":{"host":"host-07"}},{"term":{"level":"ERROR"}}]}},"size":10000,"track_total_hits":true}' \
+  '{"query":{"bool":{"must":[{"match":{"message":"timeout"}}],"filter":[{"term":{"service":"svc-11"}},{"term":{"level":"WARN"}}]}},"size":10000,"track_total_hits":true}'; do
+  search "$q" | jq -c '{total: .hits.total, returned: (.hits.hits | length)}'
+done)
+echo "$answers" | sed 's/^/  answer (all searchable): /'
+hist=$(search '{"size":0,"query":{"match_all":{}},"aggs":{"m":{"date_histogram":{"field":"ts","fixed_interval":"1m"}}}}' \
+  | jq -c '{buckets: ([.aggregations.m.buckets[]?] | length), sum: ([.aggregations.m.buckets[]?.doc_count] | add // 0)}' 2>/dev/null)
+echo "  date_histogram 1m over all (all searchable): $hist"
 archives=$(find "$DATA" \( -name '*.tar' -o -name '*.tar.gz' \) -path "*/$T/*" | wc -l)
 disk=$(du -sm "$DATA" | cut -f1); rss=$(rss_mb)
 echo "  archives: $archives; disk: ${disk} MB; RSS: ${rss} MB; produce CPU: $(awk -v a="$cpu0" -v b="$cpu1" 'BEGIN { printf "%.1f", b - a }') s"

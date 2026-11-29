@@ -6,20 +6,15 @@ The Chronik WAL is optimized for high-throughput, low-latency durability with mi
 
 ## Performance Optimizations
 
-### 1. Async I/O with io_uring (Linux)
+### 1. Async I/O with io_uring (Linux) — off by default
 
-**Feature**: Platform-specific async I/O backend
-**Benefit**: 2-3x throughput improvement on Linux
-
-```rust
-// Automatically detected and used on Linux 5.1+
-let backend = AsyncIoBackend::detect();
-```
-
-**Benchmark Results**:
-- **Write throughput**: 55 MB/s → 165 MB/s
-- **Read throughput**: 492 MB/s → 1.4 GB/s
-- **fsync latency**: 5ms → 1.2ms
+The io_uring WAL path is opt-in (`CHRONIK_WAL_IO_URING=true`) because, measured
+end to end, it costs throughput on local NVMe: 152,851 msg/s against 228,874
+with standard tokio file I/O (single node, `acks=1`, 2026-08). After group
+commit there are few I/O syscalls left to amortise. The details are in
+[BARE_METAL_PERFORMANCE.md](../../BARE_METAL_PERFORMANCE.md) ("io_uring is
+disabled by default"). An earlier version of this page claimed a 2–3× gain
+from an I/O microbenchmark; end to end it is slower.
 
 ### 2. Thread-Local Buffer Pooling
 
@@ -64,6 +59,10 @@ partitions: Arc<DashMap<TopicPartition, PartitionWal>>
 | parking_lot | 50ns | 8 bytes | FIFO |
 
 ## Benchmark Results
+
+> These figures date from the WAL's 1.0 design (2025) and have not been re-measured
+> since; the WAL has changed a great deal (group commit, io_uring off by default). End-to-end
+> produce throughput, measured, is in [BASELINE_PERFORMANCE.md](../../BASELINE_PERFORMANCE.md).
 
 ### Write Performance
 

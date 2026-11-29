@@ -111,7 +111,7 @@ const sqlQueries = [
   `SELECT _offset, _key, _timestamp FROM ${TOPIC}_hot WHERE _offset > 1000 AND _offset < 2000 LIMIT 50`,
 
   // SELECT recent by timestamp
-  `SELECT _offset, _key FROM ${TOPIC}_hot ORDER BY _timestamp DESC LIMIT 20`,
+  `SELECT _offset, _key, _timestamp FROM ${TOPIC}_hot ORDER BY _timestamp DESC LIMIT 20`,
 
   // COUNT on cold table (Parquet)
   `SELECT COUNT(*) FROM ${TOPIC}_cold`,
@@ -135,15 +135,13 @@ function textSearch() {
   const k = Math.random() < 0.7 ? 10 : (Math.random() < 0.5 ? 20 : 50);
   const profile = Math.random() < 0.7 ? 'relevance' : 'freshness';
 
-  const payload = JSON.stringify({
-    sources: [{ topic: TOPIC, modes: ['text'] }],
-    q: { text: q },
-    k: k,
-    rank: { profile: profile },
-    result_format: 'merged',
-  });
+  // /{topic}/_search (Elasticsearch query DSL). /_query text mode does not
+  // read the archive tier from v2.20 to PR #144; this is the search API.
+  const body = { query: { match: { message: q } }, size: k };
+  if (profile === "freshness") body.sort = [{ timestamp: "desc" }];
+  const payload = JSON.stringify(body);
 
-  const res = http.post(`${BASE_URL}/_query`, payload, { headers, timeout: '10s' });
+  const res = http.post(`${BASE_URL}/${TOPIC}/_search`, payload, { headers, timeout: "10s" });
   const ok = check(res, { 'text 200': (r) => r.status === 200 });
   textErrors.add(!ok);
   textLatency.add(res.timings.duration);

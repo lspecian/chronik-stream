@@ -824,20 +824,13 @@ CHRONIK_PRODUCE_PROFILE=high-throughput ./target/release/chronik-server --advert
 
 #### Benchmarking Profiles
 
-Test all profiles with comprehensive workloads:
+Measure a profile with the throughput harness (single node and 3-node cluster, acks 0/1/all, median of three):
 ```bash
-# Build server first
-cargo build --release --bin chronik-server
-
-# Run profile benchmark (tests all 3 profiles with 1K/10K/50K/100K messages)
-python3 tests/test_produce_profiles.py
+cargo build --release --bin chronik-server --bin chronik-bench
+PERF_SERVER_ENV=CHRONIK_PRODUCE_PROFILE=low-latency tests/cluster/perf_matrix.sh
 ```
 
-The benchmark measures:
-- Produce rate (msg/s)
-- Consume rate (msg/s)
-- Success rate (%)
-- End-to-end latency (p50, p95, p99)
+The latency figures in the profile list above are targets, not measurements.
 
 ### WAL Performance Profiles
 
@@ -1005,9 +998,9 @@ Producer → WAL (fsync) → Response  (~2-10ms)
 
 **Query availability latency**:
 - Kafka Fetch: Immediate
-- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
+- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on; measured p50 19 ms / p95 220 ms for a single record, v2.20.10); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
 - SQL queries: ~1s (HotDataBuffer) for recent data, 30-60s for cold Parquet-only topics
-- Vector search: < 150ms with a local embedder, < 500ms with OpenAI (HP Phase 2, default on). Falls back to 30–90s if `CHRONIK_HOT_VECTOR_ENABLED=false`.
+- Vector search: < 150ms with a local embedder, < 500ms with OpenAI (HP Phase 2, default on; measured p50 17 ms / p95 23 ms with a mock embedder, v2.20.10). Falls back to 30–90s if `CHRONIK_HOT_VECTOR_ENABLED=false`.
 
 ## Environment Variables
 

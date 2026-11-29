@@ -50,47 +50,36 @@ admin.create_topics([
 
 ## Performance Impact
 
-Benchmarks at 128 concurrency, 256 byte messages, 30s duration:
+Measured 2026-11-28 on v2.20.10 with `tests/cluster/perf_matrix.sh` (and
+`PERF_SERVER_ENV=CHRONIK_DEFAULT_SEARCHABLE=true` for the searchable rows):
+`chronik-bench`, 1024 producers each waiting for its acknowledgement, 256-byte
+messages, 3 partitions, median of three runs on fresh clusters. One developer
+machine (Ryzen 9 5900HX, 8C/16T, NVMe); the 3-node cluster runs all three
+brokers and the client on it.
 
-### Standalone Mode
+| msg/s | not searchable | searchable | cost |
+|---|---:|---:|---:|
+| single node, acks=0 | 1,097,474 | 200,094 | −82% |
+| single node, acks=1 | 319,124 | 77,662 | −76% |
+| single node, acks=all | 310,730 | 64,742 | −79% |
+| 3 nodes, acks=0 | 230,674 | 86,142 | −63% |
+| 3 nodes, acks=1 | 108,234 | 43,974 | −59% |
+| 3 nodes, acks=all | 88,555 | 33,685 | −62% |
 
-| Configuration | Throughput | p99 Latency | Overhead |
-|--------------|------------|-------------|----------|
-| Non-Searchable | 197,793 msg/s | 0.59 ms | - |
-| Searchable | 192,064 msg/s | 2.15 ms | 2.9% |
+p99 rises with it (single node, acks=1: 7.08 → 43.68 ms; 3 nodes, acks=all:
+32.09 → 99.97 ms).
 
-**Standalone searchable overhead is minimal (only 3%)** - recommended for most use cases.
+**Searchable topics cost a large share of write throughput** on this box,
+because every record is also tokenised into the in-memory hot text index
+(near-real-time search, `CHRONIK_HOT_TEXT_ENABLED`, on by default) and later
+archived into Tantivy. Small records are the worst case: the indexing cost is
+per record and the write path is otherwise cheap. Turn search on for the topics
+you query, not as a cluster-wide default, and set `searchable.hot.enabled=false`
+on a high-volume topic whose records need only become searchable at archive
+time.
 
-### Cluster Mode (3 nodes, acks=1)
-
-| Configuration | Throughput | p99 Latency | Overhead |
-|--------------|------------|-------------|----------|
-| Non-Searchable | 183,133 msg/s | 2.85 ms | - |
-| Searchable | 123,406 msg/s | 14.43 ms | 32.6% |
-
-**Cluster searchable has higher overhead** due to combined indexing + replication costs.
-
-### Latency Distribution
-
-#### Standalone Searchable
-```
-p50:    0.59ms
-p90:    1.03ms
-p95:    1.27ms
-p99:    2.15ms
-p99.9:  2.98ms
-max:    9.70ms
-```
-
-#### Cluster Searchable
-```
-p50:    0.59ms
-p90:    1.09ms
-p95:    1.64ms
-p99:   14.43ms
-p99.9: 17.38ms
-max:   23.21ms
-```
+The figures published here before (3% standalone, 33% cluster overhead) were
+measured while replication was not running (before PR #29) and are withdrawn.
 
 ## How It Works
 

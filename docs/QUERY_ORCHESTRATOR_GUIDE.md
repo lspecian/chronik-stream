@@ -498,7 +498,7 @@ The orchestrator exposes metrics via the existing `chronik-monitoring` infrastru
 
 ## Performance
 
-Measured on a 3-node Hetzner k8s cluster (CCX33, 8 vCPU / 32GB RAM each) with 30K messages and 132K vector embeddings:
+Historical (February 2026, v2.2.x), with 30K messages and 132K vector embeddings. This page attributes the run to a 3-node Hetzner cluster (CCX33, 8 vCPU / 32 GB); [SEARCH_RELEVANCE_PERFORMANCE.md](SEARCH_RELEVANCE_PERFORMANCE.md) reports the same p50s from the Dell MicroK8s cluster with very different tails, so one attribution is wrong. Not re-measured since:
 
 | Query Type | p50 | p95 | p99 | Notes |
 |------------|-----|-----|-----|-------|
