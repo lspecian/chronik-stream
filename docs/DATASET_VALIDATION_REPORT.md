@@ -1,5 +1,7 @@
 # Dataset Validation Report
 
+> **Historical measurement — not re-run on current releases.** Taken on v2.2–v2.4 (February–March 2026), before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders are Python, which this project no longer runs, and the vector runs need a funded OpenAI key, so it has not been repeated. Current search latency: [README](../README.md#search-latency-vs-opensearch-v2209-2026-11-28); current streaming throughput: [BASELINE_PERFORMANCE.md](../BASELINE_PERFORMANCE.md).
+
 **Status**: DV-1 + DV-2a + DV-2b + DV-2c Complete (SQL optimized)
 **Date**: 2026-03-06 (updated)
 **Version**: v2.4.0+ (BM25 multi-word fix, UDF registration, BinaryViewArray support, WalIndexer env var fix, metadata replication fix)

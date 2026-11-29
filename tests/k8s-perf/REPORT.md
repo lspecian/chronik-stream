@@ -1,5 +1,12 @@
 # Chronik K8s Performance Test Report
 
+> **Historical (v2.2.23, February 2026). Do not quote the cluster numbers.**
+> Tests 4–7 ran before PR #29: `acks=1` and `acks=all` replicated nothing, so
+> their throughput describes one node's work. The "188K native baseline" cited
+> below no longer exists. Current figures: [BASELINE_PERFORMANCE.md](../../BASELINE_PERFORMANCE.md)
+> (one machine) and [BARE_METAL_PERFORMANCE.md](../../BARE_METAL_PERFORMANCE.md)
+> (the Dell cluster). This report is kept for the issues it found, all fixed.
+
 **Date**: 2026-02-22 (updated)
 **Cluster**: 3-node MicroK8s (dell-1, dell-2, dell-3)
 **Node Specs**: 32 cores, 264 GB RAM each (96 cores / 792 GB total)

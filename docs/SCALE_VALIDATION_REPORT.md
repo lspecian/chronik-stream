@@ -1,5 +1,45 @@
 # Scale Validation Report
 
+> **Historical measurement (below the re-measurement) — February–March 2026, v2.2–v2.4.** Taken before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders were Python; the Thunderbird scale test was re-run on 2026-11-28 with a shell loader (next section).
+
+## Re-measured 2026-11-28 (v2.20.10, clients inside the cluster)
+
+A dedicated 3-node ChronikCluster on the Dell MicroK8s cluster (one broker per
+node, 4–16 CPU and 8–32 GB each, data on the second PERC hard disk), next to the
+live clusters on the same machines. Load from k6 pods (k6 operator) on the same
+nodes.
+
+**Thunderbird logs (SV-2a shape), 16,601,745 records, 3 partitions, searchable
+and columnar.** Loaded in 222 s by one kcat producer (about 75,000 records/s;
+`tests/k8s-perf/thunderbird-loader.sh`, which replaces a loader that ran eight
+processes per line). `tests/k8s-perf/k6-scripts/thunderbird-scale-test.js`,
+mixed mode (60% text, 40% SQL), 4 runners ramping to 1,000 virtual users:
+
+| | throughput | p50 | p95 | errors |
+|---|---:|---:|---:|---:|
+| text (`/{topic}/_search`, a `match` on the message) | ~509 q/s | ~163 ms | ~321 ms | 0 |
+| SQL (`/_sql`, 8 shapes, mostly over the archived Parquet) | ~339 q/s | ~840 ms | ~4.5 s | 0 |
+
+**Vector and hybrid, 20,000 Thunderbird records**, 768-dimension
+`nomic-embed-text-v1.5` embeddings from an LM Studio server on the LAN
+(`tests/k8s-perf/k6-scripts/vector-test.js`, 10 then 50 virtual users, 60 s
+each, 12 distinct query strings — their query embeddings are served from
+Chronik's cache after the first use, so these measure search more than the
+embedder):
+
+| | throughput | p50 | p95 | p99 | errors |
+|---|---:|---:|---:|---:|---:|
+| vector (`/_vector/{topic}/search`) | ~997 q/s | 7 ms | 181 ms | 326 ms | 0 |
+| hybrid (`/_vector/{topic}/hybrid`, text side over the whole cluster; with PR #144, after v2.20.10) | ~360 q/s | 39 ms | 277 ms | 830 ms | 0 |
+
+Embedding was the bottleneck for building the index: the LM Studio server
+returns 256 embeddings in ~1 s idle and ~13 s while three brokers embed at once,
+so 100,000 records would have taken hours; the corpus was cut to 20,000.
+
+Not comparable with the February tables below: text went through `/_query` then
+(which, from v2.20 until PR #144, could not read archived records at all), the
+cluster had 128 GB pods, and SQL here mostly scans 16.6M archived rows.
+
 **Date**: 2026-02-25
 **Version**: v2.3.0
 **Cluster**: 3-node ChronikCluster on bare metal k8s (MicroK8s)

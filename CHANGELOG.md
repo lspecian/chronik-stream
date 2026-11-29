@@ -40,6 +40,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roll. The operator now sets it to `spec.unified_api_port` when the spec does
   not.
 
+### Documentation
+
+- **Every published benchmark re-measured or labelled** (2026-11-28, v2.20.10):
+  `BASELINE_PERFORMANCE.md` (one machine), `BARE_METAL_PERFORMANCE.md` (three
+  Dells, now with in-cluster clients and a PERC-vs-NVMe storage comparison),
+  `docs/SEARCHABLE_TOPICS.md` (searchable topics cost 59–82% of write
+  throughput at 256 B; the 3%/33% published before were measured without
+  replication), `docs/BENCHMARKS.md` (Criterion results replace estimates),
+  the README, hot-path freshness, and a re-measured scale section in
+  `docs/SCALE_VALIDATION_REPORT.md` (16.6M Thunderbird records; vector and
+  hybrid). Figures that cannot be re-run (Python loaders, a funded OpenAI key)
+  are marked historical; three 2024 macOS result files in `crates/chronik-bench`
+  are removed. Harnesses: `perf_matrix.sh` takes `PERF_SERVER_ENV`;
+  `perf_ab_single.sh` (A/B); `search_bench/run.sh` re-checks its answers once
+  every record is searchable; `tests/k8s-perf/` gains a chronik-bench Job
+  runner, a vector/hybrid k6 script and a one-pass Thunderbird loader (the old
+  one ran eight processes per line).
+
 ## [2.20.10] - 2026-11-28
 
 ### Fixed

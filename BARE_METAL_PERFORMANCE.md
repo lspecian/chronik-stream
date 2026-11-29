@@ -1,17 +1,15 @@
 # Bare-Metal Performance
 
 Produce throughput and latency for a 3-node Chronik cluster on dedicated
-hardware, with replication active and verified. Measured 2026-08-16.
+hardware (three Dell R630s), with replication active. **Round-trip figures
+re-measured 2026-11-28 on v2.20.10**; sections marked *2026-08* are from the
+previous measurement and were not repeated.
 
-Two regimes are reported separately because they answer different questions:
-
-| | 256 B, `acks=1` | what it tells you |
-|---|---:|---|
-| **Round trip** — each producer awaits its own acknowledgement | 42,804 msg/s | latency-bound throughput, including the cost of replication |
-| **Batched** — the client accumulates records before sending | 394,539 msg/s | pipeline throughput, where replication cost is largely hidden |
-
-A single node reaches **228,874 msg/s** at `acks=1` and **513,260 msg/s** at
-`acks=0`.
+| 256 B, 1024 producers, broker data on the PERC disk | msg/s | p99 |
+|---|---:|---:|
+| `acks=0` | 336,049 | 8.6 ms |
+| `acks=1` | 91,640 | 30.6 ms |
+| `acks=all` | 96,572 | 23.2 ms |
 
 All figures are the median of three runs on a freshly started cluster, with the
 individual samples published beside them.
@@ -22,38 +20,109 @@ individual samples published beside them.
 
 1024 concurrent producers, each awaiting delivery before sending again;
 3 partitions, RF=3, `min_insync_replicas=2`, `--linger-ms 0`, 30-second runs,
-default WAL profile. Load generated from a fourth machine, so no broker shares
-a host with the client.
+default WAL profile. Load generated from a fourth machine (a laptop on the same
+1 GbE switch), so no broker shares a host with the client.
+`BAREMETAL_REMOTE=/storage/chronik-baremetal tests/cluster/baremetal.sh all`.
 
 ### 256-byte messages
 
 | `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) |
 |---|---:|---:|---:|---:|---|
-| `0` | **162,230 msg/s** | 39.61 MB/s | 36.64 ms | 573 Mbit/s | 167,343 · 158,179 · 162,230 |
-| `1` | **42,804 msg/s** | 10.45 MB/s | 111.36 ms | **943 Mbit/s (98% of link)** | 42,804 · 41,782 · 43,719 |
-| `all` | **18,589 msg/s** | 4.54 MB/s | 409.60 ms | 124 Mbit/s | 19,260 · 18,589 · 16,726 |
-
-`acks=1` is bound by the network, not the broker: 943 Mbit/s against roughly
-940 Mbit/s of usable line rate on 1 GbE. Further gains there require a faster
-fabric.
+| `0` | **336,049 msg/s** | 82.04 MB/s | 8.60 ms | 665 Mbit/s | 332,281 · 336,049 · 341,584 |
+| `1` | **91,640 msg/s** | 22.37 MB/s | 30.61 ms | 366 Mbit/s | 90,622 · 96,274 · 91,640 |
+| `all` | **96,572 msg/s** | 23.58 MB/s | 23.23 ms | 354 Mbit/s | 96,572 · 100,783 · 71,306 |
 
 ### 1 KB messages
 
 | `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) |
 |---|---:|---:|---:|---:|---|
-| `0` | **72,451 msg/s** | 70.75 MB/s | 10.68 ms | 720 Mbit/s | 81,411 · 70,718 · 72,451 |
-| `1` | **12,727 msg/s** | 12.43 MB/s | 39.45 ms | 759 Mbit/s | 12,727 · 14,859 · 10,758 |
-| `all` | **10,624 msg/s** | 10.38 MB/s | 9.86 ms | 138 Mbit/s | 10,409 · 10,624 · 10,791 |
+| `0` | **91,554 msg/s** | 89.41 MB/s | 29.97 ms | 709 Mbit/s | 90,991 · 92,562 · 91,554 |
+| `1` | **67,950 msg/s** | 66.36 MB/s | 66.50 ms | 659 Mbit/s | 67,950 · 63,246 · 68,764 |
+| `all` | **38,114 msg/s** | 37.22 MB/s | 52.00 ms | 476 Mbit/s | 38,538 · 37,812 · 38,114 |
 
-### What replication costs
+At 256 B, `acks=all` matches `acks=1`: each producer's wait is the leader's
+fsync either way, and the follower round trip overlaps it. At 1 KB, `acks=all`
+runs at 56% of `acks=1`.
 
-`acks=all` runs at **55%** of `acks=1` at 256 B and **83%** at 1 KB. The larger
-message amortises the replication round trip over more payload — the same reason
-batched producers see almost no replication cost.
+### Against the previous measurement (2026-08, v2.11.0)
+
+| | 2026-08 | 2026-11-28 | |
+|---|---:|---:|---:|
+| 256 B `acks=0` | 162,230 | 336,049 | 2.1× |
+| 256 B `acks=1` | 42,804 | 91,640 | 2.1× |
+| 256 B `acks=all` | 18,589 | 96,572 | 5.2× |
+| 1 KB `acks=0` | 72,451 | 91,554 | 1.3× |
+| 1 KB `acks=1` | 12,727 | 67,950 | 5.3× |
+| 1 KB `acks=all` | 10,624 | 38,114 | 3.6× |
+
+The August run kept broker data in the home directory, on the root disk; the
+same PERC controller fronts both, so the storage is comparable. The gains are
+the replication and produce-path fixes since (v2.16–v2.17: follower lag bound,
+acks=all fencing; v2.20.10: the produce-order fix below).
+
+### A regression this benchmark found
+
+Between v2.17.0 and v2.20.9 this table could not have been reproduced: at 1024
+producers, `acks=1` measured **~1,700 msg/s with p99 ~1.9 s**. A connection's
+pipelined Produce requests take offsets in send order (v2.17.0), and every turn
+that passed woke every waiting request of the connection. With a thousand
+requests in flight over a few connections, the brokers spent their time on
+wake-ups, the queue grew, and each turn cost more. At 64 producers it was
+invisible (~65,000 msg/s), and on one machine over loopback the queue drained
+before it ran away, so `BASELINE_PERFORMANCE.md` never showed it. Bisected to
+one commit on this cluster; fixed in v2.20.10, where a turn wakes only the next
+request (CHANGELOG 2.20.10).
+
+### Storage: PERC hard disk versus consumer NVMe
+
+Each Dell has two hard disks behind a PERC H730P controller with a
+non-volatile write cache, and a consumer NVMe SSD (Kingston NV3 / Crucial P3,
+T500 — no power-loss protection). The same benchmark with broker data on the
+NVMe:
+
+| | PERC `/storage` | NVMe `/nvme` | NVMe vs PERC |
+|---|---:|---:|---:|
+| 256 B `acks=0` | 336,049 | 333,078 | −1% |
+| 256 B `acks=1` | 91,640 (p99 31 ms) | 79,983 (p99 49 ms) | −13% |
+| 256 B `acks=all` | 96,572 (p99 23 ms) | 65,547 (p99 62 ms) | −32% |
+| 1 KB `acks=0` | 91,554 | 94,068 | +3% |
+| 1 KB `acks=1` | 67,950 (p99 67 ms) | 45,329 (p99 143 ms) | −33% |
+| 1 KB `acks=all` | 38,114 (p99 52 ms) | 26,054 (p99 168 ms) | −32% |
+
+Every acknowledged write waits for an fsync, and a synchronous 4 KB write takes
+**0.15 ms** on the PERC disk (the controller's cache acknowledges it) against
+**1.87 ms** on the NVMe, which must flush its volatile cache to flash
+(`dd oflag=dsync`, 2,000 writes). `acks=0` does not wait and is the same on
+both. For the write-ahead log, a controller with a non-volatile write cache beats a
+consumer SSD; the SSD wins at random reads (archive fetches, rebuilds).
 
 ---
 
-## Batched throughput
+## Clients inside the cluster
+
+The tables above use one client machine, whose single 1 GbE link and laptop CPU
+bound `acks=0`. The same cluster type measured with the clients spread across
+the three Dells: a ChronikCluster on the Dell MicroK8s cluster (data on the
+PERC disk), next to the live clusters on the same machines, v2.20.10.
+
+**Kafka produce, `chronik-bench` as a 3-pod Job** (one pod per node, 256 B,
+30 s; `tests/k8s-perf/run-chronik-bench-job.sh`):
+
+| producers | `acks=1` | `acks=all` |
+|---|---|---|
+| 3 × 21 | ~44,000–50,000 msg/s, p99 ~2.5 ms | 18,275 msg/s, p99 4.8 ms |
+| 3 × 342 | 93,982 msg/s, p99 41 ms | 110,874 msg/s, p99 16 ms |
+
+(At 3 × 342 producers v2.20.9 measured 7,950 and 8,987 msg/s — the regression
+above.)
+
+**HTTP ingest** (k6 → 6 ingestor pods → Kafka, `acks=all`;
+`tests/k8s-perf/k6-scripts/load-test.js`, a ramp to 500 virtual users with think
+time): 649,017 messages in ~4 minutes, every one landed (broker end offsets grew
+by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
+300–390 ms, no failed requests. This is a load test, not a ceiling test.
+
+## Batched throughput (2026-08, not repeated)
 
 `kcat` piping 5,000,000 records without awaiting individual acknowledgements, so
 librdkafka batches for real. 256 B payloads. The client's own NIC is sampled
@@ -80,7 +149,7 @@ A median of those two numbers would carry no meaning, so none is given.
 What is established: batching helps substantially, and the acks ordering is
 monotonic in every individual run (`acks=0` > `acks=1` > `acks=all`).
 
-### Scaling under batched load
+### Scaling under batched load (2026-08)
 
 36 producer processes across 8 load generators, 100 messages per batch, 256 B,
 `acks=all`, constant concurrency for 3 minutes per step.
@@ -98,7 +167,7 @@ errors. Batch latency is dominated by queueing at the client, not by the broker.
 
 ---
 
-## What limits each number
+## What limits each number (2026-08)
 
 Each broker's NIC was sampled during every run. On a 1 GbE link (~940 Mbit/s
 usable) the results split cleanly, and the split matters more than any single
@@ -110,7 +179,7 @@ number:
   15% of line rate. It is bounded by the replication round trip, not by bytes on
   the wire.
 
-### Moving replication onto a dedicated 10 GbE fabric
+### Moving replication onto a dedicated 10 GbE fabric (2026-08)
 
 Replication traffic shares the client-facing link by default. Pointing it at a
 separate 10 GbE interface isolates the two. Measured at 64 producers on both
@@ -133,7 +202,7 @@ utilisation is not by itself evidence that the link is the constraint.
 
 ---
 
-## Single-node ceiling
+## Single-node ceiling (2026-08; current figures in BASELINE_PERFORMANCE.md)
 
 8-core/16-thread single socket, NVMe. 256 B payloads, 3 partitions,
 interleaved median of three.
@@ -151,7 +220,7 @@ Durability at `acks=1` is verified rather than assumed: 200,000 records
 acknowledged, `SIGKILL` with no flush, restart on the same data directory —
 200,000 unique records recovered, zero lost, zero duplicated, across four runs.
 
-### io_uring is disabled by default
+### io_uring is disabled by default (2026-08)
 
 The io_uring WAL path is opt-in via `CHRONIK_WAL_IO_URING=true`. It is off
 because it costs throughput on local NVMe:
@@ -185,7 +254,7 @@ than 1.4 GB/s local NVMe.
 
 ---
 
-## Dedicated hardware versus a shared development machine
+## Dedicated hardware versus a shared development machine (2026-08)
 
 `BASELINE_PERFORMANCE.md` runs the same benchmark with all three brokers and the
 client on one 16-core host. Both columns are at 64 producers.
@@ -214,18 +283,23 @@ Three identical cluster nodes, plus a fourth machine for the load generator.
 | Component | Specification |
 |-----------|--------------|
 | Server | Dell PowerEdge R630 |
-| CPU | 2× Intel Xeon E5-2680 v4 (14C/28T each, 2.40 GHz) |
-| Threads | 56 per node |
-| Memory | 256 GB DDR4 ECC |
-| Storage | NVMe SSD |
+| CPU | Intel Xeon E5-2667 v4 (3.20 GHz), 32 threads per node |
+| Memory | 251 GB DDR4 ECC |
+| Storage | 2× 1.8 TB HDD behind a PERC H730P (non-volatile write cache); 1 TB consumer NVMe SSD |
 | Client link | 1 GbE |
-| Replication link | 2× 10 GbE (optional, see above) |
+| Replication link | 2× 10 GbE (2026-08 only; no link in 2026-11) |
+| Load generator | laptop, Ryzen 9 5900HX (8C/16T), 1 GbE |
+
+The nodes also run the MicroK8s clusters (four live Chronik clusters among
+them) during the measurement; the brokers here run as plain processes on ports
+Kubernetes does not use.
 
 ### Commands
 
 ```bash
-# Round-trip and batched matrices
-./tests/cluster/baremetal.sh all
+# Round-trip matrix, broker data on the PERC disk (default: the home directory)
+BAREMETAL_REMOTE=/storage/chronik-baremetal ./tests/cluster/baremetal.sh all
+# Batched matrix
 ./tests/cluster/baremetal.sh batched
 ```
 
@@ -269,10 +343,13 @@ record count read back.
 ## Known limits of this report
 
 - **Consume throughput is not measured.** These figures are produce-side only.
-- **Batched `acks=1` and `acks=all` are not reproducible** (see above); no figure
-  is claimed for them.
-- **`acks=0` and `acks=1` round-trip figures are network-bound** on the 1 GbE
-  client link, so they describe the fabric as much as the broker.
+- **Batched figures are from 2026-08** and were not repeated; batched `acks=1`
+  and `acks=all` were not reproducible then, and no figure is claimed for them.
+- **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
+  336,049 msg/s at 665 Mbit/s on the leader, and not measured with clients
+  inside the cluster. `acks=1` and `acks=all` reach the same range either way
+  ("Clients inside the cluster"), so those two describe the brokers.
+- **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures
 

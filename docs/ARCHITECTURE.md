@@ -198,21 +198,27 @@ FetchHandler
 
 ## Performance
 
-### Benchmarks (128 concurrency, 256 byte messages)
+### Benchmarks
 
-| Mode | Configuration | Throughput | p99 Latency |
-|------|---------------|------------|-------------|
-| **Standalone** | acks=1 | **309K msg/s** | 0.59ms |
-| **Standalone** | acks=all | **348K msg/s** | 0.56ms |
-| **Cluster (3 nodes)** | acks=1 | **188K msg/s** | 2.81ms |
-| **Cluster (3 nodes)** | acks=all | **166K msg/s** | 1.80ms |
+Produce throughput, v2.20.10, one developer machine (the 3-node cluster runs all three brokers on it), `chronik-bench` with 1024 producers waiting for their acknowledgements, 256-byte messages, median of three:
+
+| Mode | acks=1 | acks=all | p99 (acks=all) |
+|------|-------:|---------:|---------------:|
+| **Standalone** | 319,124 msg/s | 310,730 msg/s | 7.81 ms |
+| **Cluster (3 nodes, RF=3)** | 108,234 msg/s | 88,555 msg/s | 32.09 ms |
+
+Method, acks=0 and batched figures: [BASELINE_PERFORMANCE.md](../BASELINE_PERFORMANCE.md). The Dell cluster over 1 GbE: [BARE_METAL_PERFORMANCE.md](../BARE_METAL_PERFORMANCE.md).
 
 #### Searchable Topics Impact
 
-| Configuration | Non-Searchable | Searchable | Overhead |
-|--------------|---------------:|-----------:|---------:|
-| Standalone | 198K msg/s | 192K msg/s | 3% |
-| Cluster (3 nodes) | 183K msg/s | 123K msg/s | 33% |
+Same harness with every topic searchable (`CHRONIK_DEFAULT_SEARCHABLE=true`):
+
+| Mode | acks=1, not searchable | acks=1, searchable | Cost |
+|------|---------------:|-----------:|---------:|
+| Standalone | 319,124 msg/s | 77,662 msg/s | −76% |
+| Cluster (3 nodes) | 108,234 msg/s | 43,974 msg/s | −59% |
+
+Every record is also indexed for near-real-time search; see [SEARCHABLE_TOPICS.md](SEARCHABLE_TOPICS.md#performance-impact).
 
 ### Resource Recommendations
 

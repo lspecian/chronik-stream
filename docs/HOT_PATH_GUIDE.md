@@ -8,6 +8,8 @@ Chronik ships three in-memory "hot paths" that shadow the WAL tail so queries do
 | Full-text search (`/_search`) | `HotTextIndex` — in-memory Tantivy RAMDirectory | < 500ms | **on** |
 | Vector search (`/_vector/:topic/search`) | `HotVectorIndex` — brute-force + `MicroBatcher` | < 150ms (local model) / < 500ms (OpenAI) | **on** |
 
+Measured 2026-11-28 (v2.20.10, one node, one marker record at a time, under no other load): a record produced to a searchable topic was found by `/_search` after **p50 19 ms, p95 220 ms** (20 probes, `tests/bench_hot_text_freshness.sh`; every fifth probe took ~210 ms, the rest 17–23 ms), and by `/_vector/{topic}/search` after **p50 17 ms, p95 23 ms** with a local mock embedder (10 probes, `tests/bench_hot_vector.sh`). Under a burst, freshness is bounded by indexing throughput instead: after a 10M-record burst the last record was searchable 58.6 s later (README, search benchmark).
+
 All hot paths are **fire-and-forget from the produce thread** — none of them block Kafka produce. If the hot path falls behind or fails, the cold path (WalIndexer → Parquet/Tantivy/HNSW) still ingests every record from WAL. You get a temporary freshness regression, not data loss.
 
 ---

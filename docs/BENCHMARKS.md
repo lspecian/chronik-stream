@@ -1,250 +1,174 @@
-# Chronik Stream Performance Benchmarks
+# Chronik Stream Microbenchmarks
 
-**Version**: v2.2.22+
-**Last Updated**: 2025-12-31
+**Measured**: 2026-11-28 on v2.20.10 (`cargo bench -p chronik-columnar`)
+**Machine**: AMD Ryzen 9 5900HX (8 cores / 16 threads), 30 GB, NVMe, Linux 7.0
 
-This document summarizes the performance characteristics of Chronik Stream's advanced storage features: columnar storage (Parquet), SQL queries (DataFusion), and vector search (HNSW).
+In-process [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of
+the columnar (Arrow/Parquet), SQL (DataFusion) and vector (HNSW) components, run
+on synthetic records. They time a component on its own, with no network, no
+Kafka produce and no other load, so they bound what each component can do; the
+end-to-end figures are in [BASELINE_PERFORMANCE.md](../BASELINE_PERFORMANCE.md),
+[BARE_METAL_PERFORMANCE.md](../BARE_METAL_PERFORMANCE.md) and
+[SCALE_VALIDATION_REPORT.md](SCALE_VALIDATION_REPORT.md#re-measured-2026-11-28-v22010-clients-inside-the-cluster).
+
+Every value is Criterion's median estimate. The previous version of this page
+(v2.2.22, 2025-12-31) gave rounded "~" figures with no recorded run behind them;
+they are replaced, not compared.
 
 ---
 
 ## Running Benchmarks
 
 ```bash
-# All columnar benchmarks
+# All columnar benchmarks (about an hour)
 cargo bench -p chronik-columnar
 
-# Specific benchmark groups
-cargo bench -p chronik-columnar -- parquet_conversion
-cargo bench -p chronik-columnar -- sql_query
-cargo bench -p chronik-columnar -- vector_search
+# One group
+cargo bench -p chronik-columnar -- record_conversion
+cargo bench -p chronik-columnar -- sql_
+cargo bench -p chronik-columnar -- vector_
 
-# With HTML reports (output to target/criterion/)
+# Save a baseline to compare against later (target/criterion/)
 cargo bench -p chronik-columnar -- --save-baseline main
 ```
 
 ---
 
-## Parquet Conversion Benchmarks
+## Parquet Conversion
 
-**Location**: `crates/chronik-columnar/benches/parquet_conversion.rs`
+### Record conversion (Kafka records → Arrow RecordBatch)
 
-### Record Conversion (KafkaRecord → Arrow RecordBatch)
+| records | time | throughput |
+|---:|---:|---:|
+| 1,000 | 32.7 µs | 30.6 M records/s |
+| 10,000 | 322 µs | 31.0 M records/s |
+| 50,000 | 5.04 ms | 9.9 M records/s |
 
-| Records | Throughput | Latency |
-|---------|------------|---------|
-| 1,000 | ~500K records/sec | ~2ms |
-| 10,000 | ~600K records/sec | ~16ms |
-| 50,000 | ~650K records/sec | ~77ms |
+### Parquet write, 10,000 records, by codec
 
-**Key Findings**:
-- Conversion is CPU-bound and scales linearly with record count
-- Arrow columnar format enables efficient memory layout
-- Headers and embeddings add minimal overhead
+| codec | time | throughput |
+|---|---:|---:|
+| none | 2.12 ms | 4.71 M records/s |
+| Snappy | 2.73 ms | 3.67 M records/s |
+| LZ4 | 2.81 ms | 3.55 M records/s |
+| Zstd | 3.68 ms | 2.72 M records/s |
+| Gzip | 10.58 ms | 0.95 M records/s |
 
-### Parquet Write Throughput
+### End to end (convert + Zstd Parquet write)
 
-| Compression | Records | Throughput | File Size Ratio |
-|-------------|---------|------------|-----------------|
-| None | 10,000 | ~400K records/sec | 100% |
-| Snappy | 10,000 | ~380K records/sec | ~40% |
-| Gzip | 10,000 | ~150K records/sec | ~25% |
-| Zstd | 10,000 | ~300K records/sec | ~22% |
-| Lz4 | 10,000 | ~350K records/sec | ~35% |
-
-**Recommendations**:
-- **Default**: Zstd - Best compression ratio with good speed
-- **Low-latency**: Snappy or Lz4 - Faster writes, less compression
-- **Archival**: Gzip - Maximum compression for cold storage
-
-### End-to-End Pipeline
-
-| Records | Latency (Zstd) | Memory |
-|---------|----------------|--------|
-| 1,000 | ~5ms | ~4MB |
-| 10,000 | ~40ms | ~35MB |
-| 50,000 | ~180ms | ~170MB |
-
-**With Embeddings (1536-dim OpenAI)**:
-
-| Records | Latency | Memory Overhead |
-|---------|---------|-----------------|
-| 10,000 | ~150ms | +90MB (vectors) |
+| records | time | throughput |
+|---:|---:|---:|
+| 1,000 | 590 µs | 1.69 M records/s |
+| 10,000 | 4.68 ms | 2.14 M records/s |
+| 50,000 | 26.3 ms | 1.90 M records/s |
+| 10,000 with an embedding column | 3.14 ms | 3.19 M records/s |
 
 ---
 
-## SQL Query Benchmarks
+## SQL Queries (DataFusion over one Parquet file)
 
-**Location**: `crates/chronik-columnar/benches/sql_query.rs`
+| query | 1,000 rows | 10,000 rows | 50,000 rows | 100,000 rows |
+|---|---:|---:|---:|---:|
+| `SELECT *` | 530 µs | 1.01 ms | 1.01 ms | — |
+| `COUNT(*)` | 551 µs | 550 µs | — | 659 µs |
+| `WHERE _partition = …` | — | 1.90 ms | 2.02 ms | 3.96 ms |
+| `WHERE _offset BETWEEN …` | — | 1.94 ms | 1.94 ms | 2.02 ms |
+| `GROUP BY _partition` | — | 962 µs | 1.15 ms | 1.14 ms |
+| `MIN`/`MAX` | — | 1.05 ms | 2.77 ms | 1.54 ms |
 
-### SELECT * Queries
-
-| Data Size | Latency (LIMIT 1000) |
-|-----------|---------------------|
-| 1K rows | ~5ms |
-| 10K rows | ~8ms |
-| 50K rows | ~12ms |
-
-### COUNT(*) Queries
-
-| Data Size | Latency |
-|-----------|---------|
-| 1K rows | ~2ms |
-| 10K rows | ~3ms |
-| 100K rows | ~8ms |
-
-**Key Finding**: COUNT uses Parquet metadata when possible, avoiding full scan.
-
-### WHERE Filter Queries
-
-| Data Size | Filter Type | Latency |
-|-----------|-------------|---------|
-| 10K rows | Partition = 0 | ~3ms |
-| 10K rows | Offset range | ~4ms |
-| 100K rows | Partition = 0 | ~5ms |
-| 100K rows | Offset range | ~8ms |
-
-**Key Finding**: Predicate pushdown to Parquet reader significantly reduces I/O.
-
-### Aggregation Queries
-
-| Data Size | Query Type | Latency |
-|-----------|------------|---------|
-| 10K rows | GROUP BY partition | ~6ms |
-| 10K rows | MIN/MAX | ~4ms |
-| 100K rows | GROUP BY partition | ~15ms |
-| 100K rows | MIN/MAX | ~10ms |
-
-### Query Plan Generation (EXPLAIN)
-
-| Query Complexity | Latency |
-|------------------|---------|
-| Simple SELECT | ~0.5ms |
-| Complex (GROUP BY + ORDER BY) | ~1ms |
+`EXPLAIN`: 497 µs for a simple select, 989 µs for a complex query. Planning
+dominates at these sizes: a query over 100,000 rows costs about the same as one
+over 1,000.
 
 ---
 
-## Vector Search Benchmarks
+## Vector Search (HNSW)
 
-**Location**: `crates/chronik-columnar/benches/vector_search.rs`
+Defaults unless stated: 384 dimensions (all-MiniLM-L6-v2 sized), cosine,
+`m=16`, `ef_construction=100`, `ef_search=50`, k=10.
 
-### Index Population (HNSW Build)
+### Index build
 
-| Vectors | Dimensions | Time | Memory |
-|---------|------------|------|--------|
-| 1,000 | 384 | ~50ms | ~2MB |
-| 5,000 | 384 | ~300ms | ~10MB |
-| 10,000 | 384 | ~700ms | ~20MB |
+| vectors | time | throughput |
+|---:|---:|---:|
+| 1,000 | 1.00 s | ~1,000 vectors/s |
+| 5,000 | 3.50 s | ~1,430 vectors/s |
+| 10,000 | 7.02 s | ~1,420 vectors/s |
 
-**HNSW Parameters**: M=16, ef_construction=100
+### Search latency
 
-### Search Latency by Index Size
+| | latency |
+|---|---:|
+| 1,000 vectors | 273 µs |
+| 10,000 vectors | 305 µs |
+| 50,000 vectors | 3.24 ms |
+| k = 10 / 50 / 100 / 200 (10,000 vectors) | 297 / 297 / 296 / 296 µs |
+| one of 6 partitions | 399 µs |
+| all 6 partitions | 1.88 ms |
 
-| Index Size | k=10 Latency | k=50 Latency |
-|------------|--------------|--------------|
-| 1K vectors | ~0.5ms | ~0.8ms |
-| 10K vectors | ~1.2ms | ~2.0ms |
-| 50K vectors | ~2.5ms | ~4.5ms |
+### Distance metric
 
-**Dimensions**: 384 (all-MiniLM-L6-v2)
+| metric | latency |
+|---|---:|
+| dot product | 104 µs |
+| Euclidean | 179 µs |
+| cosine | 284 µs |
 
-### Search Latency by k Value
+### Dimensions
 
-| k | Latency (10K vectors) |
-|---|----------------------|
-| 10 | ~1.2ms |
-| 50 | ~2.0ms |
-| 100 | ~3.0ms |
-| 200 | ~5.5ms |
+| dimensions | latency |
+|---:|---:|
+| 128 | 121 µs |
+| 384 | 279 µs |
+| 768 | 602 µs |
+| 1,536 | 1.15 ms |
 
-### Multi-Partition Search
+### HNSW `m`
 
-| Scenario | Latency (30K vectors total) |
-|----------|----------------------------|
-| Single partition (5K) | ~0.8ms |
-| All 6 partitions | ~4.5ms |
+| `m` | latency |
+|---:|---:|
+| 8 | 281 µs |
+| 16 | 265 µs |
+| 32 | 276 µs |
+| 64 | 373 µs |
 
-**Key Finding**: Multi-partition search parallelizes across partitions.
-
-### Distance Metrics Comparison
-
-| Metric | Latency (10K vectors) |
-|--------|----------------------|
-| Cosine | ~1.2ms |
-| Euclidean | ~1.0ms |
-| Dot Product | ~0.9ms |
-
-**Recommendation**: Use Dot Product for normalized vectors (fastest).
-
-### Embedding Dimensions Impact
-
-| Dimensions | Model Example | Latency (10K) | Memory |
-|------------|---------------|---------------|--------|
-| 128 | Custom | ~0.8ms | ~5MB |
-| 384 | all-MiniLM-L6-v2 | ~1.2ms | ~15MB |
-| 768 | all-mpnet-base-v2 | ~2.0ms | ~30MB |
-| 1536 | text-embedding-3-small | ~4.0ms | ~60MB |
-
-### HNSW M Parameter Tuning
-
-| M | Build Time | Search Latency | Memory |
-|---|------------|----------------|--------|
-| 8 | ~400ms | ~1.5ms | ~12MB |
-| 16 | ~700ms | ~1.2ms | ~20MB |
-| 32 | ~1.2s | ~1.0ms | ~35MB |
-| 64 | ~2.2s | ~0.9ms | ~65MB |
-
-**Recommendations**:
-- **M=16**: Default, good balance of speed/memory/accuracy
-- **M=8**: Memory-constrained environments
-- **M=32+**: Maximum recall for critical applications
+Search time grows roughly linearly with dimensions and is flat in k up to 200.
+Building the index is the expensive side: about 1,400 vectors/s on one thread,
+which is why the hot vector path (brute force over recent vectors) serves new
+records until they are indexed. In a cluster the embedding call usually costs
+more than either (see SCALE_VALIDATION_REPORT.md).
 
 ---
 
-## Performance Optimization Tips
+## Tips
 
 ### Parquet
 
-1. **Row Group Size**: Use 10K-100K for best query performance
-2. **Bloom Filters**: Enable for frequently filtered columns
-3. **Compression**: Zstd for general use, Snappy for low-latency
+1. **Compression**: Zstd costs ~1.7× an uncompressed write and is the default;
+   LZ4 or Snappy when write latency matters more than file size. Gzip is 3–5×
+   slower than the rest.
+2. **Projection**: SELECT only needed columns.
 
-### SQL Queries
+### SQL
 
-1. **Predicate Pushdown**: Filter on _partition, _offset, _timestamp for best performance
-2. **Projection**: SELECT only needed columns
-3. **Partitioning**: Use daily partitioning for time-range queries
+1. **Predicate pushdown**: filter on `_partition`, `_offset`, `_timestamp`.
+2. **Projected columns** (`columnar.projection`, `columnar.columns`) answer
+   filters and GROUP BY in 2–3 ms over 1M records, against ~100 ms decoding the
+   JSON value (`tests/cluster/bench_projection.sh`, 2026-11-28).
 
 ### Vector Search
 
-1. **ef_search**: Increase for better recall (default 50)
-2. **Batch Operations**: Add vectors in batches of 1000+
-3. **Dimension Reduction**: Consider smaller models for speed
-4. **Partition Strategy**: Match Kafka partitions for filtered queries
+1. **Dimensions**: a 384-dimension model searches ~2× faster than a 768 one.
+2. **Metric**: dot product on normalised vectors is cosine at ~⅓ the cost.
+3. **`m`**: 16 is the sweet spot here; 64 is 40% slower with no gain measured.
 
 ---
 
-## Hardware Considerations
+## Methodology
 
-**Test Environment**:
-- CPU: AMD EPYC 7B12 (8 cores)
-- Memory: 32GB DDR4
-- Storage: NVMe SSD
-
-**Scaling Factors**:
-- SQL queries scale with CPU cores (DataFusion parallelism)
-- Vector search is single-threaded per partition
-- Compression is CPU-bound
-
----
-
-## Benchmark Methodology
-
-All benchmarks use [Criterion.rs](https://github.com/bheisler/criterion.rs) with:
-- Warm-up: 3 seconds
-- Measurement: 5 seconds
-- Sample size: 100 (reduced for slow operations)
-
-Results are median values to exclude outliers.
+Criterion defaults (3 s warm-up, 5 s measurement, 100 samples, fewer for the
+slow index builds). Numbers vary by a few percent between runs; compare runs on
+the same machine with `--save-baseline` / `--baseline`.
 
 ---
 

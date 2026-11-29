@@ -1,5 +1,7 @@
 # Chronik vs Market — Performance Comparison
 
+> **Historical.** The Chronik figures here come from [SEARCH_RELEVANCE_PERFORMANCE.md](SEARCH_RELEVANCE_PERFORMANCE.md) (February 2026, 30K–150K documents, a single query-serving pod) and the competitor figures are published or estimated numbers, not same-machine runs. Both the "single-pod" and "30K–150K documents" limits have since been superseded (3-node, up to 43.9M records in [DATASET_VALIDATION_REPORT.md](DATASET_VALIDATION_REPORT.md)). The one same-machine comparison, against OpenSearch, is in the [README](../README.md#search-latency-vs-opensearch-v2209-2026-11-28).
+
 How Chronik's search and query performance compares to dedicated systems in each category. All Chronik numbers are from validated k8s bare metal testing (see [SEARCH_RELEVANCE_PERFORMANCE.md](SEARCH_RELEVANCE_PERFORMANCE.md)).
 
 ---

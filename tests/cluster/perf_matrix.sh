@@ -35,6 +35,9 @@ DURATION="${PERF_DURATION:-30s}"
 CONCURRENCY="${PERF_CONCURRENCY:-1024}"
 SIZE="${PERF_SIZE:-256}"
 PARTITIONS="${PERF_PARTITIONS:-3}"
+# Extra environment for the brokers, e.g. `CHRONIK_DEFAULT_SEARCHABLE=true` to
+# measure what a searchable topic costs the write path.
+PERF_SERVER_ENV="${PERF_SERVER_ENV:-}"
 RUNS="${PERF_RUNS:-3}"
 
 say() { printf '%s\n' "$*"; }
@@ -48,7 +51,7 @@ single_up() {
   # Single-node uses 9092 while the cluster shape uses the shifted ports; they
   # never run at the same time. `--kafka-port` exists since 2026-08-16 if these
   # ever need to overlap.
-  CHRONIK_UNIFIED_API_PORT=6492 CHRONIK_ADVERTISED_ADDR=localhost \
+  env $PERF_SERVER_ENV CHRONIK_UNIFIED_API_PORT=6492 CHRONIK_ADVERTISED_ADDR=localhost \
     RUST_LOG=warn "$BIN" start --data-dir "$SINGLE_DIR" > "$LOGS/perf-single.log" 2>&1 &
   echo $! > "$LOGS/perf-single.pid"
 }
@@ -56,7 +59,7 @@ cluster_up() {
   rm -rf "$DIR/data/alt-node"{1,2,3}
   for n in 1 2 3; do
     mkdir -p "$LOGS" "$DIR/data/alt-node$n"
-    CHRONIK_UNIFIED_API_PORT=$((6391 + n)) RUST_LOG=warn \
+    env $PERF_SERVER_ENV CHRONIK_UNIFIED_API_PORT=$((6391 + n)) RUST_LOG=warn \
       "$BIN" start --config "$DIR/altport-node$n.toml" > "$LOGS/perfm-node$n.log" 2>&1 &
     echo $! > "$LOGS/alt-node$n.pid"
   done
