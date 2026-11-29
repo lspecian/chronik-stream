@@ -723,6 +723,11 @@ impl IntegratedKafkaServerBuilder {
             .unwrap_or_else(|| HotTextConfig::default_hard_max(max_docs))
             .max(max_docs);
 
+        let burst_threads = std::env::var("CHRONIK_HOT_TEXT_BURST_WRITER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(HotTextConfig::default().burst_writer_threads);
         let idx = Arc::new(HotTextIndex::new(HotTextConfig {
             writer_heap_bytes: heap_bytes,
             max_docs_per_partition: max_docs,
@@ -734,7 +739,16 @@ impl IntegratedKafkaServerBuilder {
             max_burst_writers: std::env::var("CHRONIK_HOT_TEXT_MAX_BURST_WRITERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(HotTextConfig::default().max_burst_writers),
+                .unwrap_or_else(|| HotTextConfig::default_max_burst_writers(burst_threads)),
+            burst_writer_threads: burst_threads,
+            busy_commit_ticks: std::env::var("CHRONIK_HOT_TEXT_BUSY_COMMIT_TICKS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(HotTextConfig::default().busy_commit_ticks),
+            busy_docs_per_tick: std::env::var("CHRONIK_HOT_TEXT_BUSY_DOCS_PER_TICK")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(HotTextConfig::default().busy_docs_per_tick),
             ..HotTextConfig::default()
         }));
 
