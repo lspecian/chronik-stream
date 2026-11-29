@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every record still is, and `searchable.throttle.enabled` bounds the lag for
   topics that need it.
 
+### Documentation
+
+- Searchable-topic throughput (`docs/SEARCHABLE_TOPICS.md`, `docs/ARCHITECTURE.md`),
+  hot-path freshness and the OpenSearch comparison (README) re-measured after
+  the change above: single node acks=1 77,662 → 145,582 msg/s, 3 nodes
+  acks=all 33,685 → 50,408; 10M-record burst all searchable 58.6 → 16.6 s
+  (OpenSearch 2.8 s same day); 8 partitions do not help on one node (31.8 s).
+  The "How It Works" diagram claimed records were indexed before the
+  acknowledgement; indexing is handed off after the WAL write and never awaited.
+
 ## [2.20.11] - 2026-11-29
 
 ### Fixed

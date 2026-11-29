@@ -215,8 +215,8 @@ Same harness with every topic searchable (`CHRONIK_DEFAULT_SEARCHABLE=true`):
 
 | Mode | acks=1, not searchable | acks=1, searchable | Cost |
 |------|---------------:|-----------:|---------:|
-| Standalone | 319,124 msg/s | 77,662 msg/s | −76% |
-| Cluster (3 nodes) | 108,234 msg/s | 43,974 msg/s | −59% |
+| Standalone | 319,124 msg/s | 145,582 msg/s | −54% |
+| Cluster (3 nodes) | 108,234 msg/s | 60,882 msg/s | −44% |
 
 Every record is also indexed for near-real-time search; see [SEARCHABLE_TOPICS.md](SEARCHABLE_TOPICS.md#performance-impact).
 
