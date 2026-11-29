@@ -50,24 +50,27 @@ admin.create_topics([
 
 ## Performance Impact
 
-Measured 2026-11-28 on v2.20.10 with `tests/cluster/perf_matrix.sh` (and
+Measured 2026-11-29 on main after v2.20.11 (PR #147, unreleased) with `tests/cluster/perf_matrix.sh` (and
 `PERF_SERVER_ENV=CHRONIK_DEFAULT_SEARCHABLE=true` for the searchable rows):
 `chronik-bench`, 1024 producers each waiting for its acknowledgement, 256-byte
-messages, 3 partitions, median of three runs on fresh clusters. One developer
+messages, 3 partitions, median of three runs on fresh clusters (the not-searchable column: 2026-11-28, v2.20.10; PR #147 does not touch that path). One developer
 machine (Ryzen 9 5900HX, 8C/16T, NVMe); the 3-node cluster runs all three
 brokers and the client on it.
 
 | msg/s | not searchable | searchable | cost |
 |---|---:|---:|---:|
-| single node, acks=0 | 1,097,474 | 200,094 | −82% |
-| single node, acks=1 | 319,124 | 77,662 | −76% |
-| single node, acks=all | 310,730 | 64,742 | −79% |
-| 3 nodes, acks=0 | 230,674 | 86,142 | −63% |
-| 3 nodes, acks=1 | 108,234 | 43,974 | −59% |
-| 3 nodes, acks=all | 88,555 | 33,685 | −62% |
+| single node, acks=0 | 1,097,474 | 260,887 | −76% |
+| single node, acks=1 | 319,124 | 145,582 | −54% |
+| single node, acks=all | 310,730 | 148,402 | −52% |
+| 3 nodes, acks=0 | 230,674 | 87,928 | −62% |
+| 3 nodes, acks=1 | 108,234 | 60,882 | −44% |
+| 3 nodes, acks=all | 88,555 | 50,408 | −43% |
 
-p99 rises with it (single node, acks=1: 7.08 → 43.68 ms; 3 nodes, acks=all:
-32.09 → 99.97 ms).
+p99 rises with it (single node, acks=1: 7.08 → 21.36 ms; 3 nodes, acks=all:
+32.09 → 58.21 ms). Before PR #147 the searchable column read 200,094 / 77,662 /
+64,742 / 86,142 / 43,974 / 33,685 msg/s: the hot index committed every 100 ms
+and spent half its CPU merging the segments that closed. The 3-node acks=0 row
+did not move: three brokers and the client saturate this one machine there.
 
 **Searchable topics cost a large share of write throughput** on this box,
 because every record is also tokenised into the in-memory hot text index
@@ -85,24 +88,35 @@ measured while replication was not running (before PR #29) and are withdrawn.
 
 ### Real-time Indexing
 
-When a topic is searchable, messages are indexed during the produce path:
+Indexing never holds up a produce (unless the topic opts into
+`searchable.throttle.enabled`, below):
 
-1. **Producer sends message** to Chronik
-2. **Message written to WAL** (Write-Ahead Log)
-3. **Real-time indexer** extracts and indexes message content
-4. **Acknowledgment sent** to producer
-5. **Message immediately searchable** via Search API
+1. **Producer sends a batch**; it is written to the WAL and acknowledged once
+   the acks level is met (replication for acks=all).
+2. **Hot text index** (in memory, `CHRONIK_HOT_TEXT_ENABLED`, on by default):
+   the batch is handed over fire-and-forget after the WAL write. It becomes
+   searchable at the partition's next commit: every 100 ms, or every 500 ms for
+   a partition taking 500+ records per tick (`CHRONIK_HOT_TEXT_BUSY_*`). A single
+   record under no load is found after ~20 ms.
+3. **Archive tier**: the WalIndexer builds Tantivy archives from sealed WAL
+   segments in the background; once an archive covers a record, the hot index
+   may drop it.
 
 ```
-Producer                     Chronik Server
-   |                              |
-   |-- Produce Request ---------->|
-   |                              |-- Write to WAL
-   |                              |-- Index message (if searchable)
-   |<--- Acknowledgment ----------|
-   |                              |
-   |                    Message now searchable!
+Producer            Chronik Server
+   |                      |
+   |-- Produce ---------->|-- write WAL
+   |                      |-- hand batch to hot text index (not awaited)
+   |                      |-- wait for acks level (replication)
+   |<-- Acknowledgment ---|
+   |                      |   hot index: searchable at next commit (~20 ms idle)
+   |                      |-- WalIndexer: sealed segment -> Tantivy archive
 ```
+
+When ingest outruns indexing (a burst), search lags the log until indexing
+catches up; no record is lost (the WAL and the archive tier still cover it).
+`searchable.throttle.enabled=true` on a topic makes produce wait for room in the
+hot index instead, bounding that lag at the cost of ingest speed.
 
 ### Indexer Configuration
 
@@ -111,7 +125,7 @@ The real-time indexer processes messages for searchable topics:
 - **Tantivy** full-text search engine
 - Indexes message keys and values
 - Supports field-level search queries
-- Automatic index commits for durability
+- Durability comes from the WAL; the hot index is memory only and is rebuilt from the WAL and archives at boot
 
 ## Use Cases
 

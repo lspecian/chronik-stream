@@ -130,7 +130,7 @@ The ack waits for the WAL group commit, whose batch window is set by `CHRONIK_WA
 When data becomes queryable (single node, default configuration):
 
 - **Kafka Fetch**: immediately.
-- **Full-text search**: about 1 second for small writes, served from the in-memory hot text index. After large bursts it takes longer: in the 10M-record benchmark below, a marker record sent after the burst was searchable after ~22 s, and every record after ~55 s.
+- **Full-text search**: about 1 second for small writes, served from the in-memory hot text index. After large bursts it takes longer: in the 10M-record benchmark below, a marker record sent after the burst was searchable after ~16 s, and every record after ~17 s.
 - **SQL, envelope columns** (`_topic`, `_partition`, `_offset`, `_timestamp`, `_key`, `_value`, …): immediately.
 - **SQL, typed columns inferred from JSON values** (`city`, `amount`, …): after the first Parquet flush, about 60 seconds. The WAL indexer runs on a fixed 30-second interval; there is no setting to shorten it today.
 - **Vector search**: 30-90 seconds (includes the embedding API call).
@@ -271,36 +271,36 @@ Stated up front, so you don't have to dig for them:
 
 ## Benchmarks and Validation
 
-### Search Latency vs OpenSearch (v2.20.9, 2026-11-28)
+### Search Latency vs OpenSearch (main after v2.20.11, 2026-11-29)
 
 p50 latency under load:
 
-| p50 | Chronik v2.20.9 | OpenSearch 2.19.1 |
+| p50 | Chronik | OpenSearch 2.19.1 |
 |---|---|---|
-| query rounds in 60 s | **58,528** | 13,910 |
-| match (text) | **0.58 ms** | 0.97 ms |
-| term | **0.47 ms** | 18.40 ms |
-| bool (text + filter) | **0.48 ms** | 4.68 ms |
-| match_all | **0.28 ms** | 0.71 ms |
-| range + terms aggregation | **0.18 ms** | 0.50 ms |
-| date_histogram | **4.84 ms** | 6.74 ms |
+| query rounds in 60 s | **59,480** | 14,314 |
+| match (text) | **0.57 ms** | 0.97 ms |
+| term | **0.47 ms** | 17.52 ms |
+| bool (text + filter) | **0.48 ms** | 4.46 ms |
+| match_all | **0.28 ms** | 0.72 ms |
+| range + terms aggregation | **0.18 ms** | 0.48 ms |
+| date_histogram | **4.76 ms** | 6.95 ms |
 
 | 10M-record burst | Chronik | OpenSearch |
 |---|---|---|
-| ingest | 29.7 s (Kafka, 8 producers) | 32.3 s (`_bulk`, 8 senders) |
-| last record searchable after the burst | 58.6 s | 1.3 s |
-| disk | 3.3 GB | 2.3 GB |
-| memory (RSS) | 5.8 GB | 7.4 GB |
+| ingest | 33.6 s (Kafka, 8 producers) | 32.1 s (`_bulk`, 8 senders) |
+| last record searchable after the burst | 16.6 s | 2.8 s |
+| disk | 3.3 GB | 2.7 GB |
+| memory (RSS) | 3.8 GB | 7.9 GB |
 
-**Method:** 10M synthetic log records, one Chronik node, one partition, merged to 3 archives; 8 virtual users (k6) for 60 s; same machine, same day, OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap. Once every record was searchable, both answered the selective checks identically (5,059 / 20,148 / 2,038 hits; a 1-minute `date_histogram` over all records summing to 10,000,001). Hardware: AMD Ryzen 9 5900HX (8C/16T), 30 GB, NVMe, Linux 7.0. The v2.20.2 run (2026-11-26) measured 0.55 / 0.44 / 0.44 / 0.26 / 4.64 ms for match / term / bool / match_all / date_histogram.
+**Method:** 10M synthetic log records, one Chronik node, one partition, 4 archives; 8 virtual users (k6) for 60 s; same machine, same day, OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap. Once every record was searchable, both answered the selective checks identically (5,059 / 20,148 / 2,038 hits; a 1-minute `date_histogram` over all records summing to 10,000,001). Hardware: AMD Ryzen 9 5900HX (8C/16T), 30 GB, NVMe, Linux 7.0. Query latency is unchanged from v2.20.9 (2026-11-28: 0.58 / 0.47 / 0.48 / 0.28 / 4.84 ms for match / term / bool / match_all / date_histogram); burst freshness was 58.6 s before PR #147.
 
 **Caveats:**
 
 - One machine.
 - Synthetic corpus (a 2,000-word vocabulary, many score ties). Chronik's newest-first early termination benefits most on exactly this shape.
-- Chronik's archives were merged (3) and written newest-first; OpenSearch was **not** force-merged.
+- Chronik's archives were merged (4) and written newest-first; OpenSearch was **not** force-merged.
 - The same few query bodies repeat for 60 s. Chronik caches per-archive count/aggregation results (`CHRONIK_SEARCH_RESULT_CACHE_BYTES`, 64 MB default); OpenSearch's request cache only applies to `size: 0`.
-- **Freshness is the trade-off.** After the 10M burst, a marker record sent last was searchable after 24.5 s on Chronik vs 0.3 s on OpenSearch, and every record after 58.6 s vs 1.3 s. With the opt-in `searchable.throttle.enabled` topic config every record stayed searchable during a burst, at ~4.5× slower ingest (measured 2026-11-25, not re-taken).
+- **Freshness is the trade-off.** After the 10M burst, a marker record sent last was searchable after 16.1 s on Chronik vs 1.9 s on OpenSearch, and every record after 16.6 s vs 2.8 s (58.6 s vs 1.3 s on v2.20.9). More partitions do not help on one node: with 8 partitions ingest took 20.0 s but every record was searchable only 31.8 s after the marker, and match / term p50 rose to 1.03 / 0.79 ms (18 archives). With the opt-in `searchable.throttle.enabled` topic config every record stayed searchable during a burst, at ~4.5× slower ingest (measured 2026-11-25, not re-taken).
 
 **Reproduce:** the scripts are in [tests/search_bench](tests/search_bench) (`gen.sh` builds the deterministic corpus, `run.sh` runs Chronik, `opensearch.sh` runs OpenSearch, `queries.js` is the k6 query mix). They need `KAFKA_HOME`, `kcat`, `jq` and Docker. This run: `gen.sh <dir> 10000000`, then `AGGS=1 SETTLE_SECS=600 CHRONIK_ARCHIVE_MERGE_DELAY_SECS=60 CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS=60 run.sh <binary> <dir> <work>` and `AGGS=1 opensearch.sh <dir> <work>`. The method and intermediate tables are in [docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md](docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md) §11.
 
