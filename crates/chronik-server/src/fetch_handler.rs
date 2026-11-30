@@ -1268,7 +1268,7 @@ impl FetchHandler {
             )
             .await
             {
-                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => segment,
+                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => *segment,
                 Err(e) => {
                     // A segment the catalog names may not be in this node's store.
                     tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);

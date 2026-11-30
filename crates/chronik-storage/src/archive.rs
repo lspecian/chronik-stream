@@ -105,7 +105,11 @@ pub fn encode_raw_segment(records: &[crate::canonical_record::CanonicalRecord]) 
 /// The index of a chunked segment and where its chunks start, from the head
 /// of the file. `Ok(None)` when the head is not a chunked segment's;
 /// `Err(needed)` when the index runs past `head` (read that many bytes).
-fn parse_chunked_head(head: &[u8]) -> chronik_common::Result<Option<std::result::Result<(Vec<RawChunk>, u64), u64>>> {
+/// A chunked segment's index and where its chunks start, or the bytes of
+/// head needed to read the index.
+type ChunkedHead = std::result::Result<(Vec<RawChunk>, u64), u64>;
+
+fn parse_chunked_head(head: &[u8]) -> chronik_common::Result<Option<ChunkedHead>> {
     let Some(rest) = head.strip_prefix(RAW_SEGMENT_CHUNKED_MAGIC.as_slice()) else {
         return Ok(None);
     };
@@ -162,7 +166,7 @@ pub enum RawSegment {
     /// batch, in base-offset order.
     Canonical(Arc<Vec<crate::canonical_record::CanonicalRecord>>),
     /// The older `Segment` container.
-    Legacy(crate::Segment),
+    Legacy(Box<crate::Segment>),
 }
 
 /// A chunked raw segment's index, with what is needed to read its chunks.
@@ -268,7 +272,7 @@ pub async fn read_raw_segment(store: &dyn ObjectStore, key: &str) -> chronik_com
     }
     let data = if (head.len() as u64) < RAW_SEGMENT_HEAD_BYTES { head } else { store.get(key).await.map_err(read_err)? };
     if let Ok(segment) = crate::Segment::deserialize(data.clone()) {
-        return Ok(RawSegment::Legacy(segment));
+        return Ok(RawSegment::Legacy(Box::new(segment)));
     }
     let mut records = decode_raw_segment(&data)?;
     records.sort_by_key(|c| c.base_offset);
