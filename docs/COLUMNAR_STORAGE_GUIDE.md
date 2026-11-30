@@ -369,6 +369,32 @@ Enable bloom filters for columns you frequently filter on:
 --config columnar.bloom_filter.columns=offset,timestamp,key,customer_id
 ```
 
+### Result Cache (repeated aggregates)
+
+Dashboards ask the same aggregates every few seconds. Parquet segments never
+change once written, so each node keeps every segment's partial result of a
+repeated aggregate (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or without
+`GROUP BY` / `HAVING` / `ORDER BY` / `LIMIT`, over one topic) and only scans the
+hot buffer and segments it has not seen. Time windows on `_timestamp`
+(`>= now() - INTERVAL '1 hour'`, `BETWEEN`) are handled per segment from its
+footer time range, so a sliding window hits the cache on every refresh. Distinct
+counts, quantiles, joins and subqueries run uncached.
+
+On the 16.6M-record Thunderbird topic (3-node local cluster): `GROUP BY` over
+all archived rows p50 19 → 2 ms alone, 72 → 550 q/s at 128 concurrent (server
+nearly idle; the curl client was the limit); a sliding two-hour `GROUP BY` p50
+60 → 10 ms; the 8-shape mix at 128 concurrent p95 806 → 55 ms.
+
+| Setting | Default | |
+|---|---|---|
+| `CHRONIK_SQL_RESULT_CACHE_BYTES` | `64MB` | memory budget; `0` turns it off |
+| `CHRONIK_SQL_RESULT_CACHE_TIME_WINDOWS` | `true` | per-segment handling of `_timestamp` windows |
+| `CHRONIK_SQL_RESULT_CACHE_MIN_USES` | `2` | uses before a query is cached |
+| `CHRONIK_SQL_RESULT_CACHE_MAX_ROWS` | `10000` | largest per-segment part kept |
+
+Metrics: `chronik_sql_result_cache_hits_total`, `_misses_total`, `_bytes`,
+`_entries`. Segments in a remote object store are scanned every time.
+
 ---
 
 ## Monitoring

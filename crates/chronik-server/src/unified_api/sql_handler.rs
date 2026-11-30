@@ -364,6 +364,39 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
     }
 }
 
+/// The Parquet segments of `topic` this node answers for: exactly what its live
+/// cold table scans.
+pub(super) async fn owned_parquet_paths(state: &UnifiedApiState, topic: &str) -> Vec<String> {
+    use chronik_columnar::ParquetPathSource;
+    TopicParquetSource {
+        topic: topic.to_string(),
+        metadata_store: state.metadata_store.clone(),
+        ownership: query_ownership(state),
+    }
+    .parquet_paths()
+    .await
+}
+
+/// `topic`'s hot buffer as a table, under the same ownership rule as the
+/// registered `{topic}_hot`. `None` when the hot buffer is off.
+pub(super) fn hot_table_provider(
+    state: &UnifiedApiState,
+    topic: &str,
+) -> Option<std::sync::Arc<dyn datafusion::datasource::TableProvider>> {
+    let hot_buffer = state.hot_buffer.as_ref().filter(|h| h.is_enabled())?;
+    Some(match query_ownership(state) {
+        Some(ownership) => std::sync::Arc::new(chronik_columnar::LiveHotTableProvider::with_ownership(
+            hot_buffer.clone(),
+            topic.to_string(),
+            ownership,
+        )),
+        None => std::sync::Arc::new(chronik_columnar::LiveHotTableProvider::new(
+            hot_buffer.clone(),
+            topic.to_string(),
+        )),
+    })
+}
+
 /// Current Parquet paths for a topic: metadata store first, filesystem fallback
 /// for the window before the WalIndexer has persisted segment metadata.
 /// Non-existent paths (stale entries from previous runs) are filtered out.
@@ -537,7 +570,7 @@ fn cold_json_columns(
 /// One message column of a topic's unified view, and how the hot side
 /// computes it.
 #[derive(Debug, Clone, PartialEq)]
-struct ViewColumn {
+pub(super) struct ViewColumn {
     name: String,
     kind: JsonColKind,
     hot_expr: String,
@@ -734,11 +767,37 @@ pub struct SqlTableRegistry {
     /// The cold schema carries the projected columns, so a changed projection
     /// (a declared column, a new inferred field) re-registers it.
     cold_projection: dashmap::DashMap<String, u64>,
+    /// How each topic's current view reads it, for the SQL result cache's
+    /// per-segment and hot-only runs (`sql_result_cache`).
+    shapes: dashmap::DashMap<String, std::sync::Arc<TopicSqlShape>>,
+}
+
+/// What a topic's registered view is built from: enough to build the same view
+/// over one Parquet segment, or over the hot buffer alone.
+#[derive(Debug)]
+pub(super) struct TopicSqlShape {
+    pub(super) topic: String,
+    pub(super) base_table: String,
+    pub(super) has_hot: bool,
+    pub(super) has_cold: bool,
+    pub(super) cold_dedup: bool,
+    pub(super) view_cols: Vec<ViewColumn>,
+    pub(super) projected: Vec<chronik_columnar::projection::ColumnSpec>,
+    /// The live cold table's schema (projected columns included).
+    pub(super) cold_schema: Option<std::sync::Arc<datafusion::arrow::datatypes::Schema>>,
 }
 
 impl SqlTableRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The view shape of the topic whose SQL table name is `base_table`.
+    pub(super) fn shape_for_table(&self, base_table: &str) -> Option<std::sync::Arc<TopicSqlShape>> {
+        self.shapes
+            .iter()
+            .find(|e| e.value().base_table.eq_ignore_ascii_case(base_table))
+            .map(|e| e.value().clone())
     }
 
     fn now_ms() -> u64 {
@@ -976,96 +1035,7 @@ impl SqlHandler {
                 registered_set.contains(&base_table_name) && current == Some(composition);
 
             if !view_exists && (has_hot || has_cold) {
-                // v2.2.23: Use explicit columns for UNION to handle schema differences
-                // Hot buffer (MemTable) and cold (Parquet) may have different schemas:
-                // - Hot: Utf8, Binary types without _headers
-                // - Cold: Utf8View, BinaryView types with _headers
-                // We select only the common core columns to ensure UNION compatibility
-                //
-                // Issue #19: the string/binary columns are additionally CAST to a
-                // single canonical type on *both* sides. Letting UNION coerce
-                // Binary vs BinaryView itself trips DataFusion 44's
-                // `optimize_projections` rule ("No field named {table}._value"),
-                // which fails every query that touches `_value` or `_key` on the
-                // unified view — including `SELECT _value FROM {topic}` and any
-                // json_extract_*() aggregation. Identical casts on both sides make
-                // the union inputs schema-identical, so no coercion is inserted.
-                let core_cols = "CAST(_topic AS VARCHAR) AS _topic, _partition, _offset, \
-                                 _timestamp, _timestamp_type, CAST(_key AS BYTEA) AS _key, \
-                                 CAST(_value AS BYTEA) AS _value";
-
-                // The message columns, spelled three ways: read off the typed
-                // column on the cold side, computed from `_value` on the hot side
-                // (the same extraction the Parquet writer uses), and named
-                // plainly on the way out. The casts are identical on both sides
-                // for the same reason as above.
-                let mut hot_cols = String::from(core_cols);
-                let mut cold_cols = String::from(core_cols);
-                let mut out_extra = String::new();
-                for col in &view_cols {
-                    let ident = sql_escape(&col.name, '"');
-                    hot_cols.push_str(&format!(", {} AS \"{ident}\"", col.kind.cast(&col.hot_expr)));
-                    cold_cols.push_str(&format!(", {} AS \"{ident}\"", col.kind.cast(&format!("\"{ident}\""))));
-                    out_extra.push_str(&format!(", \"{ident}\""));
-                }
-                let hot_cols = hot_cols.as_str();
-                let cold_cols = cold_cols.as_str();
-
-                // The output column list, shared by every view shape below.
-                let out_cols = format!(
-                    "_topic, _partition, _offset, _timestamp, \
-                     _timestamp_type, _key, _value{out_extra}"
-                );
-                let out_cols = out_cols.as_str();
-
-                let view_sql = if cold_dedup {
-                    // #41: cold segments overlap, so the same (_partition, _offset)
-                    // can appear more than once. Keep exactly one row per
-                    // (_partition, _offset) — an offset is unique within a
-                    // partition, so any repeat is a duplicate. Hot is preferred
-                    // over cold (src 0 < 1) where both carry the same offset
-                    // during the flush hand-off; hot itself is never duplicated.
-                    let inner = if has_hot {
-                        format!(
-                            "SELECT {hot_cols}, 0 AS __src FROM {hot} \
-                             UNION ALL \
-                             SELECT {cold_cols}, 1 AS __src FROM {cold}",
-                            hot_cols = hot_cols,
-                            cold_cols = cold_cols,
-                            hot = hot_table_name,
-                            cold = cold_table_name
-                        )
-                    } else {
-                        format!(
-                            "SELECT {cols}, 1 AS __src FROM {cold}",
-                            cols = cold_cols,
-                            cold = cold_table_name
-                        )
-                    };
-                    format!(
-                        "SELECT {out} FROM (\
-                           SELECT {out}, ROW_NUMBER() OVER (\
-                             PARTITION BY _partition, _offset ORDER BY __src\
-                           ) AS __rn FROM ({inner})\
-                         ) WHERE __rn = 1",
-                        out = out_cols,
-                        inner = inner
-                    )
-                } else if has_hot && has_cold {
-                    // Both hot and cold available - union them with explicit columns
-                    // Hot data has priority (more recent), cold provides historical
-                    format!(
-                        "SELECT {} FROM {} UNION ALL SELECT {} FROM {}",
-                        hot_cols, hot_table_name, cold_cols, cold_table_name
-                    )
-                } else if has_hot {
-                    // Only hot data. No cold table, so no inferred JSON columns
-                    // to carry: `hot_cols` is the bare envelope here.
-                    format!("SELECT {} FROM {}", hot_cols, hot_table_name)
-                } else {
-                    // Only cold data
-                    format!("SELECT {} FROM {}", cold_cols, cold_table_name)
-                };
+                let view_sql = unified_view_sql(&view_cols, has_hot, has_cold, cold_dedup, &hot_table_name, &cold_table_name);
 
                 if let Err(e) = engine.register_view(&base_table_name, &view_sql).await {
                     warn!(
@@ -1087,6 +1057,19 @@ impl SqlHandler {
                     .await;
                 } else {
                     state.sql_tables.topics.insert(topic.clone(), composition);
+                    state.sql_tables.shapes.insert(
+                        topic.clone(),
+                        std::sync::Arc::new(TopicSqlShape {
+                            topic: topic.clone(),
+                            base_table: base_table_name.clone(),
+                            has_hot,
+                            has_cold,
+                            cold_dedup,
+                            view_cols: view_cols.clone(),
+                            projected: projected.clone(),
+                            cold_schema: cold_schema.clone(),
+                        }),
+                    );
                     info!(
                         topic = %topic,
                         view_name = %base_table_name,
@@ -1188,6 +1171,14 @@ impl SqlHandler {
         // v2.2.22: Dynamically register topics with Parquet data before query execution
         // This ensures all columnar-enabled topics are available as SQL tables
         Self::ensure_topics_registered(state, engine).await;
+
+        // A repeated aggregate is answered from per-segment parts where it can
+        // be (`sql_result_cache`); everything else runs as before.
+        if let Some(response) =
+            super::sql_result_cache::try_execute(state, engine, query, limit).await
+        {
+            return Ok(response);
+        }
 
         // Execute query
         let batches = engine
@@ -2626,4 +2617,109 @@ mod partial_answer_tests {
             "truncated must stay its own claim: {labelled}"
         );
     }
+}
+
+/// The SQL of a topic's unified view: hot UNION ALL cold (de-duplicated when
+/// `cold_dedup`), or whichever single source exists. Shared by the registered
+/// view and the SQL result cache, whose per-segment and hot-only runs must read
+/// a topic exactly as the view does.
+pub(super) fn unified_view_sql(
+    view_cols: &[ViewColumn],
+    has_hot: bool,
+    has_cold: bool,
+    cold_dedup: bool,
+    hot_table_name: &str,
+    cold_table_name: &str,
+) -> String {
+        // v2.2.23: Use explicit columns for UNION to handle schema differences
+        // Hot buffer (MemTable) and cold (Parquet) may have different schemas:
+        // - Hot: Utf8, Binary types without _headers
+        // - Cold: Utf8View, BinaryView types with _headers
+        // We select only the common core columns to ensure UNION compatibility
+        //
+        // Issue #19: the string/binary columns are additionally CAST to a
+        // single canonical type on *both* sides. Letting UNION coerce
+        // Binary vs BinaryView itself trips DataFusion 44's
+        // `optimize_projections` rule ("No field named {table}._value"),
+        // which fails every query that touches `_value` or `_key` on the
+        // unified view — including `SELECT _value FROM {topic}` and any
+        // json_extract_*() aggregation. Identical casts on both sides make
+        // the union inputs schema-identical, so no coercion is inserted.
+        let core_cols = "CAST(_topic AS VARCHAR) AS _topic, _partition, _offset, \
+                         _timestamp, _timestamp_type, CAST(_key AS BYTEA) AS _key, \
+                         CAST(_value AS BYTEA) AS _value";
+
+        // The message columns, spelled three ways: read off the typed
+        // column on the cold side, computed from `_value` on the hot side
+        // (the same extraction the Parquet writer uses), and named
+        // plainly on the way out. The casts are identical on both sides
+        // for the same reason as above.
+        let mut hot_cols = String::from(core_cols);
+        let mut cold_cols = String::from(core_cols);
+        let mut out_extra = String::new();
+        for col in view_cols.iter() {
+            let ident = sql_escape(&col.name, '"');
+            hot_cols.push_str(&format!(", {} AS \"{ident}\"", col.kind.cast(&col.hot_expr)));
+            cold_cols.push_str(&format!(", {} AS \"{ident}\"", col.kind.cast(&format!("\"{ident}\""))));
+            out_extra.push_str(&format!(", \"{ident}\""));
+        }
+        let hot_cols = hot_cols.as_str();
+        let cold_cols = cold_cols.as_str();
+
+        // The output column list, shared by every view shape below.
+        let out_cols = format!(
+            "_topic, _partition, _offset, _timestamp, \
+             _timestamp_type, _key, _value{out_extra}"
+        );
+        let out_cols = out_cols.as_str();
+
+        let view_sql = if cold_dedup {
+            // #41: cold segments overlap, so the same (_partition, _offset)
+            // can appear more than once. Keep exactly one row per
+            // (_partition, _offset) — an offset is unique within a
+            // partition, so any repeat is a duplicate. Hot is preferred
+            // over cold (src 0 < 1) where both carry the same offset
+            // during the flush hand-off; hot itself is never duplicated.
+            let inner = if has_hot {
+                format!(
+                    "SELECT {hot_cols}, 0 AS __src FROM {hot} \
+                     UNION ALL \
+                     SELECT {cold_cols}, 1 AS __src FROM {cold}",
+                    hot_cols = hot_cols,
+                    cold_cols = cold_cols,
+                    hot = hot_table_name,
+                    cold = cold_table_name
+                )
+            } else {
+                format!(
+                    "SELECT {cols}, 1 AS __src FROM {cold}",
+                    cols = cold_cols,
+                    cold = cold_table_name
+                )
+            };
+            format!(
+                "SELECT {out} FROM (\
+                   SELECT {out}, ROW_NUMBER() OVER (\
+                     PARTITION BY _partition, _offset ORDER BY __src\
+                   ) AS __rn FROM ({inner})\
+                 ) WHERE __rn = 1",
+                out = out_cols,
+                inner = inner
+            )
+        } else if has_hot && has_cold {
+            // Both hot and cold available - union them with explicit columns
+            // Hot data has priority (more recent), cold provides historical
+            format!(
+                "SELECT {} FROM {} UNION ALL SELECT {} FROM {}",
+                hot_cols, hot_table_name, cold_cols, cold_table_name
+            )
+        } else if has_hot {
+            // Only hot data. No cold table, so no inferred JSON columns
+            // to carry: `hot_cols` is the bare envelope here.
+            format!("SELECT {} FROM {}", hot_cols, hot_table_name)
+        } else {
+            // Only cold data
+            format!("SELECT {} FROM {}", cold_cols, cold_table_name)
+        };
+    view_sql
 }

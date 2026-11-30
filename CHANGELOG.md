@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SQL result cache: repeated aggregates are answered from per-segment parts.**
+  Parquet segments never change, so each node keeps every segment's partial
+  result of a repeated aggregate (COUNT/SUM/MIN/MAX/AVG, with or without
+  GROUP BY, HAVING, ORDER BY, LIMIT, over one topic) and scans only the hot
+  buffer and new segments; the parts combine with the cluster merge, and the
+  combined part of the whole segment set is cached too. `_timestamp` windows
+  (`now() - INTERVAL`, BETWEEN) are judged per segment from its footer time
+  range, so a sliding dashboard window hits on every refresh. On 16.6M
+  Thunderbird records (3-node local cluster): GROUP BY over every archived row
+  72 → 550 q/s at 128 concurrent (server nearly idle), a sliding two-hour
+  GROUP BY p50 60 → 10 ms, the 8-shape mix at 128 concurrent p95 806 → 55 ms.
+  Configurable: `CHRONIK_SQL_RESULT_CACHE_BYTES` (64MB; 0 = off),
+  `_TIME_WINDOWS` (true), `_MIN_USES` (2), `_MAX_ROWS` (10000). Distinct
+  counts, quantiles, joins, subqueries and remote object-store segments run
+  uncached. Test: `tests/cluster/e2e/sql_result_cache.sh` (10 shapes, each
+  asked three times and compared with the uncached answer, before and after
+  new data).
+
 ### Fixed
 
 - **Searches of the hot text index waited behind produce batches, and

@@ -589,6 +589,42 @@ impl ColumnarQueryEngine {
     pub fn context(&self) -> &SessionContext {
         &self.ctx
     }
+
+    /// The most rows a query may return.
+    pub fn max_rows(&self) -> usize {
+        self.config.max_rows
+    }
+
+    /// A context with this engine's configuration, functions and object
+    /// stores but an empty catalog: for running a query over a chosen part of
+    /// a topic (one Parquet segment, or only the hot buffer) under the same
+    /// table names the main catalog uses. Registering there never touches the
+    /// main catalog, so concurrent queries cannot see each other's tables.
+    pub fn scratch_context(&self) -> SessionContext {
+        let ctx = SessionContext::new_with_config_rt(self.ctx.copied_config(), self.ctx.runtime_env());
+        if let Err(e) = crate::udfs::register_udfs(&ctx) {
+            tracing::warn!("Failed to register custom UDFs on a scratch context: {}", e);
+        }
+        ctx
+    }
+
+    /// A cold table over exactly one Parquet segment, read the way the topic's
+    /// live cold table reads every segment: with `schema` (the live table's)
+    /// and its projected columns derived where the segment lacks them.
+    pub fn single_segment_table(
+        path: &str,
+        schema: Arc<datafusion::arrow::datatypes::Schema>,
+        projected: &[crate::projection::ColumnSpec],
+    ) -> Arc<dyn datafusion::datasource::TableProvider> {
+        Arc::new(
+            crate::live_parquet::LiveParquetTableProvider::new(
+                Arc::new(crate::live_parquet::StaticParquetPaths(vec![path.to_string()])),
+                schema,
+                u64::MAX,
+            )
+            .with_projected_columns(projected.to_vec()),
+        )
+    }
 }
 
 impl Default for ColumnarQueryEngine {

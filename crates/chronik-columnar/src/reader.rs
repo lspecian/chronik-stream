@@ -92,6 +92,41 @@ impl ParquetFileStats {
     }
 }
 
+/// The smallest and largest `_timestamp` (milliseconds) in a local Parquet
+/// segment, from its footer statistics: no data is read. `None` when the file
+/// cannot be opened, has no `_timestamp` column, or a row group carries no
+/// statistics for it (then the caller cannot rule any part of the file out).
+pub fn timestamp_range(path: &Path) -> Option<(i64, i64)> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::file::statistics::Statistics;
+
+    let reader = SerializedFileReader::new(File::open(path).ok()?).ok()?;
+    let meta = reader.metadata();
+    let column = meta
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|c| c.name() == "_timestamp")?;
+    let mut range: Option<(i64, i64)> = None;
+    for rg in meta.row_groups() {
+        if rg.num_rows() == 0 {
+            continue;
+        }
+        let Some(Statistics::Int64(s)) = rg.column(column).statistics() else {
+            return None;
+        };
+        let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) else {
+            return None;
+        };
+        range = Some(match range {
+            None => (lo, hi),
+            Some((a, b)) => (a.min(lo), b.max(hi)),
+        });
+    }
+    range
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

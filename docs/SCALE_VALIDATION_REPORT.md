@@ -20,6 +20,13 @@ mixed mode (60% text, 40% SQL), 4 runners ramping to 1,000 virtual users:
 | text (`/{topic}/_search`, a `match` on the message) | ~509 q/s | ~163 ms | ~321 ms | 0 |
 | SQL (`/_sql`, 8 shapes, mostly over the archived Parquet) | ~339 q/s | ~840 ms | ~4.5 s | 0 |
 
+The SQL p95 is CPU queueing, not slow queries: alone, each of the 8 shapes takes
+3–27 ms over the same 16.6M records (local 3-node cluster, 2026-11-29), and the
+mix tops out near 250 q/s with the CPU saturated, latency growing with
+concurrency from there. The SQL result cache (after v2.20.11) answers repeated
+aggregates from per-segment parts: the same mix at 128 concurrent went from p95
+806 ms to 55 ms locally.
+
 **Vector and hybrid, 20,000 Thunderbird records**, 768-dimension
 `nomic-embed-text-v1.5` embeddings from an LM Studio server on the LAN
 (`tests/k8s-perf/k6-scripts/vector-test.js`, 10 then 50 virtual users, 60 s

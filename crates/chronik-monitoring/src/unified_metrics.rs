@@ -173,6 +173,10 @@ pub struct UnifiedMetrics {
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
     pub archives_repaired: AtomicU64,          // Damaged archives rebuilt from the raw tier
+    pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
+    pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
+    pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
+    pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
     pub hot_text_searches: AtomicU64,          // Search calls
@@ -355,6 +359,10 @@ impl UnifiedMetrics {
             search_unsearchable_partitions: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
             archives_repaired: AtomicU64::new(0),
+            sql_result_cache_hits: AtomicU64::new(0),
+            sql_result_cache_misses: AtomicU64::new(0),
+            sql_result_cache_bytes: AtomicU64::new(0),
+            sql_result_cache_entries: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
             hot_text_searches: AtomicU64::new(0),
@@ -865,6 +873,18 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_archives_repaired_total Damaged archives rebuilt from the raw tier\n");
         output.push_str("# TYPE chronik_archives_repaired_total counter\n");
         output.push_str(&format!("chronik_archives_repaired_total {}\n", self.archives_repaired.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_sql_result_cache_hits_total SQL aggregate partials (per Parquet segment or segment set) served from the result cache\n");
+        output.push_str("# TYPE chronik_sql_result_cache_hits_total counter\n");
+        output.push_str(&format!("chronik_sql_result_cache_hits_total {}\n", self.sql_result_cache_hits.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_sql_result_cache_misses_total SQL aggregate partials computed because the result cache did not hold them\n");
+        output.push_str("# TYPE chronik_sql_result_cache_misses_total counter\n");
+        output.push_str(&format!("chronik_sql_result_cache_misses_total {}\n", self.sql_result_cache_misses.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_sql_result_cache_bytes Memory held by the SQL result cache\n");
+        output.push_str("# TYPE chronik_sql_result_cache_bytes gauge\n");
+        output.push_str(&format!("chronik_sql_result_cache_bytes {}\n", self.sql_result_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_sql_result_cache_entries Entries in the SQL result cache\n");
+        output.push_str("# TYPE chronik_sql_result_cache_entries gauge\n");
+        output.push_str(&format!("chronik_sql_result_cache_entries {}\n", self.sql_result_cache_entries.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_produce_search_throttle_ms_total Produce time spent waiting for search headroom (searchable.throttle.enabled)\n");
         output.push_str("# TYPE chronik_produce_search_throttle_ms_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_ms_total {}\n", self.search_throttle_ms.load(Ordering::Relaxed)));
@@ -1344,6 +1364,16 @@ impl MetricsRecorder {
     }
     pub fn record_archive_repaired() {
         global_metrics().archives_repaired.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_sql_result_cache(hits: u64, misses: u64) {
+        let m = global_metrics();
+        m.sql_result_cache_hits.fetch_add(hits, Ordering::Relaxed);
+        m.sql_result_cache_misses.fetch_add(misses, Ordering::Relaxed);
+    }
+    pub fn set_sql_result_cache_size(entries: u64, bytes: u64) {
+        let m = global_metrics();
+        m.sql_result_cache_entries.store(entries, Ordering::Relaxed);
+        m.sql_result_cache_bytes.store(bytes, Ordering::Relaxed);
     }
     pub fn record_search_throttle(waited_ms: u64, timed_out: bool) {
         let m = global_metrics();
