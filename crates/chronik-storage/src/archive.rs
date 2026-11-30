@@ -57,6 +57,29 @@ pub fn decode_raw_segment(data: &[u8]) -> chronik_common::Result<Vec<crate::cano
     bincode::deserialize(plain).map_err(|e| chronik_common::Error::Internal(format!("deserialize raw segment: {e}")))
 }
 
+/// A raw segment as read for a fetch.
+pub enum RawSegment {
+    /// The WalIndexer's format: the WAL's batches, in base-offset order.
+    Canonical(Arc<Vec<crate::canonical_record::CanonicalRecord>>),
+    /// The older `Segment` container.
+    Legacy(crate::Segment),
+}
+
+/// Read and decode a raw segment for a fetch: the WalIndexer's canonical
+/// records in base-offset order, or the older `Segment` container.
+pub async fn read_raw_segment(store: &dyn ObjectStore, key: &str) -> chronik_common::Result<RawSegment> {
+    let data = store
+        .get(key)
+        .await
+        .map_err(|e| chronik_common::Error::Internal(format!("read raw segment {key}: {e}")))?;
+    if let Ok(segment) = crate::Segment::deserialize(data.clone()) {
+        return Ok(RawSegment::Legacy(segment));
+    }
+    let mut records = decode_raw_segment(&data)?;
+    records.sort_by_key(|c| c.base_offset);
+    Ok(RawSegment::Canonical(Arc::new(records)))
+}
+
 /// One raw segment in the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedSegment {
@@ -495,6 +518,45 @@ mod tests {
             })
             .collect()
     }
+
+    async fn local_store(dir: &std::path::Path) -> Arc<dyn ObjectStore> {
+        use crate::object_store::{ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        Arc::from(ObjectStoreFactory::create(config).await.unwrap())
+    }
+
+    fn canonical(seg: RawSegment) -> Arc<Vec<CanonicalRecord>> {
+        match seg {
+            RawSegment::Canonical(c) => c,
+            RawSegment::Legacy(_) => panic!("expected canonical records"),
+        }
+    }
+
+    /// A fetch reads the WalIndexer's segment as its batches in offset order,
+    /// whatever order they were written in.
+    #[tokio::test]
+    async fn a_raw_segment_reads_back_in_offset_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let key = archived_segment_key("read-t", 0, 0, 299);
+        let mut written = batches(3);
+        written.reverse();
+        store.put(&key, bytes::Bytes::from(encode_raw_segment(&written).unwrap())).await.unwrap();
+        let read = canonical(read_raw_segment(store.as_ref(), &key).await.unwrap());
+        assert_eq!(read.iter().map(|c| c.base_offset).collect::<Vec<_>>(), vec![0, 100, 200]);
+        assert_eq!(read[1].records[5].value.as_deref(), written[1].records[5].value.as_deref());
+    }
+
 
     fn archived(base: i64, last: i64, size: u64, written_ms: u64) -> ArchivedSegment {
         ArchivedSegment {

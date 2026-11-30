@@ -25,6 +25,7 @@ tantivy = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
+serde_bytes = { workspace = true }
 serde_json = { workspace = true }
 bytes = { workspace = true }
 byteorder = { workspace = true }

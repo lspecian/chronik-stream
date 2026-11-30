@@ -353,6 +353,13 @@ impl PartitionIndex {
         Ok(())
     }
 
+    /// The lowest base offset the partition's WAL holds, from the index alone
+    /// (no record is read). `None` when it holds nothing.
+    pub async fn lowest_offset(&mut self) -> Result<Option<i64>> {
+        self.refresh().await?;
+        Ok(self.segments.values().filter_map(|m| m.min_base_offset).min())
+    }
+
     /// Records from `offset` onward, reading only the parts of the segments
     /// that can contain them.
     ///
