@@ -4500,6 +4500,10 @@ pub(crate) mod tests {
     /// first write (new partition, busy disk) and a failure before the log.
     static PAUSE_AFTER_RECORDED: std::sync::Mutex<Option<(i64, i32)>> = std::sync::Mutex::new(None);
     static FAIL_AFTER_RECORDED: std::sync::Mutex<Option<(i64, i32)>> = std::sync::Mutex::new(None);
+    /// Set once the paused write has reached the pause, so a test can send what
+    /// races it then rather than after a guessed delay (a fixed 100 ms sleep
+    /// lost the race under a loaded parallel test run).
+    static PAUSE_REACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub(super) async fn after_sequence_recorded(producer_id: i64, base_sequence: i32) -> Result<()> {
         let fail = {
@@ -4513,8 +4517,18 @@ pub(crate) mod tests {
         if fail {
             return Err(Error::Internal("injected failure before the WAL".into()));
         }
-        let hit = *PAUSE_AFTER_RECORDED.lock().unwrap() == Some((producer_id, base_sequence));
+        // Only the first write to get here pauses: a racing resend must not be
+        // held in its place.
+        let hit = {
+            let mut p = PAUSE_AFTER_RECORDED.lock().unwrap();
+            let hit = *p == Some((producer_id, base_sequence));
+            if hit {
+                *p = None;
+            }
+            hit
+        };
         if hit {
+            PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         }
         Ok(())
@@ -4542,12 +4556,17 @@ pub(crate) mod tests {
             }],
         };
         let pid = 6161;
+        PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
         *PAUSE_AFTER_RECORDED.lock().unwrap() = Some((pid, 0));
         let batch = create_test_record_batch(pid, 0, vec![("a", "1"), ("b", "2"), ("c", "3")]);
         let h = Arc::clone(&handler);
         let req = produce(batch.clone());
         let original = tokio::spawn(async move { h.handle_produce(req, 1).await });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the original never reached the pause");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let resend = handler.handle_produce(produce(batch), 2).await.unwrap();
         let original_done = original.is_finished();
         let hwm = handler
