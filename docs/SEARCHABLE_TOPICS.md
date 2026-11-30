@@ -50,7 +50,7 @@ admin.create_topics([
 
 ## Performance Impact
 
-Measured 2026-11-29 on main after v2.20.11 (PR #147, unreleased) with `tests/cluster/perf_matrix.sh` (and
+Measured 2026-12-01 on main after v2.20.11 (PR #147 and the hot-index commit fix, unreleased) with `tests/cluster/perf_matrix.sh` (and
 `PERF_SERVER_ENV=CHRONIK_DEFAULT_SEARCHABLE=true` for the searchable rows):
 `chronik-bench`, 1024 producers each waiting for its acknowledgement, 256-byte
 messages, 3 partitions, median of three runs on fresh clusters (the not-searchable column: 2026-11-28, v2.20.10; PR #147 does not touch that path). One developer
@@ -59,18 +59,23 @@ brokers and the client on it.
 
 | msg/s | not searchable | searchable | cost |
 |---|---:|---:|---:|
-| single node, acks=0 | 1,097,474 | 260,887 | −76% |
-| single node, acks=1 | 319,124 | 145,582 | −54% |
-| single node, acks=all | 310,730 | 148,402 | −52% |
-| 3 nodes, acks=0 | 230,674 | 87,928 | −62% |
-| 3 nodes, acks=1 | 108,234 | 60,882 | −44% |
-| 3 nodes, acks=all | 88,555 | 50,408 | −43% |
+| single node, acks=0 | 1,097,474 | 237,322 | −78% |
+| single node, acks=1 | 319,124 | 102,588 | −68% |
+| single node, acks=all | 310,730 | 103,783 | −67% |
+| 3 nodes, acks=0 | 230,674 | 88,207 | −62% |
+| 3 nodes, acks=1 | 108,234 | 60,897 | −44% |
+| 3 nodes, acks=all | 88,555 | 46,823 | −47% |
 
-p99 rises with it (single node, acks=1: 7.08 → 21.36 ms; 3 nodes, acks=all:
-32.09 → 58.21 ms). Before PR #147 the searchable column read 200,094 / 77,662 /
-64,742 / 86,142 / 43,974 / 33,685 msg/s: the hot index committed every 100 ms
-and spent half its CPU merging the segments that closed. The 3-node acks=0 row
-did not move: three brokers and the client saturate this one machine there.
+p99 rises with it (single node, acks=1: 7.08 → 28.09 ms; 3 nodes, acks=all:
+32.09 → 81.66 ms). History of the searchable column (single node, acks=1):
+77,662 before PR #147 (commits every 100 ms, half the CPU merging); 145,582
+after it, a figure that relied on a bug: under load the hot index's commits
+queued behind every pending add, so records were not searchable until the load
+stopped and the hot index grew past its memory cap (7.8 GB after two minutes,
+rising). With commits and the cap working, records are searchable within
+~0.5 s during the load and memory stays flat (~3.5 GB), at 102,588. The
+3-node rows barely move: three brokers and the client saturate this one
+machine.
 
 **Searchable topics cost a large share of write throughput** on this box,
 because every record is also tokenised into the in-memory hot text index
