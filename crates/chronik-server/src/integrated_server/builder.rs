@@ -749,6 +749,7 @@ impl IntegratedKafkaServerBuilder {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(HotTextConfig::default().busy_docs_per_tick),
+            commit_interval_ms,
             ..HotTextConfig::default()
         }));
 

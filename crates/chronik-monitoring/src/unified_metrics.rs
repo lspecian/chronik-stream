@@ -169,6 +169,7 @@ pub struct UnifiedMetrics {
     pub hot_text_trims: AtomicU64,             // Capacity trims
     pub hot_text_purges: AtomicU64,            // Merges that reclaimed deleted docs
     pub hot_text_docs_evicted_unarchived: AtomicU64, // Evicted at the hard cap before an archive covered them
+    pub hot_text_docs_skipped_full: AtomicU64, // Not indexed: the partition held its hard cap of records no archive covers yet
     pub search_unsearchable_offsets: AtomicU64,  // Acknowledged offsets neither hot nor archived (last coverage check)
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
@@ -355,6 +356,7 @@ impl UnifiedMetrics {
             hot_text_trims: AtomicU64::new(0),
             hot_text_purges: AtomicU64::new(0),
             hot_text_docs_evicted_unarchived: AtomicU64::new(0),
+            hot_text_docs_skipped_full: AtomicU64::new(0),
             search_unsearchable_offsets: AtomicU64::new(0),
             search_unsearchable_partitions: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
@@ -860,6 +862,8 @@ impl UnifiedMetrics {
             self.hot_text_docs_evicted.load(Ordering::Relaxed)));
         output.push_str(&format!("chronik_hot_text_docs_total{{op=\"evicted_unarchived\"}} {}\n",
             self.hot_text_docs_evicted_unarchived.load(Ordering::Relaxed)));
+        output.push_str(&format!("chronik_hot_text_docs_total{{op=\"skipped_full\"}} {}\n",
+            self.hot_text_docs_skipped_full.load(Ordering::Relaxed)));
 
         output.push_str("# HELP chronik_search_unsearchable_offsets Acknowledged offsets of led searchable partitions that neither the hot index nor an archive covers (coverage check; should be 0)\n");
         output.push_str("# TYPE chronik_search_unsearchable_offsets gauge\n");
@@ -1352,6 +1356,9 @@ impl MetricsRecorder {
     /// cap is too low for the ingest rate or the indexer is far behind.
     pub fn record_hot_text_evicted_unarchived(docs: u64) {
         global_metrics().hot_text_docs_evicted_unarchived.fetch_add(docs, Ordering::Relaxed);
+    }
+    pub fn record_hot_text_skipped_full(docs: u64) {
+        global_metrics().hot_text_docs_skipped_full.fetch_add(docs, Ordering::Relaxed);
     }
     /// The last coverage check: unsearchable offsets and the partitions holding them.
     pub fn set_search_unsearchable(offsets: u64, partitions: u64) {
