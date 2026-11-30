@@ -71,7 +71,7 @@ a=$(seg rawa); b=$(seg rawb)
 asz=$(stat -c %s "$a"); bsz=$(stat -c %s "$b")
 echo "raw segments: previous binary $asz bytes, this one $bsz bytes"
 expect "previous binary's segment is plain" "$(head -c 8 "$a" | grep -c CHRNKZ1)" "0"
-expect "this binary's segment is compressed" "$(head -c 8 "$b" | grep -c CHRNKZ1)" "1"
+expect "this binary's segment is compressed" "$(head -c 8 "$b" | grep -c CHRNKC1)" "1"
 expect "compressed to at most a third" "$([ $((bsz * 3)) -le "$asz" ] && echo yes || echo "no: $bsz vs $asz")" "yes"
 expect "plain segment read back (WAL reclaimed)" "$(consumed rawa)" "$want"
 expect "compressed segment read back (WAL reclaimed)" "$(consumed rawb)" "$want"

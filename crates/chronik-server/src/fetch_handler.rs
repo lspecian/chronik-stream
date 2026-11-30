@@ -58,6 +58,32 @@ struct SegmentInfo {
     object_key: String,
 }
 
+/// Append the wire bytes of `canonicals` overlapping `[from, below)` to `out`,
+/// up to `max_bytes` (the first batch always fits). Returns whether the budget
+/// is spent, which ends the read.
+fn append_batches(
+    canonicals: &[chronik_storage::canonical_record::CanonicalRecord],
+    key: &str,
+    from: i64,
+    below: i64,
+    max_bytes: i32,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    for c in canonicals {
+        if c.last_offset() < from || c.base_offset >= below {
+            continue;
+        }
+        let batch = c
+            .to_kafka_batch()
+            .map_err(|e| Error::Internal(format!("rebuilding batch from {}: {}", key, e)))?;
+        if !out.is_empty() && out.len() + batch.len() > max_bytes as usize {
+            return Ok(true);
+        }
+        out.extend_from_slice(&batch);
+    }
+    Ok(false)
+}
+
 /// Configuration for FetchHandler behavior
 ///
 /// There is no follower fetching (KIP-392): every node serves fetches from its
@@ -1242,24 +1268,33 @@ impl FetchHandler {
             )
             .await
             {
-                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => segment,
+                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => *segment,
                 Err(e) => {
                     // A segment the catalog names may not be in this node's store.
                     tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);
                     continue 'segments;
                 }
                 Ok(chronik_storage::archive::RawSegment::Canonical(canonicals)) => {
-                    for c in canonicals.iter() {
-                        if c.last_offset() < fetch_offset || c.base_offset >= high_watermark {
-                            continue;
+                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
+                        break 'segments;
+                    }
+                    continue 'segments;
+                }
+                // Only the chunks this fetch needs are read and decoded.
+                Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
+                    let budget = (max_bytes as usize).saturating_sub(combined_bytes.len()).max(1);
+                    let canonicals = match segment
+                        .read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("RAW→SEGMENT: {}: {}", segment_info.object_key, e);
+                            continue 'segments;
                         }
-                        let batch = c.to_kafka_batch().map_err(|e| {
-                            Error::Internal(format!("rebuilding batch from {}: {}", segment_info.object_key, e))
-                        })?;
-                        if !combined_bytes.is_empty() && combined_bytes.len() + batch.len() > max_bytes as usize {
-                            break 'segments;
-                        }
-                        combined_bytes.extend_from_slice(&batch);
+                    };
+                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
+                        break 'segments;
                     }
                     continue 'segments;
                 }
@@ -1924,6 +1959,16 @@ impl FetchHandler {
             let canonical_records: std::sync::Arc<Vec<CanonicalRecord>> =
                 match chronik_storage::archive::read_raw_segment(self.object_store.as_ref(), &object_key).await {
                     Ok(chronik_storage::archive::RawSegment::Canonical(records)) => records,
+                    Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
+                        let budget = (max_bytes as usize).saturating_sub(bytes_fetched).max(1);
+                        match segment.read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget).await {
+                            Ok(records) => std::sync::Arc::new(records),
+                            Err(e) => {
+                                warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
+                                continue;
+                            }
+                        }
+                    }
                     Ok(chronik_storage::archive::RawSegment::Legacy(_)) => {
                         error!("S3→DESERIALIZE: {} is a legacy Segment, not canonical records", object_key);
                         continue;
