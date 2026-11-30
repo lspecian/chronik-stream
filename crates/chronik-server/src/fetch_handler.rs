@@ -4,7 +4,7 @@ use chronik_common::{Result, Error};
 use chronik_common::metadata::traits::MetadataStore;
 use chronik_monitoring::MetricsRecorder;
 use chronik_protocol::{FetchRequest, FetchResponse, FetchResponseTopic, FetchResponsePartition};
-use chronik_storage::{Segment, ObjectStoreTrait, SegmentIndex};
+use chronik_storage::{ObjectStoreTrait, SegmentIndex};
 use chronik_storage::kafka_records::{KafkaRecordBatch, RecordHeader as KafkaRecordHeader, CompressionType};
 use chronik_storage::tantivy_segment::TantivySegmentReader;
 use chronik_wal::WalManager;
@@ -56,6 +56,32 @@ struct SegmentInfo {
     base_offset: i64,
     last_offset: i64,
     object_key: String,
+}
+
+/// Append the wire bytes of `canonicals` overlapping `[from, below)` to `out`,
+/// up to `max_bytes` (the first batch always fits). Returns whether the budget
+/// is spent, which ends the read.
+fn append_batches(
+    canonicals: &[chronik_storage::canonical_record::CanonicalRecord],
+    key: &str,
+    from: i64,
+    below: i64,
+    max_bytes: i32,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    for c in canonicals {
+        if c.last_offset() < from || c.base_offset >= below {
+            continue;
+        }
+        let batch = c
+            .to_kafka_batch()
+            .map_err(|e| Error::Internal(format!("rebuilding batch from {}: {}", key, e)))?;
+        if !out.is_empty() && out.len() + batch.len() > max_bytes as usize {
+            return Ok(true);
+        }
+        out.extend_from_slice(&batch);
+    }
+    Ok(false)
 }
 
 /// Configuration for FetchHandler behavior
@@ -1230,46 +1256,45 @@ impl FetchHandler {
         'segments: for segment_info in &segments {
             // A segment the catalog names may not be in this node's store; it
             // is one fewer source, not a failed fetch.
-            let data = match self.object_store.get(&segment_info.object_key).await {
-                Ok(data) => data,
-                Err(e) => {
-                    tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);
-                    continue 'segments;
-                }
-            };
-
             // The WalIndexer writes raw segments as bincode `Vec<CanonicalRecord>`
             // — the WAL's own batches, with their original wire bytes. This tier
             // only understood the older `Segment` container, so every read of an
             // indexer-written segment failed to deserialize, the error ended the
             // raw read, and archived records could only be served re-encoded by
             // the parsed fallback (which the CRC rules above exist to avoid).
-            let segment = match Segment::deserialize(data.clone()) {
-                Ok(segment) => segment,
-                Err(_) => {
-                    let mut canonicals: Vec<chronik_storage::canonical_record::CanonicalRecord> =
-                        match chronik_storage::archive::decode_raw_segment(&data) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "RAW→SEGMENT: {} is neither a Segment nor canonical records: {}",
-                                    segment_info.object_key, e
-                                );
-                                continue 'segments;
-                            }
-                        };
-                    canonicals.sort_by_key(|c| c.base_offset);
-                    for c in &canonicals {
-                        if c.last_offset() < fetch_offset || c.base_offset >= high_watermark {
-                            continue;
+            let segment = match chronik_storage::archive::read_raw_segment(
+                self.object_store.as_ref(),
+                &segment_info.object_key,
+            )
+            .await
+            {
+                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => *segment,
+                Err(e) => {
+                    // A segment the catalog names may not be in this node's store.
+                    tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);
+                    continue 'segments;
+                }
+                Ok(chronik_storage::archive::RawSegment::Canonical(canonicals)) => {
+                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
+                        break 'segments;
+                    }
+                    continue 'segments;
+                }
+                // Only the chunks this fetch needs are read and decoded.
+                Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
+                    let budget = (max_bytes as usize).saturating_sub(combined_bytes.len()).max(1);
+                    let canonicals = match segment
+                        .read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("RAW→SEGMENT: {}: {}", segment_info.object_key, e);
+                            continue 'segments;
                         }
-                        let batch = c.to_kafka_batch().map_err(|e| {
-                            Error::Internal(format!("rebuilding batch from {}: {}", segment_info.object_key, e))
-                        })?;
-                        if !combined_bytes.is_empty() && combined_bytes.len() + batch.len() > max_bytes as usize {
-                            break 'segments;
-                        }
-                        combined_bytes.extend_from_slice(&batch);
+                    };
+                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
+                        break 'segments;
                     }
                     continue 'segments;
                 }
@@ -1930,35 +1955,29 @@ impl FetchHandler {
                 object_key, segment_min, segment_max
             );
 
-            // Download segment from S3
-            let segment_data = match self.object_store.get(&object_key).await {
-                Ok(data) => data,
-                Err(e) => {
-                    warn!(
-                        "S3→DOWNLOAD: Failed to download segment {}: {}",
-                        object_key, e
-                    );
-                    continue; // Skip this segment, try others
-                }
-            };
-
-            debug!(
-                "S3→DOWNLOAD: Downloaded {} bytes from {}",
-                segment_data.len(), object_key
-            );
-
-            // The WalIndexer's raw segment: the WAL's CanonicalRecords,
-            // zstd-compressed (or plain, if written before compression)
-            let canonical_records: Vec<CanonicalRecord> = match chronik_storage::archive::decode_raw_segment(&segment_data) {
-                Ok(records) => records,
-                Err(e) => {
-                    error!(
-                        "S3→DESERIALIZE: Failed to deserialize canonical records from {}: {}",
-                        object_key, e
-                    );
-                    continue;
-                }
-            };
+            // The WalIndexer's raw segment: the WAL's CanonicalRecords.
+            let canonical_records: std::sync::Arc<Vec<CanonicalRecord>> =
+                match chronik_storage::archive::read_raw_segment(self.object_store.as_ref(), &object_key).await {
+                    Ok(chronik_storage::archive::RawSegment::Canonical(records)) => records,
+                    Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
+                        let budget = (max_bytes as usize).saturating_sub(bytes_fetched).max(1);
+                        match segment.read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget).await {
+                            Ok(records) => std::sync::Arc::new(records),
+                            Err(e) => {
+                                warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(chronik_storage::archive::RawSegment::Legacy(_)) => {
+                        error!("S3→DESERIALIZE: {} is a legacy Segment, not canonical records", object_key);
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
+                        continue; // Skip this segment, try others
+                    }
+                };
 
             debug!(
                 "S3→DESERIALIZE: Segment {} contains {} canonical record batches",
@@ -1966,7 +1985,7 @@ impl FetchHandler {
             );
 
             // Extract individual records from CanonicalRecords
-            for canonical_record in canonical_records {
+            for canonical_record in canonical_records.iter() {
                 for entry in &canonical_record.records {
                     // Filter by offset range
                     if entry.offset >= fetch_offset && entry.offset < high_watermark {
@@ -2138,7 +2157,24 @@ impl FetchHandler {
         // a genuine hole, stepped over as Kafka's consumers do.
         let mut upper = high_watermark;
         let mut later: Option<Vec<u8>> = None;
+        // A fetch below what the WAL holds (the archive serves it) read the
+        // WAL's first batch on every request only to learn where it starts,
+        // ~2ms and a 256KB read per archived fetch. The index knows where it
+        // starts: bound the colder tiers by it, and read the WAL only if they
+        // have nothing (its first batch then lets the reader move past a hole).
+        let mut wal_deferred = false;
         for tier in 0..4 {
+            if tier == 1 {
+                if let Some(wal) = self.wal_manager.as_ref() {
+                    if let Ok(Some(lowest)) = wal.lowest_offset(topic, partition).await {
+                        if lowest > fetch_offset && lowest < upper {
+                            upper = lowest;
+                            wal_deferred = true;
+                            continue;
+                        }
+                    }
+                }
+            }
             let answer = match tier {
                 0 => self.try_fetch_raw_from_buffer(topic, partition, fetch_offset, upper, max_bytes).await,
                 // A partition can have no WAL left at all — reclaimed, or never
@@ -2169,6 +2205,17 @@ impl FetchHandler {
                 }
                 _ => return Ok(Some(bytes)),
             }
+        }
+        if later.is_none() && wal_deferred {
+            // No colder tier holds the gap below the WAL: a genuine hole. The
+            // WAL's first batch is what the reader steps over it to.
+            return match self.try_fetch_raw_from_wal(topic, partition, fetch_offset, high_watermark, max_bytes).await {
+                Ok(answer) => Ok(answer),
+                Err(e) => {
+                    tracing::debug!("RAW→WAL: {}-{} unreadable from WAL ({})", topic, partition, e);
+                    Ok(None)
+                }
+            };
         }
         Ok(later)
     }

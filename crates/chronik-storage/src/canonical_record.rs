@@ -153,6 +153,7 @@ pub struct CanonicalRecord {
     /// **SERIALIZATION:**
     /// This field IS included in bincode serialization (WAL V2), so the original bytes
     /// are preserved across WAL recovery.
+    #[serde(with = "serde_bytes")]
     pub compressed_records_wire_bytes: Option<Vec<u8>>,
 
     // === v1 FORMAT PRESERVATION (Session 22 Fix) ===
@@ -174,6 +175,7 @@ pub struct CanonicalRecord {
     /// **USAGE:**
     /// In `to_kafka_batch()`, if this is Some, return these bytes unchanged (preserves CRC).
     /// Otherwise, check original_v2_wire_format or encode as v2 RecordBatch.
+    #[serde(with = "serde_bytes")]
     pub original_v1_wire_format: Option<Vec<u8>>,
 
     // === v2 FORMAT PRESERVATION (Session 25 Fix - Java Client CRC) ===
@@ -196,6 +198,7 @@ pub struct CanonicalRecord {
     /// **USAGE:**
     /// In `to_kafka_batch()`, check this FIRST. If Some, return these bytes unchanged (preserves CRC).
     /// Otherwise, encode as v2 RecordBatch.
+    #[serde(with = "serde_bytes")]
     pub original_v2_wire_format: Option<Vec<u8>>,
 }
 
@@ -209,9 +212,11 @@ pub struct CanonicalRecordEntry {
     pub timestamp: i64,
 
     /// Record key (optional)
+    #[serde(with = "serde_bytes")]
     pub key: Option<Vec<u8>>,
 
     /// Record value (optional, but usually present)
+    #[serde(with = "serde_bytes")]
     pub value: Option<Vec<u8>>,
 
     /// Record headers (key-value pairs)
@@ -228,6 +233,7 @@ pub struct RecordHeader {
     pub key: String,
 
     /// Header value (optional)
+    #[serde(with = "serde_bytes")]
     pub value: Option<Vec<u8>>,
 }
 
@@ -1196,6 +1202,100 @@ fn write_varlong(buf: &mut Vec<u8>, value: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The records as they were declared before the byte fields were read in
+    /// bulk (`serde_bytes`): every WAL record and raw segment written so far.
+    mod legacy {
+        use super::super::{CompressionType, TimestampType};
+        use serde::{Deserialize, Serialize};
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct Header {
+            pub key: String,
+            pub value: Option<Vec<u8>>,
+        }
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct Entry {
+            pub offset: i64,
+            pub timestamp: i64,
+            pub key: Option<Vec<u8>>,
+            pub value: Option<Vec<u8>>,
+            pub headers: Vec<Header>,
+            pub attributes: i8,
+        }
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct Record {
+            pub base_offset: i64,
+            pub partition_leader_epoch: i32,
+            pub producer_id: i64,
+            pub producer_epoch: i16,
+            pub base_sequence: i32,
+            pub is_transactional: bool,
+            pub is_control: bool,
+            pub compression: CompressionType,
+            pub timestamp_type: TimestampType,
+            pub base_timestamp: i64,
+            pub max_timestamp: i64,
+            pub records: Vec<Entry>,
+            pub compressed_records_wire_bytes: Option<Vec<u8>>,
+            pub original_v1_wire_format: Option<Vec<u8>>,
+            pub original_v2_wire_format: Option<Vec<u8>>,
+        }
+    }
+
+    fn legacy_record() -> legacy::Record {
+        legacy::Record {
+            base_offset: 42,
+            partition_leader_epoch: 3,
+            producer_id: 7,
+            producer_epoch: 1,
+            base_sequence: 9,
+            is_transactional: false,
+            is_control: false,
+            compression: CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: 1_700_000_000_000,
+            max_timestamp: 1_700_000_000_005,
+            records: vec![
+                legacy::Entry {
+                    offset: 0,
+                    timestamp: 0,
+                    key: Some(b"k".to_vec()),
+                    value: Some((0..=255u8).collect()),
+                    headers: vec![legacy::Header { key: "h".into(), value: Some(vec![0, 1, 2]) }, legacy::Header { key: "n".into(), value: None }],
+                    attributes: 0,
+                },
+                legacy::Entry { offset: 1, timestamp: 5, key: None, value: Some(Vec::new()), headers: vec![], attributes: 0 },
+            ],
+            compressed_records_wire_bytes: Some(vec![9; 300]),
+            original_v1_wire_format: None,
+            original_v2_wire_format: Some((0..1000).map(|i| (i % 251) as u8).collect()),
+        }
+    }
+
+    /// Bulk byte decoding changes nothing on disk: bincode writes a byte
+    /// string and a sequence of u8 identically (length, then the bytes), with
+    /// fixed-width (the `bincode::serialize` the WAL and raw segments use) and
+    /// varint lengths alike, so every record written before reads back
+    /// unchanged and every record written now reads with older code.
+    #[test]
+    fn byte_fields_keep_the_on_disk_format() {
+        use bincode::Options;
+        let old = legacy_record();
+        let old_bytes = bincode::serialize(&old).unwrap();
+        let new: CanonicalRecord = bincode::deserialize(&old_bytes).unwrap();
+        let new_bytes = bincode::serialize(&new).unwrap();
+        assert_eq!(new_bytes, old_bytes, "fixint encoding differs");
+        let back: legacy::Record = bincode::deserialize(&new_bytes).unwrap();
+        assert_eq!(back, old);
+        assert_eq!(new.records[0].value.as_deref(), old.records[0].value.as_deref());
+        assert_eq!(new.records[0].headers[0].value, Some(vec![0, 1, 2]));
+        assert!(new.records[0].headers[1].value.is_none());
+
+        let varint = bincode::DefaultOptions::new();
+        let old_v = varint.serialize(&old).unwrap();
+        let new_v: CanonicalRecord = varint.deserialize(&old_v).unwrap();
+        assert_eq!(varint.serialize(&new_v).unwrap(), old_v, "varint encoding differs");
+    }
 
     #[test]
     fn test_varint_roundtrip() {

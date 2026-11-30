@@ -372,6 +372,23 @@ impl WalManager {
         Ok(records)
     }
 
+    /// The lowest offset the partition's WAL holds, without reading a record
+    /// (`PartitionIndex::lowest_offset`). `None` when it holds nothing or has
+    /// no directory.
+    pub async fn lowest_offset(&self, topic: &str, partition: i32) -> Result<Option<i64>> {
+        let partition_dir = self.config.data_dir.join(topic).join(partition.to_string());
+        if !partition_dir.exists() {
+            return Ok(None);
+        }
+        let index = self
+            .read_index
+            .entry((topic.to_string(), partition))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(PartitionIndex::new(partition_dir, partition))))
+            .clone();
+        let mut index = index.lock().await;
+        index.lowest_offset().await
+    }
+
     /// Get the maximum offset for a partition by scanning only WAL record headers.
     /// This is dramatically more memory-efficient than `read_from` with `usize::MAX`
     /// because it skips `canonical_data` (the bulk of each record) entirely.

@@ -7,7 +7,9 @@
 # straddle's setup), PREV_BIN (the previous release, for tantivy_cross_version),
 # FORMAT_OLD_BIN (a v2.19.x binary, for raw_segment_compression and reindex: it
 # must write plain raw segments and archives without JSON columns, which no
-# v2.20 release does; those checks refuse a newer one), GROUPS_OLD_BIN
+# v2.20 release does; those checks refuse a newer one), STREAM_OLD_BIN (a v2.19.3
+# to v2.20.11 binary, for raw_segment_chunks: it writes one-stream zstd raw
+# segments), GROUPS_OLD_BIN
 # (a v2.18.x binary, for group_upgrade), kcat and a JDK, passwordless sudo (wal_write_failure
 # mounts a tmpfs), and the legacy_index_tool example built
 # (cargo build --release -p chronik-search --example legacy_index_tool).
@@ -25,6 +27,7 @@ export KAFKA_BIN="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin" CHR
 : "${LEGACY_BIN:?set LEGACY_BIN to a v2.17.0 chronik-server (search_after_archive upgrade case)}"
 : "${PREV_BIN:?set PREV_BIN to the chronik-server of the previous release (tantivy_cross_version)}"
 : "${FORMAT_OLD_BIN:?set FORMAT_OLD_BIN to a v2.19.x chronik-server (raw_segment_compression, reindex: plain raw segments, archives without JSON columns)}"
+: "${STREAM_OLD_BIN:?set STREAM_OLD_BIN to a v2.19.3..v2.20.11 chronik-server (raw_segment_chunks: one-stream zstd raw segments)}"
 : "${GROUPS_OLD_BIN:?set GROUPS_OLD_BIN to a v2.18.x chronik-server (group_upgrade: an upgrade from before catalog group offsets)}"
 export LEGACY_BIN
 OUT="$REPO/tests/cluster/data/e2e/$LABEL"; mkdir -p "$OUT"
@@ -64,6 +67,7 @@ run archive_upgrade "$E2E/archive_upgrade.sh" "$BIN" "$LABEL"
 run tantivy_cross_version_up "$E2E/tantivy_cross_version.sh" "$PREV_BIN" "$BIN" "$LABEL-up"
 run tantivy_cross_version_down "$E2E/tantivy_cross_version.sh" "$BIN" "$PREV_BIN" "$LABEL-down"
 run raw_segment_compression "$E2E/raw_segment_compression.sh" "$BIN" "$FORMAT_OLD_BIN" "$LABEL"
+run raw_segment_chunks "$E2E/raw_segment_chunks.sh" "$BIN" "$STREAM_OLD_BIN" "$LABEL"
 run epoch_without_history "$E2E/epoch_without_history.sh" "$BIN" "$LABEL"
 run epoch_trim "$E2E/epoch_trim.sh" "$BIN" "$LABEL"
 run replica_missing_history "$E2E/replica_missing_history.sh" "$BIN" "$LABEL"

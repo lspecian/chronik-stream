@@ -218,15 +218,22 @@ impl ObjectStore for LocalBackend {
                 .await
                 .map_err(|e| ObjectStoreError::Other(format!("Failed to seek: {}", e)))?;
 
-            // Read the range
+            // Read the range. One `read` returns at most what the file layer
+            // hands over in one go (tokio: 2MB), so a larger range came back
+            // silently short; read until it is full or the file ends.
             let length = (end - start + 1) as usize;
             let mut buffer = vec![0u8; length];
-            let bytes_read = reader.read(&mut buffer)
-                .await
-                .map_err(|e| ObjectStoreError::Other(format!("Failed to read range: {}", e)))?;
-            
-            // Truncate buffer to actual bytes read
-            buffer.truncate(bytes_read);
+            let mut filled = 0;
+            while filled < length {
+                let n = reader.read(&mut buffer[filled..])
+                    .await
+                    .map_err(|e| ObjectStoreError::Other(format!("Failed to read range: {}", e)))?;
+                if n == 0 {
+                    break; // end of file: the range ran past it
+                }
+                filled += n;
+            }
+            buffer.truncate(filled);
 
             Bytes::from(buffer)
         } else {
@@ -546,6 +553,27 @@ impl ObjectStore for LocalBackend {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A range larger than one file read (tokio hands over at most 2MB per
+    /// read) comes back whole, not silently short.
+    #[tokio::test]
+    async fn a_large_range_is_read_whole() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: temp_dir.path().to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            ..ObjectStoreConfig::default()
+        };
+        let backend = LocalBackend::new(config).await.unwrap();
+        let data: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        backend.put("big", Bytes::from(data.clone())).await.unwrap();
+        let got = backend.get_range("big", 100, 4 * 1024 * 1024).await.unwrap();
+        assert_eq!(got.len(), 4 * 1024 * 1024);
+        assert_eq!(&got[..], &data[100..100 + 4 * 1024 * 1024]);
+        // Past the end: what there is.
+        assert_eq!(backend.get_range("big", data.len() as u64 - 10, 100).await.unwrap().len(), 10);
+    }
 
     #[tokio::test]
     async fn test_local_backend_basic_operations() {
