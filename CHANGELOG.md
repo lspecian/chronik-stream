@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Archived reads were CPU-bound decoding byte fields one byte at a time.**
+  A consumer reading records the WAL no longer holds was served at 28.6 MB/s
+  with 10 MB fetches and 3.8 MB/s with the default 1 MB (one node, 2M x 384 B):
+  65% of the CPU went to bincode decoding `CanonicalRecord`'s byte fields
+  (key, value, header values, preserved wire bytes) element by element. They
+  are now read in bulk (`serde_bytes`); bincode writes a byte string and a u8
+  sequence identically, so WAL and raw segment files are unchanged (tested
+  against the previous declaration, fixed and varint lengths): 84 MB/s and
+  11.5 MB/s. The same decoding serves WAL recovery and archive building.
+  Every archived fetch also read the WAL's first batch only to learn where
+  the WAL starts; the WAL index answers that now, and the WAL is read only
+  when no colder tier holds the gap.
+
 - **Searches of the hot text index waited behind produce batches, and
   searchable topics wrote at a quarter of plain throughput.** Profiled with
   1024 producers to a searchable topic on one broker (74K msg/s against 307K
