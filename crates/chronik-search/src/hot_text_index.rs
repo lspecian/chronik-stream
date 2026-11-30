@@ -1238,6 +1238,22 @@ impl HotTextIndex {
             false
         } else {
             // Idle tick: no adds or deletes since the last flip.
+            // A partition at its hard cap takes no adds (`add_batch` leaves them to
+            // the archive), so it is never dirty: trimmed only on commits with
+            // work, it kept its archived docs, never had room again, and every
+            // later record was left to the archive. Trim it here once archives
+            // cover its oldest docs.
+            if guard.over_capacity() {
+                let (trimmed, unarchived) = guard.trim_to_capacity(archived_through)?;
+                if trimmed > 0 {
+                    chronik_monitoring::MetricsRecorder::record_hot_text_trim(trimmed as u64);
+                }
+                if unarchived > 0 {
+                    chronik_monitoring::MetricsRecorder::record_hot_text_evicted_unarchived(unarchived as u64);
+                    self.warn_unarchived(topic, partition, unarchived, archived_through);
+                }
+                self.held.insert((topic.to_string(), partition), guard.doc_count);
+            }
             guard.idle_ticks = guard.idle_ticks.saturating_add(1);
             if guard.idle_ticks >= Self::WRITER_IDLE_RELEASE_TICKS && guard.writer.is_some() {
                 trace!(topic, partition, "hot text: releasing idle writer");
@@ -1979,9 +1995,12 @@ mod tests {
     async fn hard_cap_bounds_memory_and_counts_unarchived() {
         let idx = capped(50, 200);
         let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
-        idx.add_batch("t", 0, &docs).await.unwrap();
+        // Straight into the partition: the add path stops at the hard cap
+        // (`adds_stop_at_the_hard_cap_and_ask_for_their_archive`), and this is
+        // about the trim, which bounds memory however the docs got there.
         let part = idx.get_or_create("t", 0).unwrap();
         let mut guard = part.write().await;
+        guard.add_batch(&docs).unwrap();
         guard.make_visible().unwrap();
         let (evicted, unarchived) = guard.trim_to_capacity(None).unwrap();
         assert_eq!((evicted, unarchived), (300, 300));
@@ -1995,6 +2014,36 @@ mod tests {
         let (evicted, unarchived) = guard.trim_to_capacity(Some(399)).unwrap();
         assert_eq!((evicted, unarchived), (300, 200));
         assert_eq!(guard.min_offset, Some(600));
+    }
+
+    /// At the hard cap an add indexes what fits, oldest first, and leaves the
+    /// rest to the archive (indexing it would only have the next commit evict
+    /// it again), asking for the archive until it covers them.
+    #[tokio::test]
+    async fn adds_stop_at_the_hard_cap_and_ask_for_their_archive() {
+        let idx = capped(50, 200);
+        let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
+        idx.add_batch("t", 0, &docs).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(offsets(&idx).await, (0..200).collect::<Vec<_>>(), "the oldest 200, contiguous");
+        {
+            let part = idx.get_or_create("t", 0).unwrap();
+            assert_eq!(part.read().await.skipped_through, Some(499));
+        }
+        // Full: a further add indexes nothing.
+        idx.add_batch("t", 0, &[make_doc(500, "payload")]).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(offsets(&idx).await.len(), 200);
+        // Once the archive covers everything left out, the request stops and
+        // archived docs are trimmed to make room again.
+        idx.note_archived("t", 0, 500);
+        idx.commit("t", 0).await.unwrap(); // an idle commit: trims, clears the request
+        idx.add_batch("t", 0, &[make_doc(501, "payload")]).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        let part = idx.get_or_create("t", 0).unwrap();
+        assert_eq!(part.read().await.skipped_through, None);
+        drop(part);
+        assert!(offsets(&idx).await.contains(&501), "room again once archived docs are trimmed");
     }
 
     /// Steady trimming leaves deleted docs behind; they are merged away
