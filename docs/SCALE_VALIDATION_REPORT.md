@@ -23,7 +23,7 @@ mixed mode (60% text, 40% SQL), 4 runners ramping to 1,000 virtual users:
 The SQL p95 is CPU queueing, not slow queries: alone, each of the 8 shapes takes
 3–27 ms over the same 16.6M records (local 3-node cluster, 2026-11-29), and the
 mix tops out near 250 q/s with the CPU saturated, latency growing with
-concurrency from there. The SQL result cache (after v2.20.11) answers repeated
+concurrency from there. The SQL result cache (v2.21.0) answers repeated
 aggregates from per-segment parts: the same mix at 128 concurrent went from p95
 806 ms to 55 ms locally.
 

@@ -50,7 +50,7 @@ admin.create_topics([
 
 ## Performance Impact
 
-Measured 2026-12-01 on main after v2.20.11 (PR #147 and the hot-index commit fix, unreleased) with `tests/cluster/perf_matrix.sh` (and
+Measured 2026-12-01 on v2.21.0 with `tests/cluster/perf_matrix.sh` (and
 `PERF_SERVER_ENV=CHRONIK_DEFAULT_SEARCHABLE=true` for the searchable rows):
 `chronik-bench`, 1024 producers each waiting for its acknowledgement, 256-byte
 messages, 3 partitions, median of three runs on fresh clusters (the not-searchable column: 2026-11-28, v2.20.10; PR #147 does not touch that path). One developer
