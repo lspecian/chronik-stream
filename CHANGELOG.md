@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.21.0] - 2026-12-01
+
+**Upgrade note:** raw archive segments are now written in a chunked format
+(`CHRNKC1`) that versions before 2.21.0 cannot read. Upgrading is safe (every
+older format still reads); rolling a node back to 2.20.x after it has archived
+segments leaves those segments unreadable to it. Searchable-topic write
+throughput is lower than 2.20.11 measured (~35%; see Fixed): the earlier figure
+came from a hot index that stopped committing under load.
+
 ### Added
 
 - **SQL result cache: repeated aggregates are answered from per-segment parts.**

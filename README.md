@@ -271,7 +271,7 @@ Stated up front, so you don't have to dig for them:
 
 ## Benchmarks and Validation
 
-### Search Latency vs OpenSearch (main after v2.20.11, 2026-12-01)
+### Search Latency vs OpenSearch (v2.21.0, 2026-12-01)
 
 p50 latency under load:
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Chronik Stream is a high-performance Kafka-compatible streaming platform written in Rust that implements the Kafka wire protocol with comprehensive Write-Ahead Log (WAL) durability and automatic recovery. Current version: v2.20.11.
+Chronik Stream is a high-performance Kafka-compatible streaming platform written in Rust that implements the Kafka wire protocol with comprehensive Write-Ahead Log (WAL) durability and automatic recovery. Current version: v2.21.0.
 
 **Key Differentiators:**
 - Full Kafka protocol compatibility tested with real clients (kafka-python, confluent-kafka, KSQL, Apache Flink)
@@ -998,7 +998,7 @@ Producer → WAL (fsync) → Response  (~2-10ms)
 
 **Query availability latency**:
 - Kafka Fetch: Immediate
-- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on; measured p50 19 ms / p95 120 ms for a single record, after v2.20.11); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
+- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on; measured p50 19 ms / p95 120 ms for a single record, v2.21.0); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
 - SQL queries: ~1s (HotDataBuffer) for recent data, 30-60s for cold Parquet-only topics
 - Vector search: < 150ms with a local embedder, < 500ms with OpenAI (HP Phase 2, default on; measured p50 17 ms / p95 23 ms with a mock embedder, v2.20.10). Falls back to 30–90s if `CHRONIK_HOT_VECTOR_ENABLED=false`.
 
