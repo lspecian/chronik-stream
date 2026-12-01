@@ -5,10 +5,10 @@
 # One node with a tiny hot index (soft cap 5,000, hard cap 20,000) and 8
 # pipelining producers sending batches of up to 10,000, so a 300,000-record
 # burst into one partition outruns archiving:
-#   - throttle off (control): the hot index evicts records no archive holds
-#     (chronik_hot_text_docs_total{op="evicted_unarchived"} > 0) — the test can
-#     see the gap it is about;
-#   - throttle on: none evicted unarchived, the coverage gauge stays 0 at every
+#   - throttle off (control): the hot index leaves out records no archive holds
+#     yet — skipped at its hard cap (op="skipped_full") or evicted
+#     (op="evicted_unarchived"), > 0 — the test can see the gap it is about;
+#   - throttle on: none left out either way, the coverage gauge stays 0 at every
 #     check, produce waited (chronik_produce_search_throttle_ms_total > 0), and
 #     every record is searchable at the end.
 #
@@ -70,9 +70,10 @@ start
 T=burst
 $K/kafka-topics.sh --bootstrap-server $B --create --topic $T --partitions 1 --replication-factor 1 >/dev/null 2>&1
 burst $T >/dev/null
-lost=$(metric 'chronik_hot_text_docs_total{op="evicted_unarchived"}')
-if [ "${lost:-0}" -gt 0 ]; then echo "  ok   records evicted before archived: $lost"
-else echo "  FAIL control: the burst did not outrun archiving (evicted_unarchived=${lost:-0}); nothing to test"; fail=1; fi
+left_out() { echo $(( $(metric 'chronik_hot_text_docs_total{op="evicted_unarchived"}' | sed 's/^$/0/') + $(metric 'chronik_hot_text_docs_total{op="skipped_full"}' | sed 's/^$/0/') )); }
+lost=$(left_out)
+if [ "$lost" -gt 0 ]; then echo "  ok   records left out of the hot index before archived: $lost"
+else echo "  FAIL control: the burst did not outrun archiving (none skipped or evicted unarchived); nothing to test"; fail=1; fi
 stop
 
 echo "throttle on:"
@@ -82,7 +83,7 @@ $K/kafka-topics.sh --bootstrap-server $B --create --topic $T --partitions 1 --re
 $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $T \
   --add-config searchable.throttle.enabled=true >/dev/null
 worst=$(burst $T)
-expect "records evicted before archived" "$(metric 'chronik_hot_text_docs_total{op="evicted_unarchived"}')" "0"
+expect "records left out of the hot index before archived" "$(left_out)" "0"
 expect "worst coverage gauge during the burst" "$worst" "0"
 waited=$(metric chronik_produce_search_throttle_ms_total)
 if [ "${waited:-0}" -gt 0 ]; then echo "  ok   produce waited: ${waited} ms"
