@@ -1914,70 +1914,32 @@ impl IntegratedKafkaServerBuilder {
             warn!("Topic deletion cleanup not wired: a deleted topic's archive will outlive it");
             return;
         };
-        let index = self.wal_indexer.as_ref().map(|indexer| indexer.segment_index().clone());
-        let vectors = self.wal_indexer.as_ref().map(|indexer| indexer.vector_index_manager().clone());
+        let purge = crate::deleted_topics::TopicPurge {
+            store,
+            index: self.wal_indexer.as_ref().map(|indexer| indexer.segment_index().clone()),
+            wal_manager,
+            produce_handler,
+            vectors: self.wal_indexer.as_ref().map(|indexer| indexer.vector_index_manager().clone()),
+        };
         let runtime = tokio::runtime::Handle::current();
 
+        let on_delete = purge.clone();
         metadata.on_topic_deleted(Arc::new(move |topic: String| {
-            let vectors = vectors.clone();
-            let (store, index, wal_manager, produce_handler) =
-                (store.clone(), index.clone(), wal_manager.clone(), produce_handler.clone());
+            let purge = on_delete.clone();
             runtime.spawn(async move {
-                produce_handler.forget_topic(&topic);
-                wal_manager.cleanup_topic(&topic).await;
-                // Its vector indexes too: left behind they were listed by
-                // `/_vector/topics` forever, and a topic recreated under the
-                // same name would have served the old one's vectors.
-                if let Some(vectors) = &vectors {
-                    match vectors.clear_topic_with_snapshots(&topic).await {
-                        Ok(n) if n > 0 => info!("Deleted topic {}: removed its vector index ({} vectors)", topic, n),
-                        Ok(_) => {}
-                        Err(e) => warn!("Deleted topic {}: could not remove its vector index: {}", topic, e),
-                    }
-                }
-
-                let partitions = match chronik_storage::archive::archived_partitions(
-                    store.as_ref(),
-                    index.as_ref(),
-                    &topic,
-                )
-                .await
-                {
-                    Ok(partitions) => partitions,
-                    Err(e) => {
-                        warn!("Deleted topic {}: cannot list its archive to remove it: {}", topic, e);
-                        return;
-                    }
-                };
-                let mut removed = 0usize;
-                for partition in &partitions {
-                    // The indexer holds this while it archives; without it a
-                    // pass in flight re-archives what this removes.
-                    let lock = wal_manager.archive_lock(&topic, *partition);
-                    let _archiving = lock.lock().await;
-                    match chronik_storage::archive::truncate_archive(
-                        store.as_ref(),
-                        index.as_ref(),
-                        &topic,
-                        *partition,
-                        0,
-                    )
-                    .await
-                    {
-                        Ok(cut) => removed += cut.removed,
-                        Err(e) => warn!(
-                            "Deleted topic {}: could not remove the archive of partition {}: {}",
-                            topic, partition, e
-                        ),
-                    }
-                }
-                info!(
-                    "Deleted topic {}: removed its WAL, local state and {} archived segment(s) across {} partition(s)",
-                    topic, removed, partitions.len()
-                );
+                purge.purge_topic(&topic).await;
             });
         }));
         info!("✅ Topic deletion cleanup wired (archive, WAL, offsets, epochs)");
+
+        // Topics deleted before this cleanup existed left their archives;
+        // the sweep removes what the catalog no longer knows.
+        if let Some(catalog_store) = self.metadata_store.clone() {
+            let catalog = self.cluster_catalog.clone();
+            let caught_up: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || catalog.as_ref().is_none_or(|c| c.is_caught_up()));
+            crate::deleted_topics::start_sweep(purge, catalog_store, caught_up);
+        }
     }
 
     /// Stage 19: repair partitions the catalog assigns to nobody.

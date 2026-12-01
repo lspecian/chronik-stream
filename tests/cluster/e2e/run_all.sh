@@ -52,6 +52,7 @@ run divergence_archived env DIVERGE_ARCHIVED=1 ./tests/cluster/local_divergence.
 run divergence_plain ./tests/cluster/local_divergence.sh
 run planted_archive "$E2E/planted_archive.sh" "$BIN" "$LABEL"
 run recreate "$E2E/recreate.sh" "$BIN" "$LABEL"
+run deleted_topic_archives "$E2E/deleted_topic_archives.sh" "$BIN" "$SETUP_BIN" "$LABEL"
 run reclaim_restart "$E2E/reclaim_restart.sh" "$BIN" "$LABEL"
 run single_copy "$E2E/single_copy.sh" "$BIN" "$LABEL"
 run straddle "$E2E/straddle.sh" "$BIN" "$LABEL"

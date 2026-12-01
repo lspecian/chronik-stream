@@ -354,7 +354,7 @@ pub async fn search_all(
                 None => index.get_all_segments().await,
             };
             match segments {
-                Ok(segments) => Some(segments),
+                Ok(segments) => Some(api.live_segments(segments).await),
                 Err(e) => {
                     debug!("segment lookup for the cold search failed: {}", e);
                     None
@@ -523,7 +523,7 @@ pub async fn search_index(
     // its page bounds what an archive must beat (crate::ranking::Floor).
     let segments = match api.wal_indexer() {
         Some(wal_indexer) => match wal_indexer.segment_index().get_segments_for_topic(&index).await {
-            Ok(segments) => Some(segments),
+            Ok(segments) => Some(api.live_segments(segments).await),
             Err(e) => {
                 debug!(topic = %index, "segment lookup for the cold search failed: {}", e);
                 None
@@ -1091,7 +1091,7 @@ async fn count_and_aggregate(
 
     // Archived segments.
     if let (Some(wal_indexer), Some(cache)) = (api.wal_indexer(), api.cold_cache()) {
-        let segments = wal_indexer.segment_index().get_segments_for_topic(topic).await.unwrap_or_default();
+        let segments = api.live_segments(wal_indexer.segment_index().get_segments_for_topic(topic).await.unwrap_or_default()).await;
         let window = required_time_window(request.query.as_ref());
         let store = wal_indexer.object_store();
         let shared = Arc::new((request.clone(), aggs.cloned()));

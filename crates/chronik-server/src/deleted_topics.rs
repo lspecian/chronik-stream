@@ -1,0 +1,198 @@
+//! What a deleted topic leaves on a node, and removing it.
+//!
+//! Deleting a topic removes, on every node, its WAL, its local state, its
+//! vector index and its archive (raw, Tantivy and Parquet segments)
+//! ([`purge_topic`], run from the catalog's deletion event). Topics deleted
+//! before that cleanup existed (v2.16.10) left their archives behind: on one
+//! node of a live cluster, 123 deleted topics still held 211 search archives,
+//! and an all-topic search answered with their records. So a sweep also looks
+//! for archives of topics the catalog does not know and removes them the same
+//! way ([`start_sweep`]).
+//!
+//! The sweep is careful about what "deleted" means: it runs only while this
+//! node's catalog is caught up (a node behind would not know a topic created
+//! meanwhile), removes a topic only when two passes in a row found it absent
+//! (a create landing between listing and lookup is seen by the next pass), and
+//! never touches internal `__` topics. `CHRONIK_DELETED_TOPIC_SWEEP=false`
+//! turns it off; `CHRONIK_DELETED_TOPIC_SWEEP_DELAY_SECS` (300) and
+//! `_INTERVAL_SECS` (1800) pace it.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chronik_common::metadata::traits::MetadataStore;
+use chronik_storage::segment_index::SegmentIndex;
+use chronik_storage::ObjectStoreTrait;
+use chronik_wal::WalManager;
+use tracing::{info, warn};
+
+use crate::produce_handler::ProduceHandler;
+
+/// Everything a deleted topic's removal touches on this node.
+#[derive(Clone)]
+pub struct TopicPurge {
+    pub store: Arc<dyn ObjectStoreTrait>,
+    pub index: Option<Arc<SegmentIndex>>,
+    pub wal_manager: Arc<WalManager>,
+    pub produce_handler: Arc<ProduceHandler>,
+    pub vectors: Option<Arc<chronik_columnar::VectorIndexManager>>,
+}
+
+impl TopicPurge {
+    /// Remove `topic`'s WAL, local state, vector index and archive from this
+    /// node. Returns how many archived segments went.
+    pub async fn purge_topic(&self, topic: &str) -> usize {
+        self.produce_handler.forget_topic(topic);
+        self.wal_manager.cleanup_topic(topic).await;
+        // Its vector indexes too: left behind they were listed by
+        // `/_vector/topics` forever, and a topic recreated under the same name
+        // would have served the old one's vectors.
+        if let Some(vectors) = &self.vectors {
+            match vectors.clear_topic_with_snapshots(topic).await {
+                Ok(n) if n > 0 => info!("Deleted topic {}: removed its vector index ({} vectors)", topic, n),
+                Ok(_) => {}
+                Err(e) => warn!("Deleted topic {}: could not remove its vector index: {}", topic, e),
+            }
+        }
+        let partitions =
+            match chronik_storage::archive::archived_partitions(self.store.as_ref(), self.index.as_ref(), topic).await {
+                Ok(partitions) => partitions,
+                Err(e) => {
+                    warn!("Deleted topic {}: cannot list its archive to remove it: {}", topic, e);
+                    return 0;
+                }
+            };
+        let mut removed = 0usize;
+        for partition in &partitions {
+            // The indexer holds this while it archives; without it a pass in
+            // flight re-archives what this removes.
+            let lock = self.wal_manager.archive_lock(topic, *partition);
+            let _archiving = lock.lock().await;
+            match chronik_storage::archive::truncate_archive(self.store.as_ref(), self.index.as_ref(), topic, *partition, 0)
+                .await
+            {
+                Ok(cut) => removed += cut.removed,
+                Err(e) => warn!("Deleted topic {}: could not remove the archive of partition {}: {}", topic, partition, e),
+            }
+        }
+        info!(
+            "Deleted topic {}: removed its WAL, local state and {} archived segment(s) across {} partition(s)",
+            topic,
+            removed,
+            partitions.len()
+        );
+        removed
+    }
+
+    /// Topics this node holds archives of: in the search catalogue or under
+    /// the raw segment prefix.
+    async fn archived_topics(&self) -> BTreeSet<String> {
+        let mut topics = BTreeSet::new();
+        if let Some(index) = &self.index {
+            if let Ok(segments) = index.get_all_segments().await {
+                topics.extend(segments.into_iter().map(|s| s.topic));
+            }
+        }
+        match self.store.list("segments/").await {
+            Ok(objects) => topics.extend(objects.into_iter().filter_map(|o| {
+                let rest = o.key.strip_prefix("segments/")?;
+                let (topic, after) = rest.split_once('/')?;
+                // `segments/<topic>/<partition>/<file>`: raw segments only.
+                after.split('/').next()?.parse::<i32>().ok()?;
+                Some(topic.to_string())
+            })),
+            Err(e) => warn!("Deleted-topic sweep: cannot list raw segments: {}", e),
+        }
+        topics
+    }
+}
+
+/// Topics found absent in both `previous` and `now`: what a pass may remove.
+fn confirmed(previous: &HashSet<String>, now: &HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = now.intersection(previous).cloned().collect();
+    out.sort();
+    out
+}
+
+/// Archived topics the catalog does not know, internal ones excluded.
+async fn absent_topics(purge: &TopicPurge, metadata: &dyn MetadataStore) -> HashSet<String> {
+    let mut absent = HashSet::new();
+    for topic in purge.archived_topics().await {
+        if topic.starts_with("__") {
+            continue;
+        }
+        // Only a definite "no such topic" counts; an error is not absence.
+        if matches!(metadata.get_topic(&topic).await, Ok(None)) {
+            absent.insert(topic);
+        }
+    }
+    absent
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Start the sweep for archives of deleted topics (see module docs).
+/// `caught_up` says whether this node's catalog is current enough to trust
+/// "this topic does not exist".
+pub fn start_sweep(
+    purge: TopicPurge,
+    metadata: Arc<dyn MetadataStore>,
+    caught_up: Arc<dyn Fn() -> bool + Send + Sync>,
+) {
+    let enabled = std::env::var("CHRONIK_DELETED_TOPIC_SWEEP")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+        .unwrap_or(true);
+    if !enabled {
+        info!("Deleted-topic sweep off (CHRONIK_DELETED_TOPIC_SWEEP=false)");
+        return;
+    }
+    let delay = Duration::from_secs(env_secs("CHRONIK_DELETED_TOPIC_SWEEP_DELAY_SECS", 300));
+    let interval = Duration::from_secs(env_secs("CHRONIK_DELETED_TOPIC_SWEEP_INTERVAL_SECS", 1800).max(1));
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let mut previous: HashSet<String> = HashSet::new();
+        loop {
+            if caught_up() {
+                let now = absent_topics(&purge, metadata.as_ref()).await;
+                let doomed = confirmed(&previous, &now);
+                if !doomed.is_empty() {
+                    info!(
+                        topics = doomed.len(),
+                        "Deleted-topic sweep: removing what topics absent from the catalog on two passes left on this node"
+                    );
+                }
+                for topic in &doomed {
+                    purge.purge_topic(topic).await;
+                }
+                // What was removed needs no second look; what is newly absent
+                // waits for the next pass.
+                previous = now.into_iter().filter(|t| !doomed.contains(t)).collect();
+            } else {
+                // Behind the catalog: nothing seen now can be trusted, and
+                // nothing seen before may be confirmed by a later pass alone.
+                previous.clear();
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+    info!("✅ Deleted-topic sweep started (archives of topics the catalog no longer has)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_topics_absent_on_two_passes_are_confirmed() {
+        assert!(confirmed(&set(&[]), &set(&["a", "b"])).is_empty(), "first sighting waits");
+        assert_eq!(confirmed(&set(&["a", "b"]), &set(&["b", "c"])), vec!["b".to_string()]);
+        assert!(confirmed(&set(&["a"]), &set(&[])).is_empty(), "back in the catalog: kept");
+    }
+}

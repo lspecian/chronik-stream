@@ -29,8 +29,10 @@ pub fn create_search_api_with_hot(
     wal_indexer: Arc<WalIndexer>,
     index_base_path: &str,
     hot_text_index: Option<Arc<chronik_search::hot_text_index::HotTextIndex>>,
+    topics: Arc<dyn chronik_common::metadata::traits::MetadataStore>,
 ) -> Result<Arc<SearchApi>, chronik_common::Error> {
-    let mut api = SearchApi::new_with_wal_indexer(wal_indexer, index_base_path.to_string())?;
+    // Archives of topics that no longer exist stay out of answers.
+    let mut api = SearchApi::new_with_wal_indexer(wal_indexer, index_base_path.to_string())?.with_topics(topics);
     if let Some(hot) = hot_text_index {
         api = api.with_hot_text_index(hot);
     }
