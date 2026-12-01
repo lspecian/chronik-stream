@@ -29,6 +29,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The hot text index stopped committing under load, and its memory cap went
+  unenforced.** Its commits took the partition lock behind every queued add,
+  and the commit timer went through partitions one at a time, so under a burst
+  or sustained load almost nothing became searchable until the load stopped
+  (7.7M records indexed, 59,619 searchable) and the per-partition caps, enforced
+  only at commits, did not hold (7.8 GB after two minutes of load, rising).
+  - The timer skips a partition whose lock is busy; a busy partition commits
+    from its add path once its commit is due.
+  - At the hard cap (`CHRONIK_HOT_TEXT_HARD_MAX_DOCS`) an add indexes what fits
+    and leaves the rest to the archive (`chronik_hot_text_docs_total{op=
+    "skipped_full"}`), asking the indexer to archive the partition now:
+    indexing them only had the next commit evict them again (9M of a 10M
+    burst), CPU the archiver needed. A full partition is trimmed on idle
+    commits too, or it never had room again.
+
+  Under 1024 producers on one node: records searchable within ~0.5 s during
+  the load (catch-up after it 1–3 s, was 24–32 s), memory flat at ~3.5 GB.
+  Searchable-topic throughput, single node acks=1: 102,588 msg/s. The 134–162K
+  reported for the hot-index change above, and 145,582 in the docs, relied on
+  this bug. A 10M-record burst into one partition is searchable 45.5 s after
+  it ends (16.6 s in a run where the stalled commits happened to release the
+  whole backlog at once; 70+ s in others): past the hard cap a burst becomes
+  searchable at the rate archives are built.
+
 - **Archived reads decoded a whole raw segment for every fetch.** A raw
   segment was one zstd stream of a sealed WAL segment (tens of MB), so a
   fetch of 1 MB decompressed and decoded all of it. New raw segments are

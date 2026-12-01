@@ -137,6 +137,10 @@ pub struct HotTextConfig {
     /// Records per tick, on average since the last commit, that make a
     /// partition busy (`CHRONIK_HOT_TEXT_BUSY_DOCS_PER_TICK`).
     pub busy_docs_per_tick: usize,
+    /// The commit timer's interval (`CHRONIK_HOT_TEXT_COMMIT_INTERVAL_MS`). A
+    /// partition whose adds keep its lock busy commits from the add path once
+    /// `busy_commit_ticks` intervals have passed since it last did.
+    pub commit_interval_ms: u64,
 }
 
 impl HotTextConfig {
@@ -173,6 +177,7 @@ impl Default for HotTextConfig {
             burst_threshold_docs: 2_000,
             busy_commit_ticks: 5,
             busy_docs_per_tick: 500,
+            commit_interval_ms: 100,
         }
     }
 }
@@ -352,6 +357,12 @@ struct HotPartitionIndex {
     idle_ticks: u8,
     /// Commit ticks skipped in a row while busy (see `defer_commit`).
     deferred_ticks: u32,
+    /// When buffered docs last became visible (a commit with work).
+    last_visible: std::time::Instant,
+    /// The highest offset an add left out at the hard cap (`add_batch`): until
+    /// an archive covers it, those records are searchable nowhere, so every
+    /// commit asks the indexer to archive the partition now.
+    skipped_through: Option<i64>,
     reader: IndexReader,
     /// HP-3 Item 2: most recent produce timestamp (ms since epoch) added to
     /// this partition. Sampled at commit time to report visibility lag.
@@ -449,6 +460,8 @@ impl HotPartitionIndex {
             dirty: false,
             idle_ticks: 0,
             deferred_ticks: 0,
+            last_visible: std::time::Instant::now(),
+            skipped_through: None,
             reader,
             last_add_produce_ts_ms: None,
             topic_field,
@@ -603,6 +616,7 @@ impl HotPartitionIndex {
             .reload()
             .map_err(|e| anyhow!("hot reader reload: {}", e))?;
         self.dirty = false;
+        self.last_visible = std::time::Instant::now();
         Ok(true)
     }
 
@@ -1046,10 +1060,40 @@ impl HotTextIndex {
         // index to its hard cap and were evicted as if unarchived.)
         let part = self.get_or_create(topic, partition)?;
         let mut guard = part.write().await;
+        // At the hard cap the partition holds only records no archive covers
+        // yet (archived ones are trimmed first). Indexing more would only have
+        // the next commit evict the oldest of them again, unsearchable until
+        // archived either way: under a 10M-record burst 9M records were indexed
+        // and then thrown away, and that CPU was the archiver's. Index what
+        // fits, oldest first so the hot range stays contiguous; the archive
+        // covers the rest.
+        let room = self.config.hard_max_docs_per_partition.saturating_sub(guard.doc_count);
+        let docs = if docs.len() > room {
+            chronik_monitoring::MetricsRecorder::record_hot_text_skipped_full((docs.len() - room) as u64);
+            let last = docs.iter().map(|d| d.offset).max();
+            guard.skipped_through = guard.skipped_through.max(last);
+            chronik_storage::wal_indexer::request_indexing(topic, partition);
+            if room == 0 {
+                return Ok(());
+            }
+            &docs[..room]
+        } else {
+            docs
+        };
         guard.add_batch(docs)?;
         // Counted from here, not from the next commit (see pending_docs).
         self.held.insert((topic.to_string(), partition), guard.doc_count);
         chronik_monitoring::MetricsRecorder::record_hot_text_add(docs.len() as u64);
+        // The commit timer skips a partition whose lock is busy (`commit_if_free`),
+        // and under a burst its adds keep it busy: commit here once a commit is
+        // as overdue as a busy partition's ever gets (`busy_commit_ticks`
+        // intervals), so records become visible while the backlog drains.
+        let due = std::time::Duration::from_millis(
+            self.config.commit_interval_ms.saturating_mul(self.config.busy_commit_ticks.max(1) as u64),
+        );
+        if guard.dirty && guard.last_visible.elapsed() >= due {
+            self.commit_locked(topic, partition, &mut guard, true)?;
+        }
         // Burst cap: during bulk topic creation thousands of partitions acquire
         // writers within one commit window and the sequential commit timer cannot
         // release them fast enough — unbounded writers OOM the node. Once too
@@ -1089,74 +1133,146 @@ impl HotTextIndex {
     /// one Tantivy writer per partition held forever OOM-killed nodes at a few
     /// thousand topics.
     pub async fn commit(&self, topic: &str, partition: i32) -> Result<()> {
-        let archived_through = self.archived_through(topic, partition);
+        let Some(entry) = self.partitions.get(&(topic.to_string(), partition)) else {
+            return Ok(());
+        };
+        let part = entry.clone();
+        drop(entry);
         let remove_entry = {
-            let Some(entry) = self.partitions.get(&(topic.to_string(), partition)) else {
+            let mut guard = part.write().await;
+            self.commit_locked(topic, partition, &mut guard, false)?
+        };
+        self.finish_commit(topic, partition, remove_entry);
+        Ok(())
+    }
+
+    /// The commit timer's path. A partition whose lock is held is being added
+    /// to, and its add path commits it when due (`add_batch`): waiting for the
+    /// lock here queued the timer behind every pending produce batch, so during
+    /// a burst nothing became visible until the backlog drained (7.7M records
+    /// indexed, 59,619 searchable), and every partition after it in the round
+    /// waited too.
+    pub async fn commit_if_free(&self, topic: &str, partition: i32) -> Result<()> {
+        let Some(entry) = self.partitions.get(&(topic.to_string(), partition)) else {
+            return Ok(());
+        };
+        let part = entry.clone();
+        drop(entry);
+        let remove_entry = {
+            let Ok(mut guard) = part.try_write() else {
                 return Ok(());
             };
-            let part = entry.clone();
-            drop(entry);
-            let mut guard = part.write().await;
-            if guard.defer_commit() {
-                return Ok(());
-            }
-            let had_work = guard.make_visible()?;
+            self.commit_locked(topic, partition, &mut guard, false)?
+        };
+        self.finish_commit(topic, partition, remove_entry);
+        Ok(())
+    }
 
-            if had_work {
-                chronik_monitoring::MetricsRecorder::record_hot_text_commit();
-                // HP-3 Item 2: emit a visibility lag sample for the newest doc
-                // that just became visible. Consume the marker so we only sample
-                // on commits that actually made new docs visible.
-                if let Some(ts_ms) = guard.last_add_produce_ts_ms.take() {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(ts_ms);
-                    let lag = (now_ms - ts_ms).max(0) as u64;
-                    chronik_monitoring::MetricsRecorder::record_hot_text_visibility_lag(lag);
-                }
-                // Bound RAM: drop archived offsets outside the sliding window
-                // (and, past the hard cap, the oldest regardless).
+    /// The commit itself, under the partition's lock. `from_add`: called by
+    /// an add that found the partition's commit overdue, which commits now
+    /// rather than deferring again. Returns whether the partition is idle and
+    /// empty and can be dropped once the lock is released.
+    fn commit_locked(
+        &self,
+        topic: &str,
+        partition: i32,
+        guard: &mut HotPartitionIndex,
+        from_add: bool,
+    ) -> Result<bool> {
+        let archived_through = self.archived_through(topic, partition);
+        // Records left out at the hard cap wait for their archive: keep asking
+        // for it, even on a deferred tick, until it covers them.
+        if let Some(skipped) = guard.skipped_through {
+            if archived_through.is_some_and(|a| a >= skipped) {
+                guard.skipped_through = None;
+            } else {
+                chronik_storage::wal_indexer::request_indexing(topic, partition);
+            }
+        }
+        if from_add {
+            guard.deferred_ticks = 0;
+        } else if guard.defer_commit() {
+            return Ok(false);
+        }
+        let had_work = guard.make_visible()?;
+
+        let remove = if had_work {
+            chronik_monitoring::MetricsRecorder::record_hot_text_commit();
+            // HP-3 Item 2: emit a visibility lag sample for the newest doc
+            // that just became visible. Consume the marker so we only sample
+            // on commits that actually made new docs visible.
+            if let Some(ts_ms) = guard.last_add_produce_ts_ms.take() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(ts_ms);
+                let lag = (now_ms - ts_ms).max(0) as u64;
+                chronik_monitoring::MetricsRecorder::record_hot_text_visibility_lag(lag);
+            }
+            // Bound RAM: drop archived offsets outside the sliding window
+            // (and, past the hard cap, the oldest regardless).
+            let (trimmed, unarchived) = guard.trim_to_capacity(archived_through)?;
+            if trimmed > 0 {
+                trace!(topic, partition, trimmed, "hot text: trimmed on commit");
+                chronik_monitoring::MetricsRecorder::record_hot_text_trim(trimmed as u64);
+            }
+            if unarchived > 0 {
+                chronik_monitoring::MetricsRecorder::record_hot_text_evicted_unarchived(unarchived as u64);
+                self.warn_unarchived(topic, partition, unarchived, archived_through);
+            }
+            // Past the soft cap the hot index holds only records no archive
+            // covers yet. Halfway to the hard cap, ask the indexer to start
+            // on them now instead of at its next scheduled run.
+            if guard.doc_count > self.config.hard_max_docs_per_partition / 2 {
+                chronik_storage::wal_indexer::request_indexing(topic, partition);
+            }
+            self.held.insert((topic.to_string(), partition), guard.doc_count);
+            // Deletes only mark docs; merge them away once they outnumber
+            // the live ones, or the heap grows under steady trimming. (This
+            // used to drop the whole partition, newest records included.)
+            if guard.purge_deleted()? {
+                trace!(topic, partition, "hot text: merged away deleted docs");
+                chronik_monitoring::MetricsRecorder::record_hot_text_purge();
+            }
+            guard.adapt_writer();
+            false
+        } else {
+            // Idle tick: no adds or deletes since the last flip.
+            // A partition at its hard cap takes no adds (`add_batch` leaves them to
+            // the archive), so it is never dirty: trimmed only on commits with
+            // work, it kept its archived docs, never had room again, and every
+            // later record was left to the archive. Trim it here once archives
+            // cover its oldest docs.
+            if guard.over_capacity() {
                 let (trimmed, unarchived) = guard.trim_to_capacity(archived_through)?;
                 if trimmed > 0 {
-                    trace!(topic, partition, trimmed, "hot text: trimmed on commit");
                     chronik_monitoring::MetricsRecorder::record_hot_text_trim(trimmed as u64);
                 }
                 if unarchived > 0 {
                     chronik_monitoring::MetricsRecorder::record_hot_text_evicted_unarchived(unarchived as u64);
                     self.warn_unarchived(topic, partition, unarchived, archived_through);
                 }
-                // Past the soft cap the hot index holds only records no archive
-                // covers yet. Halfway to the hard cap, ask the indexer to start
-                // on them now instead of at its next scheduled run.
-                if guard.doc_count > self.config.hard_max_docs_per_partition / 2 {
-                    chronik_storage::wal_indexer::request_indexing(topic, partition);
-                }
                 self.held.insert((topic.to_string(), partition), guard.doc_count);
-                // Deletes only mark docs; merge them away once they outnumber
-                // the live ones, or the heap grows under steady trimming. (This
-                // used to drop the whole partition, newest records included.)
-                if guard.purge_deleted()? {
-                    trace!(topic, partition, "hot text: merged away deleted docs");
-                    chronik_monitoring::MetricsRecorder::record_hot_text_purge();
-                }
-                guard.adapt_writer();
-                false
-            } else {
-                // Idle tick: no adds or deletes since the last flip.
-                guard.idle_ticks = guard.idle_ticks.saturating_add(1);
-                if guard.idle_ticks >= Self::WRITER_IDLE_RELEASE_TICKS && guard.writer.is_some() {
-                    trace!(topic, partition, "hot text: releasing idle writer");
-                    guard.release_writer();
-                }
-                // Empty + idle + writer released → nothing left worth holding:
-                // reap the whole entry (index + reader). The next produce
-                // recreates it; cold search serves the evicted offsets.
-                guard.doc_count == 0
-                    && guard.writer.is_none()
-                    && guard.idle_ticks >= Self::WRITER_IDLE_RELEASE_TICKS
             }
+            guard.idle_ticks = guard.idle_ticks.saturating_add(1);
+            if guard.idle_ticks >= Self::WRITER_IDLE_RELEASE_TICKS && guard.writer.is_some() {
+                trace!(topic, partition, "hot text: releasing idle writer");
+                guard.release_writer();
+            }
+            // Empty + idle + writer released → nothing left worth holding:
+            // reap the whole entry (index + reader). The next produce
+            // recreates it; cold search serves the evicted offsets.
+            guard.doc_count == 0
+                && guard.writer.is_none()
+                && guard.skipped_through.is_none()
+                && guard.idle_ticks >= Self::WRITER_IDLE_RELEASE_TICKS
         };
+        Ok(remove)
+    }
+
+    /// Drop a partition its commit found idle and empty, once its lock is
+    /// released.
+    fn finish_commit(&self, topic: &str, partition: i32, remove_entry: bool) {
         if remove_entry {
             let key = (topic.to_string(), partition);
             self.partitions.remove_if(&key, |_, _| {
@@ -1174,7 +1290,6 @@ impl HotTextIndex {
             }
             self.by_topic.remove_if(topic, |_, parts| parts.is_empty());
         }
-        Ok(())
     }
 
     /// Records were dropped before any archive held them: they answer no
@@ -1198,6 +1313,15 @@ impl HotTextIndex {
                  until indexed (raise CHRONIK_HOT_TEXT_HARD_MAX_DOCS or check indexer lag)"
             );
         }
+    }
+
+    /// One round of the commit timer: every partition whose lock is free.
+    pub async fn commit_round(&self) -> Result<()> {
+        let keys: Vec<_> = self.partitions.iter().map(|e| e.key().clone()).collect();
+        for (topic, partition) in keys {
+            self.commit_if_free(&topic, partition).await?;
+        }
+        Ok(())
     }
 
     /// Flip buffer visibility across every known partition. Coarse test helper.
@@ -1454,8 +1578,8 @@ impl HotTextIndex {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if let Err(e) = self.commit_all().await {
-                    warn!("hot text index commit_all failed: {}", e);
+                if let Err(e) = self.commit_round().await {
+                    warn!("hot text index commit round failed: {}", e);
                 }
             }
         })
@@ -1815,6 +1939,8 @@ mod tests {
             hard_max_docs_per_partition: hard,
             // Every commit visible: these tests are about trimming, not timing.
             busy_commit_ticks: 1,
+            // No commit from the add path: each test commits when it means to.
+            commit_interval_ms: 3_600_000,
             ..HotTextConfig::default()
         })
     }
@@ -1869,9 +1995,12 @@ mod tests {
     async fn hard_cap_bounds_memory_and_counts_unarchived() {
         let idx = capped(50, 200);
         let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
-        idx.add_batch("t", 0, &docs).await.unwrap();
+        // Straight into the partition: the add path stops at the hard cap
+        // (`adds_stop_at_the_hard_cap_and_ask_for_their_archive`), and this is
+        // about the trim, which bounds memory however the docs got there.
         let part = idx.get_or_create("t", 0).unwrap();
         let mut guard = part.write().await;
+        guard.add_batch(&docs).unwrap();
         guard.make_visible().unwrap();
         let (evicted, unarchived) = guard.trim_to_capacity(None).unwrap();
         assert_eq!((evicted, unarchived), (300, 300));
@@ -1885,6 +2014,36 @@ mod tests {
         let (evicted, unarchived) = guard.trim_to_capacity(Some(399)).unwrap();
         assert_eq!((evicted, unarchived), (300, 200));
         assert_eq!(guard.min_offset, Some(600));
+    }
+
+    /// At the hard cap an add indexes what fits, oldest first, and leaves the
+    /// rest to the archive (indexing it would only have the next commit evict
+    /// it again), asking for the archive until it covers them.
+    #[tokio::test]
+    async fn adds_stop_at_the_hard_cap_and_ask_for_their_archive() {
+        let idx = capped(50, 200);
+        let docs: Vec<HotDoc> = (0..500).map(|i| make_doc(i, "payload")).collect();
+        idx.add_batch("t", 0, &docs).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(offsets(&idx).await, (0..200).collect::<Vec<_>>(), "the oldest 200, contiguous");
+        {
+            let part = idx.get_or_create("t", 0).unwrap();
+            assert_eq!(part.read().await.skipped_through, Some(499));
+        }
+        // Full: a further add indexes nothing.
+        idx.add_batch("t", 0, &[make_doc(500, "payload")]).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        assert_eq!(offsets(&idx).await.len(), 200);
+        // Once the archive covers everything left out, the request stops and
+        // archived docs are trimmed to make room again.
+        idx.note_archived("t", 0, 500);
+        idx.commit("t", 0).await.unwrap(); // an idle commit: trims, clears the request
+        idx.add_batch("t", 0, &[make_doc(501, "payload")]).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        let part = idx.get_or_create("t", 0).unwrap();
+        assert_eq!(part.read().await.skipped_through, None);
+        drop(part);
+        assert!(offsets(&idx).await.contains(&501), "room again once archived docs are trimmed");
     }
 
     /// Steady trimming leaves deleted docs behind; they are merged away
@@ -2018,6 +2177,47 @@ mod tests {
         .await
         .expect("collect_topic waited for the partition lock");
         assert_eq!(counted, vec![10]);
+    }
+
+    /// An add commits a partition whose commit is overdue: under a burst the
+    /// timer skips the partition (its lock is busy), and records became visible
+    /// only once the backlog drained.
+    #[tokio::test]
+    async fn an_overdue_partition_commits_from_its_add_path() {
+        let idx = HotTextIndex::new(HotTextConfig {
+            commit_interval_ms: 20,
+            busy_commit_ticks: 1,
+            ..HotTextConfig::default()
+        });
+        idx.add_batch("t", 0, &[make_doc(0, "payload")]).await.unwrap();
+        assert_eq!(idx.search_partition("t", 0, "payload", 10).await.unwrap().len(), 0, "not due yet");
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        idx.add_batch("t", 0, &[make_doc(1, "payload")]).await.unwrap();
+        assert_eq!(
+            idx.search_partition("t", 0, "payload", 10).await.unwrap().len(),
+            2,
+            "the overdue add committed both records"
+        );
+    }
+
+    /// The commit timer does not wait for a partition whose lock is held, so
+    /// one busy partition does not hold up the round.
+    #[tokio::test]
+    async fn the_commit_round_skips_a_busy_partition() {
+        let idx = HotTextIndex::new(HotTextConfig { busy_commit_ticks: 1, ..HotTextConfig::default() });
+        idx.add_batch("t", 0, &[make_doc(0, "payload")]).await.unwrap();
+        idx.add_batch("t", 1, &[make_doc(0, "payload")]).await.unwrap();
+        let part0 = idx.partitions.get(&("t".to_string(), 0)).unwrap().clone();
+        let held = part0.write().await; // partition 0 busy with an add
+        tokio::time::timeout(std::time::Duration::from_millis(500), idx.commit_round())
+            .await
+            .expect("the round waited for a busy partition")
+            .unwrap();
+        assert_eq!(idx.search_partition("t", 1, "payload", 10).await.unwrap().len(), 1, "partition 1 committed");
+        assert_eq!(idx.search_partition("t", 0, "payload", 10).await.unwrap().len(), 0, "partition 0 skipped");
+        drop(held);
+        idx.commit_round().await.unwrap();
+        assert_eq!(idx.search_partition("t", 0, "payload", 10).await.unwrap().len(), 1, "committed once free");
     }
 
     /// A partition ingesting at the burst rate commits every
