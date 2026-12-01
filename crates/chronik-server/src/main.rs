@@ -79,6 +79,7 @@ mod vector_catchup;  // embeds archived records a vector index is missing
 mod columnar_catchup;  // writes archived records Parquet is missing
 mod search_coverage;  // every acknowledged record searchable (metric)
 mod retention;  // retention.ms / retention.bytes over the archive
+mod deleted_topics;  // archives deleted topics left behind
 mod schema_registry;  // Phase 5: Confluent-compatible Schema Registry
 
 use integrated_server::{IntegratedKafkaServer, IntegratedServerConfig, IntegratedKafkaServerBuilder};
@@ -1424,6 +1425,7 @@ async fn run_cluster_mode(
             wal_indexer.clone(),
             &index_base_path,
             hot_idx,
+            server.metadata_store().clone(),
         ) {
             Ok(search_api) => {
                 info!("✓ Search API integrated into Unified API");
@@ -1730,7 +1732,7 @@ async fn run_single_node_mode(
         info!("Search API index base path: {}", index_base_path);
         // HP-1.3: attach the shared hot text index if the server built one
         let hot_idx = server.get_hot_text_index();
-        match unified_api::search_handler::create_search_api_with_hot(wal_indexer, &index_base_path, hot_idx) {
+        match unified_api::search_handler::create_search_api_with_hot(wal_indexer, &index_base_path, hot_idx, server.metadata_store().clone()) {
             Ok(search_api) => {
                 info!("✓ Search API integrated into Unified API");
                 let router = unified_api::search_handler::search_router(search_api.clone());

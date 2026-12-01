@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Searches answered with records of deleted topics.** Deleting a topic
+  removes its archives since v2.16.10, but topics deleted before then left
+  their search archives and catalogue entries (one node of a live cluster: 211
+  archives of 123 deleted topics), and an all-topic search returned their
+  records. Searches now read only archives of topics the catalog knows, and a
+  sweep removes what deleted topics left behind (raw segments, search
+  archives and catalogue entries, Parquet, vectors) the way a deletion does:
+  only topics absent on two passes in a row, only while the node's catalog is
+  caught up, never internal `__` topics (`CHRONIK_DELETED_TOPIC_SWEEP`,
+  `_DELAY_SECS` 300, `_INTERVAL_SECS` 1800). Test:
+  `tests/cluster/e2e/deleted_topic_archives.sh` (a v2.16.9 binary deletes a
+  topic and leaves its archives; v2.21.0 still served all 3,000 of its
+  records).
+
 ## [2.21.0] - 2026-12-01
 
 **Upgrade note:** raw archive segments are now written in a chunked format

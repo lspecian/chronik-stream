@@ -36,6 +36,9 @@ pub struct SearchApi {
     pub hot_text_index: Option<Arc<crate::hot_text_index::HotTextIndex>>,
     /// Unpacked archived segments, for the cold search path.
     cold_cache: Option<Arc<crate::cold_cache::ColdSegmentCache>>,
+    /// The topics that exist, for keeping archives of deleted topics out of
+    /// answers (`live_segments`). `None`: every archive is served.
+    topics: Option<Arc<dyn chronik_common::metadata::traits::MetadataStore>>,
 }
 
 /// State for a single index
@@ -437,6 +440,7 @@ impl SearchApi {
             index_base_path: None,
             hot_text_index: None,
             cold_cache: None,
+            topics: None,
         })
     }
 
@@ -454,7 +458,44 @@ impl SearchApi {
             index_base_path: Some(index_base_path),
             hot_text_index: None,
             cold_cache: Some(cold_cache),
+            topics: None,
         })
+    }
+
+    /// Serve only archives of topics this store knows. Deleting a topic removes
+    /// its archives (since v2.16.10), but topics deleted before that left theirs,
+    /// and an all-topic search answered with records of topics that no longer
+    /// exist.
+    pub fn with_topics(mut self, topics: Arc<dyn chronik_common::metadata::traits::MetadataStore>) -> Self {
+        self.topics = Some(topics);
+        self
+    }
+
+    /// `segments` without those of topics that do not exist (when the topic
+    /// store is known). Each topic is looked up once.
+    pub async fn live_segments(
+        &self,
+        segments: Vec<chronik_storage::segment_index::SegmentMetadata>,
+    ) -> Vec<chronik_storage::segment_index::SegmentMetadata> {
+        let Some(topics) = &self.topics else { return segments };
+        let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let exists = match known.get(&segment.topic) {
+                Some(&exists) => exists,
+                None => {
+                    // An unreadable store keeps the archive: answering short
+                    // is worse than serving a leftover.
+                    let exists = !matches!(topics.get_topic(&segment.topic).await, Ok(None));
+                    known.insert(segment.topic.clone(), exists);
+                    exists
+                }
+            };
+            if exists {
+                out.push(segment);
+            }
+        }
+        out
     }
 
     /// HP-1.3: Attach a hot text index so queries merge NRT results with cold hits.
