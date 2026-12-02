@@ -131,6 +131,22 @@ spec:
       key: api-key
 ```
 
+### Object store
+
+`objectStore` sets the broker's backend (`s3`, `gcs`, `azure`), bucket, region
+(S3), `endpoint` (an S3-compatible store such as MinIO or RustFS; a plain
+`http://` endpoint also sets `S3_DISABLE_SSL`) and `prefix`. Every key of
+`credentialsSecret` becomes an environment variable on the broker, so the Secret
+holds what the backend reads: for S3,
+
+```bash
+kubectl create secret generic chronik-s3-credentials \
+  --from-literal=S3_ACCESS_KEY=... --from-literal=S3_SECRET_KEY=...
+```
+
+for GCS and Azure, what their default credential chains read. In a cluster
+every node keeps its data under `<prefix>/node-<id>/` in the shared bucket.
+
 ### Key Fields
 
 | Field | Default | Description |
