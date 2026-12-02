@@ -127,7 +127,11 @@ const STARTUP_PROBE_FAILURE_THRESHOLD: i32 = 60;
 pub fn object_store_env(os: Option<&crate::crds::common::ObjectStoreSpec>) -> Vec<EnvVar> {
     let Some(os) = os else { return Vec::new() };
     let backend = os.backend.trim().to_ascii_lowercase();
-    let var = |name: &str, value: &str| EnvVar { name: name.into(), value: Some(value.into()), ..Default::default() };
+    let var = |name: &str, value: &str| EnvVar {
+        name: name.into(),
+        value: Some(value.into()),
+        ..Default::default()
+    };
     let mut env = vec![var("OBJECT_STORE_BACKEND", &backend)];
     let (bucket, prefix, endpoint) = match backend.as_str() {
         "s3" => ("S3_BUCKET", "S3_PREFIX", "S3_ENDPOINT"),
@@ -165,7 +169,10 @@ pub fn object_store_env_from(
 ) -> Option<Vec<k8s_openapi::api::core::v1::EnvFromSource>> {
     let name = os?.credentials_secret.clone()?;
     Some(vec![k8s_openapi::api::core::v1::EnvFromSource {
-        secret_ref: Some(k8s_openapi::api::core::v1::SecretEnvSource { name, optional: Some(false) }),
+        secret_ref: Some(k8s_openapi::api::core::v1::SecretEnvSource {
+            name,
+            optional: Some(false),
+        }),
         ..Default::default()
     }])
 }
@@ -1197,7 +1204,10 @@ mod tests {
         ] {
             assert_eq!(env.get(k).map(String::as_str), Some(v), "{k}");
         }
-        let from = container.env_from.as_ref().expect("credentials from the Secret");
+        let from = container
+            .env_from
+            .as_ref()
+            .expect("credentials from the Secret");
         assert_eq!(from[0].secret_ref.as_ref().unwrap().name, "s3-keys");
     }
 
@@ -1205,14 +1215,30 @@ mod tests {
     fn other_backends_use_their_own_names() {
         let os: crate::crds::common::ObjectStoreSpec =
             serde_json::from_str(r#"{"backend": "azure", "bucket": "c", "prefix": "p"}"#).unwrap();
-        let names: Vec<String> = object_store_env(Some(&os)).into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["OBJECT_STORE_BACKEND", "AZURE_CONTAINER", "AZURE_PREFIX"]);
+        let names: Vec<String> = object_store_env(Some(&os))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["OBJECT_STORE_BACKEND", "AZURE_CONTAINER", "AZURE_PREFIX"]
+        );
         let os: crate::crds::common::ObjectStoreSpec =
-            serde_json::from_str(r#"{"backend": "gcs", "bucket": "g", "endpoint": "https://gcs"}"#).unwrap();
-        let names: Vec<String> = object_store_env(Some(&os)).into_iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["OBJECT_STORE_BACKEND", "GCS_BUCKET", "GCS_ENDPOINT"]);
+            serde_json::from_str(r#"{"backend": "gcs", "bucket": "g", "endpoint": "https://gcs"}"#)
+                .unwrap();
+        let names: Vec<String> = object_store_env(Some(&os))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["OBJECT_STORE_BACKEND", "GCS_BUCKET", "GCS_ENDPOINT"]
+        );
         assert!(object_store_env(None).is_empty());
-        assert!(object_store_env_from(Some(&os)).is_none(), "no Secret, no envFrom");
+        assert!(
+            object_store_env_from(Some(&os)).is_none(),
+            "no Secret, no envFrom"
+        );
     }
 
     #[test]
