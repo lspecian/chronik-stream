@@ -151,6 +151,12 @@ impl S3Backend {
             S3Error::NoSuchKey(_) => ObjectStoreError::NotFound {
                 key: key.to_string(),
             },
+            // HeadObject on a missing key: S3 answers 404 with no body, which the
+            // SDK reports as `NotFound`, not `NoSuchKey`. Unmapped, `exists()` was
+            // an error for every missing key and never `false`.
+            S3Error::NotFound(_) => ObjectStoreError::NotFound {
+                key: key.to_string(),
+            },
             S3Error::NoSuchBucket(_) => ObjectStoreError::NotFound {
                 key: format!("bucket/{}", self.bucket),
             },

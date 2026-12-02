@@ -185,6 +185,7 @@ Chronik implements a 3-tier storage system for infinite retention:
 
 **Write**: Producer → WAL (fsync) → Segments (background) → Tantivy (indexer, every 30s)
 **Read**: Try WAL → Try Segments (cached) → Try Tantivy (S3 download) → Metadata fallback
+**Shared bucket in a cluster**: each node keeps its data under `<prefix>/node-<id>/` (raw segments, search archives, Parquet), written and deleted only by that node; disaster-recovery images stay at the shared prefix. Every replica archives what it holds, and with shared keys the replicas wrote the same objects and one node's trims deleted others' data. An archive written at the shared prefix by an older version is copied into each node's namespace on first start (marker `node-<id>/.layout-v1`; the old copies can be deleted once every node has one). Single-node and local stores are unchanged (`object_store_layout.rs`, test `tests/cluster/e2e/cluster_shared_bucket.sh`).
 **Metadata DR**: each node uploads its catalog image (`dr/catalog/node-<id>.img`) and node-local metadata image (`dr/local/node-<id>.img`) when they change (`CHRONIK_DR_UPLOAD_INTERVAL_SECS`, default 60); remote object stores only
 
 **Disaster Recovery**: a blank single node restores from the bucket automatically; a whole lost cluster restores with `CHRONIK_DR_RESTORE=true` on every node (one lost cluster node rejoins via remove-node/add-node/`CHRONIK_CLUSTER_JOIN` instead). Tests: `tests/cluster/e2e/dr_restore.sh`, `dr_cluster_restore.sh`. See [docs/DISASTER_RECOVERY.md](docs/DISASTER_RECOVERY.md).
