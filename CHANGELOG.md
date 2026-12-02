@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The local object store left an empty directory tree behind every deleted
+  topic, partition and archive.** Deleting an object now removes the
+  directories it leaves empty, up to the store root; a write racing that
+  removal recreates its directory and retries, and a listing skips what a
+  concurrent delete removed.
+- **"could not remove leader-epoch checkpoints … Directory not empty"** on topic
+  deletion: an append still in flight wrote a checkpoint into the directory
+  while it was removed, which left it behind. The removal is retried.
+- A segment being archived when its topic was deleted logged a warning ("WAL
+  segment indexed but no file was deleted"); the deletion removed the file, as
+  it should, so it is now a debug line.
+
 ## [2.21.1] - 2026-12-02
 
 ### Fixed

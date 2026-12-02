@@ -91,6 +91,43 @@ impl LocalBackend {
         Ok(key.replace('\\', "/"))
     }
 
+    /// Run a write to `path`, creating its directory first. `delete` removes
+    /// directories it leaves empty, so a concurrent delete can remove the
+    /// directory between its creation and the write (NotFound): create it again
+    /// and retry.
+    async fn write_in_dir<T, F, Fut>(&self, path: &Path, write: F) -> ObjectStoreResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<T>>,
+    {
+        let mut attempt = 0;
+        loop {
+            self.ensure_parent_dir(path).await?;
+            match write().await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => attempt += 1,
+                Err(e) => return Err(ObjectStoreError::Other(format!("Failed to write {:?}: {}", path, e))),
+                Ok(v) => return Ok(v),
+            }
+        }
+    }
+
+    /// Remove the directories above `path` that are now empty, up to the
+    /// store root: object stores have no directories, and every deleted
+    /// topic, partition and archive otherwise left its empty tree behind.
+    async fn prune_empty_parents(&self, path: &Path) {
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if d == self.root_path || !d.starts_with(&self.root_path) {
+                break;
+            }
+            // Fails (not empty, or gone) without touching anything else.
+            if fs::remove_dir(d).await.is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+
     /// Ensure parent directory exists
     async fn ensure_parent_dir(&self, path: &Path) -> ObjectStoreResult<()> {
         if let Some(parent) = path.parent() {
@@ -111,9 +148,12 @@ impl LocalBackend {
         options: &ListOptions,
         objects: &mut Vec<ObjectMetadata>,
     ) -> ObjectStoreResult<()> {
-        let mut entries = fs::read_dir(dir_path)
-            .await
-            .map_err(|e| ObjectStoreError::Other(format!("Failed to read directory {:?}: {}", dir_path, e)))?;
+        // A directory emptied and removed by a concurrent delete holds nothing.
+        let mut entries = match fs::read_dir(dir_path).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(ObjectStoreError::Other(format!("Failed to read directory {:?}: {}", dir_path, e))),
+        };
 
         while let Some(entry) = entries.next_entry()
             .await
@@ -124,9 +164,12 @@ impl LocalBackend {
             if path.is_file() {
                 if let Ok(key) = self.path_to_key(&path) {
                     if key.starts_with(prefix) {
-                        let metadata = entry.metadata()
-                            .await
-                            .map_err(|e| ObjectStoreError::Other(format!("Failed to get metadata: {}", e)))?;
+                        let metadata = match entry.metadata().await {
+                            Ok(m) => m,
+                            // Deleted since the directory was read.
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(ObjectStoreError::Other(format!("Failed to get metadata: {}", e))),
+                        };
 
                         let last_modified = metadata.modified()
                             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis() as u64)
@@ -183,12 +226,7 @@ impl ObjectStore for LocalBackend {
         _options: PutOptions,
     ) -> ObjectStoreResult<()> {
         let path = self.build_path(key);
-        
-        self.ensure_parent_dir(&path).await?;
-        
-        fs::write(&path, &data)
-            .await
-            .map_err(|e| ObjectStoreError::Other(format!("Failed to write file: {}", e)))?;
+        self.write_in_dir(&path, || fs::write(&path, &data)).await?;
 
         debug!("Successfully wrote {} bytes to: {:?}", data.len(), path);
         Ok(())
@@ -261,6 +299,7 @@ impl ObjectStore for LocalBackend {
         fs::remove_file(&path)
             .await
             .map_err(|e| ObjectStoreError::Other(format!("Failed to delete file: {}", e)))?;
+        self.prune_empty_parents(&path).await;
 
         debug!("Successfully deleted: {:?}", path);
         Ok(())
@@ -372,11 +411,7 @@ impl ObjectStore for LocalBackend {
             });
         }
 
-        self.ensure_parent_dir(&to_path).await?;
-
-        fs::copy(&from_path, &to_path)
-            .await
-            .map_err(|e| ObjectStoreError::Other(format!("Failed to copy file: {}", e)))?;
+        self.write_in_dir(&to_path, || fs::copy(&from_path, &to_path)).await?;
 
         debug!("Successfully copied: {:?} -> {:?}", from_path, to_path);
         Ok(())
@@ -440,8 +475,6 @@ impl ObjectStore for LocalBackend {
         let temp_dir = PathBuf::from(&upload.upload_id);
         let final_path = self.build_path(&upload.key);
 
-        self.ensure_parent_dir(&final_path).await?;
-
         // Combine all parts in order
         let mut final_data = Vec::new();
         for part in parts {
@@ -455,11 +488,7 @@ impl ObjectStore for LocalBackend {
         }
 
         // Write combined data
-        fs::write(&final_path, final_data)
-            .await
-            .map_err(|e| ObjectStoreError::MultipartUploadError {
-                message: format!("Failed to write final file: {}", e),
-            })?;
+        self.write_in_dir(&final_path, || fs::write(&final_path, &final_data)).await?;
 
         // Clean up temp directory
         let _ = fs::remove_dir_all(&temp_dir).await;
@@ -532,11 +561,7 @@ impl ObjectStore for LocalBackend {
     ) -> ObjectStoreResult<()> {
         let path = self.build_path(key);
         
-        self.ensure_parent_dir(&path).await?;
-
-        let mut file = fs::File::create(&path)
-            .await
-            .map_err(|e| ObjectStoreError::Other(format!("Failed to create file: {}", e)))?;
+        let mut file = self.write_in_dir(&path, || fs::File::create(&path)).await?;
 
         let bytes_copied = tokio::io::copy(&mut reader, &mut file)
             .await
@@ -712,5 +737,31 @@ mod tests {
         let result = backend.list_with_options("segments/t/0/", ListOptions::default()).await;
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(result.unwrap().len(), 2);
+    }
+
+    /// Deleting a directory's last object removes the directories it leaves
+    /// empty, up to the store root; siblings stay, and a later write creates
+    /// the path again.
+    #[tokio::test]
+    async fn deleting_the_last_object_removes_empty_directories() {
+        for store_prefix in [None, Some("node-1")] {
+            let temp_dir = TempDir::new().unwrap();
+            let backend = backend_with(&temp_dir, store_prefix).await;
+            let base = match store_prefix {
+                Some(p) => temp_dir.path().join(p),
+                None => temp_dir.path().to_path_buf(),
+            };
+            backend.delete("segments/t/1/0-4.segment").await.unwrap();
+            assert!(!base.join("segments/t/1").exists(), "emptied partition directory removed");
+            assert!(base.join("segments/t/0").exists(), "sibling with objects kept");
+            backend.delete("segments/tx/0/0-1.segment").await.unwrap();
+            assert!(!base.join("segments/tx").exists(), "whole emptied topic tree removed");
+            assert!(base.join("segments").exists(), "parent still holding objects kept");
+            assert!(temp_dir.path().exists(), "store root kept");
+
+            backend.put_with_options("segments/tx/0/2-3.segment", Bytes::from("y"), PutOptions::default()).await.unwrap();
+            assert_eq!(backend.get("segments/tx/0/2-3.segment").await.unwrap(), Bytes::from("y"));
+            assert_eq!(backend.list_with_options("segments/t/1/", ListOptions::default()).await.unwrap().len(), 0);
+        }
     }
 }
