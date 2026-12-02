@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cluster nodes sharing one S3/GCS/Azure bucket overwrote and deleted each
+  other's archives.** Every node archives every partition it holds, under
+  keys named by topic, partition and offsets alone, so in one bucket the
+  replicas wrote the same objects (three uploads of every byte, overlapping
+  objects under one name) and a node trimming its archive (retention, a
+  divergent log cut) deleted objects the others still listed — records their
+  WAL no longer held. Each node now keeps its data under `<prefix>/node-<id>/`;
+  disaster-recovery images stay shared. An archive written at the shared prefix
+  by an older version is copied into each node's namespace on first start
+  (marker `node-<id>/.layout-v1`). Single-node and local stores are unchanged.
+  Test: `tests/cluster/e2e/cluster_shared_bucket.sh` (v2.20.11 archives at the
+  shared prefix, this version adopts it; every record reads back).
+- **On S3, `exists()` was an error for every missing key.** HeadObject answers
+  404 with no body, which the SDK reports as `NotFound`, not `NoSuchKey`; it
+  is now a missing key.
 - **Operator: `objectStore` never enabled the object store.** The broker pods
   got `S3_BUCKET`, `S3_REGION` and `S3_ENDPOINT` only: no
   `OBJECT_STORE_BACKEND` (without which the server ignores every object-store

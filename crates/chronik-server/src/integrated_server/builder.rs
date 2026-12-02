@@ -60,6 +60,10 @@ pub struct IntegratedKafkaServerBuilder {
 
     // Storage and handlers (Stage 3)
     object_store: Option<Arc<dyn chronik_storage::ObjectStoreTrait>>,
+    /// The store at the shared prefix, for what every node reads (disaster-recovery
+    /// images). Equal to `object_store` except for cluster nodes on a remote store,
+    /// whose data lives in their own namespace (`object_store_layout`).
+    dr_object_store: Option<Arc<dyn chronik_storage::ObjectStoreTrait>>,
     storage_config: Option<IngestStorageConfig>,
     wal_manager: Option<Arc<WalManager>>,
     produce_handler_base: Option<Arc<ProduceHandler>>,
@@ -113,6 +117,7 @@ impl IntegratedKafkaServerBuilder {
             wal_metadata_store: None,
             metadata_store: None,
             object_store: None,
+            dr_object_store: None,
             storage_config: None,
             wal_manager: None,
             produce_handler_base: None,
@@ -523,9 +528,36 @@ impl IntegratedKafkaServerBuilder {
             }
         };
 
+        // Cluster nodes sharing a remote store keep their data apart: each in
+        // `<prefix>/node-<id>/`, which only it writes and deletes. Images every
+        // node reads (disaster recovery) stay at the shared prefix.
+        let shared_config = object_store_config.clone();
+        let per_node = self.config.cluster_config.is_some() && crate::metadata_dr::is_remote(&shared_config);
+        let object_store_config = if per_node {
+            let mut scoped = shared_config.clone();
+            scoped.prefix = Some(crate::object_store_layout::node_prefix(
+                shared_config.prefix.as_deref(),
+                self.config.node_id as u64,
+            ));
+            info!("Object store: this node's data under {:?} (cluster on a shared remote store)", scoped.prefix);
+            scoped
+        } else {
+            shared_config.clone()
+        };
+
         // Create object store
         let object_store = ObjectStoreFactory::create(object_store_config.clone()).await?;
         let object_store_arc: Arc<dyn ObjectStoreTrait> = Arc::from(object_store);
+        let shared_store: Arc<dyn ObjectStoreTrait> = if per_node {
+            let shared: Arc<dyn ObjectStoreTrait> = Arc::from(ObjectStoreFactory::create(shared_config).await?);
+            crate::object_store_layout::adopt_legacy_archive(&shared, self.config.node_id as u64)
+                .await
+                .context("adopting the archive written at the shared prefix")?;
+            shared
+        } else {
+            object_store_arc.clone()
+        };
+        self.dr_object_store = Some(shared_store);
 
         // Storage configuration (segment writer settings for the produce path)
         let storage_config = IngestStorageConfig {
@@ -1710,7 +1742,8 @@ impl IntegratedKafkaServerBuilder {
             info!("Disaster-recovery uploads off: the object store is local, on the same disk as the data");
             return Ok(());
         }
-        let object_store = self.object_store.clone().context("object_store not initialized")?;
+        // The shared prefix: a restore reads every node's images from there.
+        let object_store = self.dr_object_store.clone().context("object_store not initialized")?;
         let catalog = self.cluster_catalog.clone().context("cluster catalog not initialized")?;
         let local = self.wal_metadata_store.clone().context("metadata store not initialized")?;
         let interval = std::time::Duration::from_secs(self.config.metadata_upload_interval_secs.max(1));
