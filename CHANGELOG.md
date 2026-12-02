@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Operator: `objectStore` never enabled the object store.** The broker pods
+  got `S3_BUCKET`, `S3_REGION` and `S3_ENDPOINT` only: no
+  `OBJECT_STORE_BACKEND` (without which the server ignores every object-store
+  setting), no prefix and no credentials — `credentialsSecret` was accepted and
+  ignored. Every cluster or standalone given an `objectStore` archived to local
+  disk while its spec said S3. Now the backend, bucket, region, endpoint and
+  prefix are set under the names the chosen backend reads (S3, GCS, Azure;
+  `S3_DISABLE_SSL` for a plain-HTTP endpoint), and every key of
+  `credentialsSecret` reaches the broker as an environment variable (S3:
+  `S3_ACCESS_KEY`, `S3_SECRET_KEY`). Pods pick this up when they are next
+  recreated (the spec hash is unchanged, so an operator upgrade restarts
+  nothing). **A cluster that has been running with `objectStore` archived
+  locally until now:** once its pods are recreated it archives to the bucket,
+  and what it archived locally is no longer read — keep the old pods until its
+  WAL no longer needs that archive, or copy the local `segments/` tree into the
+  bucket under the prefix first.
+
 ## [2.21.1] - 2026-12-02
 
 ### Fixed
