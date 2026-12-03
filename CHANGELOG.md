@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Followers read the log end from memory far more often, so `acks=all`
+  carries ~19% more.** A leader keeps each partition's newest records in
+  memory for followers, and kept 2MB per partition: at ~3MB/s a follower
+  one slow fetch behind asked for an offset already evicted and read the
+  WAL file instead (~240ms a read against under 1ms), which put it further
+  behind. The memory is now one budget per node
+  (`CHRONIK_WAL_TAIL_CACHE_TOTAL_BYTES`, 256MB): each partition keeps at
+  least the old 2MB (`CHRONIK_WAL_TAIL_CACHE_BYTES`), a busy one grows up
+  to `CHRONIK_WAL_TAIL_CACHE_MAX_BYTES` (64MB) while the node is within the
+  total, and partitions shed back to the floor once it is not — idle ones on
+  their commit tick, so a quiet partition does not keep what it once held.
+  Measured on a local three-node cluster (12 partitions, RF 3, three
+  `acks=all` producers, two rounds each): 35.1 → 42.0 MB/s.
+
 ### Fixed
 
 - **Cluster nodes sharing one S3/GCS/Azure bucket overwrote and deleted each

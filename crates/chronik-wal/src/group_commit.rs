@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;  // v2.2.10: For interior mutability of commit_callback
 use std::time::{Duration, Instant};
 use bytes::Bytes;
@@ -494,32 +494,134 @@ struct TailCache {
     /// Held in offset order, which is not always arrival order.
     records: VecDeque<WalRecord>,
     bytes: usize,
-    max_bytes: usize,
+    /// The node-wide budget this cache draws from; see `TailBudget`.
+    budget: Arc<TailBudget>,
     /// Lowest offset from which the cache runs gap-free to the end. A read
     /// below this cannot be served, because the answer would skip a hole.
     contiguous_from: Option<i64>,
 }
 
-/// Per-partition budget for `TailCache`, from `CHRONIK_WAL_TAIL_CACHE_BYTES`.
+/// How much memory the tail caches of one node may hold, shared between its
+/// partitions.
 ///
-/// The total is this times the number of partitions this node writes, so a node
-/// carrying thousands of partitions should lower it. `0` disables the cache and
-/// sends every read back to the file scan.
-fn tail_cache_bytes() -> usize {
-    const DEFAULT: usize = 2 * 1024 * 1024;
-    match std::env::var("CHRONIK_WAL_TAIL_CACHE_BYTES") {
-        Ok(v) => v.trim().parse().unwrap_or(DEFAULT),
-        Err(_) => DEFAULT,
+/// A fixed 2MB per partition was too small for a busy partition: at ~3MB/s a
+/// follower one slow fetch behind asked for an offset already evicted, read
+/// the file instead (~240ms against ~1ms), fell further behind and kept
+/// missing. Raising it to 64MB measured +17% `acks=all` throughput on a local
+/// three-node cluster (36.0 → 42.2 MB/s, 12 partitions, two rounds each). But a
+/// per-partition size multiplies by the partition count, and a node with
+/// thousands of partitions cannot give each one 64MB.
+///
+/// So each partition keeps at least `floor` (the old fixed size), may grow to
+/// `ceiling` while the node-wide total is under `total`, and gives back what it
+/// holds above `floor` once the total is exceeded: busy partitions get the
+/// room, idle ones shrink to the floor (their commit worker trims them on its
+/// tick, see `TailCache::shed`). The floor is per partition and never shed, so
+/// a node with more than `total / floor` partitions can hold more than `total`
+/// — exactly what it held before the budget existed.
+impl Drop for TailCache {
+    /// A deleted partition's cache returns what it held to the budget.
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct TailBudget {
+    /// Bytes held by every cache on this node.
+    used: AtomicUsize,
+    floor: usize,
+    ceiling: usize,
+    total: usize,
+}
+
+/// A byte size from the environment: raw bytes, or with a `KB`/`MB`/`GB`
+/// suffix.
+fn env_bytes(name: &str, default: usize) -> usize {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    let v = raw.trim().to_uppercase();
+    let (digits, unit) = if let Some(d) = v.strip_suffix("KB") {
+        (d, 1usize << 10)
+    } else if let Some(d) = v.strip_suffix("MB") {
+        (d, 1 << 20)
+    } else if let Some(d) = v.strip_suffix("GB") {
+        (d, 1 << 30)
+    } else {
+        (v.as_str(), 1)
+    };
+    match digits.trim().parse::<usize>() {
+        Ok(n) => n.saturating_mul(unit),
+        Err(_) => {
+            warn!("{}={:?} is not a size; using {} bytes", name, raw, default);
+            default
+        }
+    }
+}
+
+impl TailBudget {
+    /// From `CHRONIK_WAL_TAIL_CACHE_BYTES` (floor, default 2MB; `0` disables
+    /// the cache), `CHRONIK_WAL_TAIL_CACHE_MAX_BYTES` (ceiling, default 64MB)
+    /// and `CHRONIK_WAL_TAIL_CACHE_TOTAL_BYTES` (default 256MB).
+    fn from_env() -> Arc<Self> {
+        let floor = env_bytes("CHRONIK_WAL_TAIL_CACHE_BYTES", 2 << 20);
+        let ceiling = env_bytes("CHRONIK_WAL_TAIL_CACHE_MAX_BYTES", 64 << 20).max(floor);
+        let total = env_bytes("CHRONIK_WAL_TAIL_CACHE_TOTAL_BYTES", 256 << 20);
+        Self::new(floor, ceiling, total)
+    }
+
+    fn new(floor: usize, ceiling: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self { used: AtomicUsize::new(0), floor, ceiling, total })
+    }
+
+    fn over(&self) -> bool {
+        self.used.load(Ordering::Relaxed) > self.total
     }
 }
 
 impl TailCache {
+    /// A cache with a budget of its own: a fixed `max_bytes`, as before
+    /// budgets were shared.
+    #[cfg(test)]
     fn new(max_bytes: usize) -> Self {
+        Self::with_budget(TailBudget::new(max_bytes, max_bytes, usize::MAX))
+    }
+
+    fn with_budget(budget: Arc<TailBudget>) -> Self {
         Self {
             records: VecDeque::new(),
             bytes: 0,
-            max_bytes,
+            budget,
             contiguous_from: None,
+        }
+    }
+
+    /// Whether this cache should give up its oldest record: above the
+    /// ceiling, or above the floor while the node is over budget. The newest
+    /// record always stays.
+    fn should_evict(&self) -> bool {
+        self.records.len() > 1
+            && (self.bytes > self.budget.ceiling
+                || (self.bytes > self.budget.floor && self.budget.over()))
+    }
+
+    /// Drop records from the front while `should_evict` says so.
+    fn shed(&mut self) {
+        while self.should_evict() {
+            let Some(evicted) = self.records.pop_front() else {
+                break;
+            };
+            let size = evicted.heap_size();
+            self.bytes = self.bytes.saturating_sub(size);
+            self.budget.used.fetch_sub(size, Ordering::Relaxed);
+            // Dropping the front can only raise where the gap-free run starts.
+            if let Some(front) = self.records.front() {
+                let front_base = front.get_base_offset();
+                self.contiguous_from = Some(match self.contiguous_from {
+                    Some(c) => c.max(front_base),
+                    None => front_base,
+                });
+            }
         }
     }
 
@@ -552,7 +654,7 @@ impl TailCache {
     /// So anything that is not the next offset drops the cache. The file is
     /// still authoritative; the only cost of being wrong here is a miss.
     fn push(&mut self, record: WalRecord, size: usize) {
-        if self.max_bytes == 0 {
+        if self.budget.floor == 0 {
             return;
         }
 
@@ -569,6 +671,7 @@ impl TailCache {
             }
             self.records.push_back(record);
             self.bytes += size;
+            self.budget.used.fetch_add(size, Ordering::Relaxed);
         } else {
             // Out of order, and legitimately so: offsets are assigned before
             // the WAL append, so two produces to one partition can reach this
@@ -591,22 +694,11 @@ impl TailCache {
             }
             self.records.insert(pos, record);
             self.bytes += size;
+            self.budget.used.fetch_add(size, Ordering::Relaxed);
             self.recompute_contiguous_from();
         }
 
-        while self.bytes > self.max_bytes && self.records.len() > 1 {
-            if let Some(evicted) = self.records.pop_front() {
-                self.bytes = self.bytes.saturating_sub(evicted.heap_size());
-            }
-            // Dropping the front can only raise where the gap-free run starts.
-            if let Some(front) = self.records.front() {
-                let front_base = front.get_base_offset();
-                self.contiguous_from = Some(match self.contiguous_from {
-                    Some(c) => c.max(front_base),
-                    None => front_base,
-                });
-            }
-        }
+        self.shed();
     }
 
     /// Forget everything, including where the log was. Used when the log itself
@@ -614,6 +706,7 @@ impl TailCache {
     /// next append re-anchors the cache wherever the log now ends.
     fn clear(&mut self) {
         self.records.clear();
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
         self.bytes = 0;
         self.contiguous_from = None;
     }
@@ -718,6 +811,9 @@ pub struct GroupCommitWal {
     /// Shutdown signal
     shutdown: Arc<Notify>,
 
+    /// Memory shared by every partition's tail cache; see `TailBudget`.
+    tail_budget: Arc<TailBudget>,
+
     /// io_uring thread handle (Linux + async-io feature only)
     #[cfg(all(target_os = "linux", feature = "async-io"))]
     io_uring_handle: Option<StdArc<IoUringThreadHandle>>,
@@ -770,6 +866,7 @@ impl GroupCommitWal {
 
         let wal = Self {
             partition_queues: Arc::new(DashMap::new()),
+            tail_budget: TailBudget::from_env(),
             queue_creation: Mutex::new(()),
             sealed_segments: Arc::new(DashMap::new()),
             config,
@@ -819,6 +916,7 @@ impl GroupCommitWal {
 
         let wal = Self {
             partition_queues: Arc::new(DashMap::new()),
+            tail_budget: TailBudget::from_env(),
             queue_creation: Mutex::new(()),
             sealed_segments: Arc::new(DashMap::new()),
             config,
@@ -1208,7 +1306,7 @@ impl GroupCommitWal {
             topic: topic.to_string(),
             partition,
             truncation_epoch: Arc::new(AtomicU64::new(0)),
-            tail: Mutex::new(TailCache::new(tail_cache_bytes())),
+            tail: Mutex::new(TailCache::with_budget(Arc::clone(&self.tail_budget))),
             committed_through: Arc::new(AtomicI64::new(i64::MIN)),
             failed: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1316,6 +1414,14 @@ impl GroupCommitWal {
                         info!("🛑 WORKER_SHUTDOWN: Partition committer shutting down");
                         return;
                     }
+                }
+
+                // A partition that stopped writing never reaches `push`, so
+                // this is where it gives back what it holds above the floor
+                // once the node is over its tail budget. Skipped while an
+                // append or a read holds the cache: the next tick comes soon.
+                if let Ok(mut tail) = queue.tail.try_lock() {
+                    tail.shed();
                 }
 
                 // Commit batch (triggered by interval tick OR write notification)
@@ -2994,6 +3100,115 @@ mod tail_cache_tests {
             !wal.remove_segment("t", 0, 3).unwrap(),
             "a second removal finds nothing, and says so"
         );
+    }
+
+    /// Size of one test record with `payload` bytes, as the cache counts it.
+    fn size_of(payload: usize) -> usize {
+        record(0, 0, payload).heap_size()
+    }
+
+    #[test]
+    fn a_busy_partition_grows_past_the_floor_while_the_node_has_room() {
+        let one = size_of(1000);
+        let budget = TailBudget::new(2 * one, 10 * one, 100 * one);
+        let mut cache = TailCache::with_budget(Arc::clone(&budget));
+        for i in 0..8 {
+            push(&mut cache, i, i, 1000);
+        }
+        assert_eq!(cache.records.len(), 8, "under the ceiling and the total, nothing is evicted");
+        assert!(cache.read_from(0, 1000, i64::MAX).is_some(), "the oldest record is still served");
+        assert_eq!(budget.used.load(Ordering::Relaxed), cache.bytes);
+    }
+
+    #[test]
+    fn the_ceiling_bounds_one_partition_even_with_room_left() {
+        let one = size_of(1000);
+        let budget = TailBudget::new(2 * one, 4 * one, 100 * one);
+        let mut cache = TailCache::with_budget(Arc::clone(&budget));
+        for i in 0..10 {
+            push(&mut cache, i, i, 1000);
+        }
+        assert_eq!(cache.records.len(), 4);
+        assert!(cache.read_from(5, 1000, i64::MAX).is_none(), "evicted offsets are a miss");
+        assert!(cache.read_from(6, 1000, i64::MAX).is_some());
+    }
+
+    #[test]
+    fn over_the_total_a_writer_sheds_down_to_the_floor() {
+        let one = size_of(1000);
+        let budget = TailBudget::new(2 * one, 10 * one, 6 * one);
+        let mut a = TailCache::with_budget(Arc::clone(&budget));
+        let mut b = TailCache::with_budget(Arc::clone(&budget));
+        for i in 0..5 {
+            push(&mut a, i, i, 1000);
+        }
+        assert_eq!(a.records.len(), 5);
+        // b's writes take the node over its total: b stops at the floor...
+        for i in 0..5 {
+            push(&mut b, i, i, 1000);
+        }
+        assert_eq!(b.records.len(), 2, "a writer over budget keeps only the floor");
+        // ...still over (5 + 2 > 6), so a, idle, gives back records on its
+        // committer's tick — only until the node is back within its total.
+        assert!(budget.over());
+        a.shed();
+        assert_eq!(a.records.len(), 4, "an idle partition sheds only what takes the node back under");
+        assert!(!budget.over());
+        assert_eq!(budget.used.load(Ordering::Relaxed), a.bytes + b.bytes);
+    }
+
+    #[test]
+    fn under_the_total_shedding_keeps_everything() {
+        let one = size_of(1000);
+        let budget = TailBudget::new(2 * one, 10 * one, 100 * one);
+        let mut cache = TailCache::with_budget(Arc::clone(&budget));
+        for i in 0..6 {
+            push(&mut cache, i, i, 1000);
+        }
+        cache.shed();
+        assert_eq!(cache.records.len(), 6);
+    }
+
+    #[test]
+    fn clearing_or_dropping_a_cache_returns_its_bytes() {
+        let one = size_of(1000);
+        let budget = TailBudget::new(2 * one, 10 * one, 100 * one);
+        let mut a = TailCache::with_budget(Arc::clone(&budget));
+        let mut b = TailCache::with_budget(Arc::clone(&budget));
+        for i in 0..3 {
+            push(&mut a, i, i, 1000);
+            push(&mut b, i, i, 1000);
+        }
+        a.clear();
+        assert_eq!(budget.used.load(Ordering::Relaxed), b.bytes);
+        drop(b);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        drop(a);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0, "a cleared cache returns nothing twice");
+    }
+
+    #[test]
+    fn a_floor_of_zero_disables_the_cache() {
+        let budget = TailBudget::new(0, 64 << 20, 256 << 20);
+        let mut cache = TailCache::with_budget(Arc::clone(&budget));
+        push(&mut cache, 0, 0, 1000);
+        assert!(cache.records.is_empty());
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sizes_parse_with_and_without_units() {
+        // SAFETY: test-only; no other test reads this variable.
+        unsafe { std::env::set_var("CHRONIK_TEST_TAIL_SIZE", "64MB") };
+        assert_eq!(env_bytes("CHRONIK_TEST_TAIL_SIZE", 1), 64 << 20);
+        unsafe { std::env::set_var("CHRONIK_TEST_TAIL_SIZE", "512kb") };
+        assert_eq!(env_bytes("CHRONIK_TEST_TAIL_SIZE", 1), 512 << 10);
+        unsafe { std::env::set_var("CHRONIK_TEST_TAIL_SIZE", "2097152") };
+        assert_eq!(env_bytes("CHRONIK_TEST_TAIL_SIZE", 1), 2 << 20);
+        unsafe { std::env::set_var("CHRONIK_TEST_TAIL_SIZE", "lots") };
+        assert_eq!(env_bytes("CHRONIK_TEST_TAIL_SIZE", 7), 7);
+        unsafe { std::env::remove_var("CHRONIK_TEST_TAIL_SIZE") };
+        assert_eq!(env_bytes("CHRONIK_TEST_TAIL_SIZE", 9), 9);
     }
 }
 
