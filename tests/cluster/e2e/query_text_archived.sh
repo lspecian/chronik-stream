@@ -24,7 +24,9 @@ source "$(dirname "$0")/../catalog/lib.sh"
 for c in kcat jq curl; do command -v $c >/dev/null || { echo "SKIP: $c not installed"; exit 77; }; done
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 MOCK="$REPO/target/release/mock-embedder"
-[ -x "$MOCK" ] || (cd "$REPO" && cargo build --release -p mock-embedder >/dev/null 2>&1) || { echo "SKIP: cannot build mock-embedder"; exit 77; }
+# tests/mock_embedder is its own workspace, so `-p mock-embedder` from the repo root
+# never found it: the check passed only where a hand-built binary already sat.
+[ -x "$MOCK" ] || cargo build --release --manifest-path "$REPO/tests/mock_embedder/Cargo.toml" --target-dir "$REPO/target" >/dev/null 2>&1 || { echo "SKIP: cannot build mock-embedder"; exit 77; }
 MOCK_PORT=18099; DIMS=64
 T=qtext_$$; WORD=zebraquokka; PER=1000; PLANTED=20
 ENV="CHRONIK_WAL_ROTATION_SIZE=64KB CHRONIK_HOT_TEXT_MAX_DOCS=100 CHRONIK_DEFAULT_SEARCHABLE=true CHRONIK_EMBEDDING_PROVIDER=external CHRONIK_EMBEDDING_ENDPOINT=http://localhost:$MOCK_PORT/embed CHRONIK_EMBEDDING_DIMENSIONS=$DIMS"
