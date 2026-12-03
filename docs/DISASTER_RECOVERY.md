@@ -20,7 +20,10 @@ are off there.
 | `dr/local/node-<id>.img` | The node's local metadata: consumer offsets and groups, segment and Parquet records, watermarks, transactions, producer ids | When it changes, same interval |
 
 All keys are under the store's prefix (`S3_PREFIX`, `GCS_PREFIX`,
-`AZURE_PREFIX`). The images are snapshots of state, a few MB, not logs: the
+`AZURE_PREFIX`). In a cluster each node's data (raw segments, search archives,
+Parquet) lives under `<prefix>/node-<id>/`, its own replica, written and
+deleted only by that node; the images above stay at the shared prefix, where a
+restore reads every node's. The images are snapshots of state, a few MB, not logs: the
 node-local metadata WAL is never uploaded (on a long-running node it reaches
 gigabytes).
 

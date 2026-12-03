@@ -7,8 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Followers read the log end from memory far more often, so `acks=all`
+  carries ~19% more.** A leader keeps each partition's newest records in
+  memory for followers, and kept 2MB per partition: at ~3MB/s a follower
+  one slow fetch behind asked for an offset already evicted and read the
+  WAL file instead (~240ms a read against under 1ms), which put it further
+  behind. The memory is now one budget per node
+  (`CHRONIK_WAL_TAIL_CACHE_TOTAL_BYTES`, 256MB): each partition keeps at
+  least the old 2MB (`CHRONIK_WAL_TAIL_CACHE_BYTES`), a busy one grows up
+  to `CHRONIK_WAL_TAIL_CACHE_MAX_BYTES` (64MB) while the node is within the
+  total, and partitions shed back to the floor once it is not — idle ones on
+  their commit tick, so a quiet partition does not keep what it once held.
+  Measured on a local three-node cluster (12 partitions, RF 3, three
+  `acks=all` producers, two rounds each): 35.1 → 42.0 MB/s.
+
 ### Fixed
 
+- **Cluster nodes sharing one S3/GCS/Azure bucket overwrote and deleted each
+  other's archives.** Every node archives every partition it holds, under
+  keys named by topic, partition and offsets alone, so in one bucket the
+  replicas wrote the same objects (three uploads of every byte, overlapping
+  objects under one name) and a node trimming its archive (retention, a
+  divergent log cut) deleted objects the others still listed — records their
+  WAL no longer held. Each node now keeps its data under `<prefix>/node-<id>/`;
+  disaster-recovery images stay shared. An archive written at the shared prefix
+  by an older version is copied into each node's namespace on first start
+  (marker `node-<id>/.layout-v1`). Single-node and local stores are unchanged.
+  Test: `tests/cluster/e2e/cluster_shared_bucket.sh` (v2.20.11 archives at the
+  shared prefix, this version adopts it; every record reads back).
+- **On S3, `exists()` was an error for every missing key.** HeadObject answers
+  404 with no body, which the SDK reports as `NotFound`, not `NoSuchKey`; it
+  is now a missing key.
+- **Operator: `objectStore` never enabled the object store.** The broker pods
+  got `S3_BUCKET`, `S3_REGION` and `S3_ENDPOINT` only: no
+  `OBJECT_STORE_BACKEND` (without which the server ignores every object-store
+  setting), no prefix and no credentials — `credentialsSecret` was accepted and
+  ignored. Every cluster or standalone given an `objectStore` archived to local
+  disk while its spec said S3. Now the backend, bucket, region, endpoint and
+  prefix are set under the names the chosen backend reads (S3, GCS, Azure;
+  `S3_DISABLE_SSL` for a plain-HTTP endpoint), and every key of
+  `credentialsSecret` reaches the broker as an environment variable (S3:
+  `S3_ACCESS_KEY`, `S3_SECRET_KEY`). Pods pick this up when they are next
+  recreated (the spec hash is unchanged, so an operator upgrade restarts
+  nothing). **A cluster that has been running with `objectStore` archived
+  locally until now:** once its pods are recreated it archives to the bucket,
+  and what it archived locally is no longer read — keep the old pods until its
+  WAL no longer needs that archive, or copy the local `segments/` tree into the
+  bucket under the prefix first.
 - **The local object store left an empty directory tree behind every deleted
   topic, partition and archive.** Deleting an object now removes the
   directories it leaves empty, up to the store root; a write racing that

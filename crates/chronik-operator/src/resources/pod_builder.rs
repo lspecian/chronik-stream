@@ -116,6 +116,67 @@ const STARTUP_PROBE_FAILURE_THRESHOLD: i32 = 60;
 /// short root container that runs before the broker. It is idempotent and cheap
 /// on an already-correct volume — `find -uid` walks and changes nothing — and it
 /// touches only the mounted data directory.
+/// The environment that points a broker at its object store: the backend
+/// (`OBJECT_STORE_BACKEND`, without which the server ignores every other setting
+/// and archives to local disk) and the bucket, region, endpoint and prefix under
+/// the names that backend reads.
+///
+/// This used to set only `S3_BUCKET`, `S3_REGION` and `S3_ENDPOINT`: no backend,
+/// no prefix, no credentials — every cluster given an `objectStore` archived to
+/// local disk while its spec said S3.
+pub fn object_store_env(os: Option<&crate::crds::common::ObjectStoreSpec>) -> Vec<EnvVar> {
+    let Some(os) = os else { return Vec::new() };
+    let backend = os.backend.trim().to_ascii_lowercase();
+    let var = |name: &str, value: &str| EnvVar {
+        name: name.into(),
+        value: Some(value.into()),
+        ..Default::default()
+    };
+    let mut env = vec![var("OBJECT_STORE_BACKEND", &backend)];
+    let (bucket, prefix, endpoint) = match backend.as_str() {
+        "s3" => ("S3_BUCKET", "S3_PREFIX", "S3_ENDPOINT"),
+        "gcs" => ("GCS_BUCKET", "GCS_PREFIX", "GCS_ENDPOINT"),
+        "azure" => ("AZURE_CONTAINER", "AZURE_PREFIX", "AZURE_ENDPOINT"),
+        _ => return env,
+    };
+    if let Some(b) = &os.bucket {
+        env.push(var(bucket, b));
+    }
+    if let Some(p) = &os.prefix {
+        env.push(var(prefix, p));
+    }
+    if let Some(e) = &os.endpoint {
+        env.push(var(endpoint, e));
+        // A plain-HTTP endpoint (MinIO, RustFS, SeaweedFS in the cluster).
+        if backend == "s3" && e.starts_with("http://") {
+            env.push(var("S3_DISABLE_SSL", "true"));
+        }
+    }
+    if backend == "s3" {
+        if let Some(r) = &os.region {
+            env.push(var("S3_REGION", r));
+        }
+    }
+    env
+}
+
+/// The object store's credentials: every key of `credentialsSecret` as an
+/// environment variable (S3: `S3_ACCESS_KEY` and `S3_SECRET_KEY`; GCS and Azure:
+/// what their default credential chains read). Ignored before, so S3 clusters
+/// got no credentials at all.
+pub fn object_store_env_from(
+    os: Option<&crate::crds::common::ObjectStoreSpec>,
+) -> Option<Vec<k8s_openapi::api::core::v1::EnvFromSource>> {
+    let name = os?.credentials_secret.clone()?;
+    Some(vec![k8s_openapi::api::core::v1::EnvFromSource {
+        secret_ref: Some(k8s_openapi::api::core::v1::SecretEnvSource {
+            name,
+            optional: Some(false),
+        }),
+        ..Default::default()
+    }])
+}
+
 fn build_chown_init_container(image: &str, pull_policy: &str) -> Container {
     Container {
         name: "fix-data-ownership".into(),
@@ -257,28 +318,9 @@ pub fn build_standalone_pod(
         });
     }
 
-    // Object store env vars
-    if let Some(ref os) = spec.object_store {
-        env_vars.push(EnvVar {
-            name: "S3_BUCKET".into(),
-            value: os.bucket.clone(),
-            ..Default::default()
-        });
-        if let Some(ref region) = os.region {
-            env_vars.push(EnvVar {
-                name: "S3_REGION".into(),
-                value: Some(region.clone()),
-                ..Default::default()
-            });
-        }
-        if let Some(ref endpoint) = os.endpoint {
-            env_vars.push(EnvVar {
-                name: "S3_ENDPOINT".into(),
-                value: Some(endpoint.clone()),
-                ..Default::default()
-            });
-        }
-    }
+    // Object store: the backend and where (`object_store_env`); its credentials
+    // come from the Secret, below (`object_store_env_from`).
+    env_vars.extend(object_store_env(spec.object_store.as_ref()));
 
     // Vector search env vars
     if let Some(ref vs) = spec.vector_search {
@@ -429,6 +471,7 @@ pub fn build_standalone_pod(
         ]),
         ports: Some(ports),
         env: Some(env_vars),
+        env_from: object_store_env_from(spec.object_store.as_ref()),
         resources,
         startup_probe: Some(startup_probe),
         liveness_probe: Some(liveness_probe),
@@ -635,28 +678,9 @@ pub fn build_cluster_node_pod(
         });
     }
 
-    // Object store env vars
-    if let Some(ref os) = spec.object_store {
-        env_vars.push(EnvVar {
-            name: "S3_BUCKET".into(),
-            value: os.bucket.clone(),
-            ..Default::default()
-        });
-        if let Some(ref region) = os.region {
-            env_vars.push(EnvVar {
-                name: "S3_REGION".into(),
-                value: Some(region.clone()),
-                ..Default::default()
-            });
-        }
-        if let Some(ref endpoint) = os.endpoint {
-            env_vars.push(EnvVar {
-                name: "S3_ENDPOINT".into(),
-                value: Some(endpoint.clone()),
-                ..Default::default()
-            });
-        }
-    }
+    // Object store: the backend and where (`object_store_env`); its credentials
+    // come from the Secret, below (`object_store_env_from`).
+    env_vars.extend(object_store_env(spec.object_store.as_ref()));
 
     // Vector search env vars
     if let Some(ref vs) = spec.vector_search {
@@ -865,6 +889,7 @@ pub fn build_cluster_node_pod(
         ]),
         ports: Some(ports),
         env: Some(env_vars),
+        env_from: object_store_env_from(spec.object_store.as_ref()),
         resources,
         startup_probe: Some(startup_probe),
         liveness_probe: Some(liveness_probe),
@@ -1149,6 +1174,71 @@ mod tests {
         assert_eq!(ports.len(), 2);
         assert_eq!(ports[0].container_port, 9093);
         assert_eq!(ports[1].container_port, 6093);
+    }
+
+    /// A pod for an `objectStore` gets the backend, every location setting and
+    /// the credentials Secret. It used to get the bucket, region and endpoint
+    /// only, so the server ignored them and archived to local disk.
+    #[test]
+    fn object_store_reaches_the_broker() {
+        let spec: ChronikStandaloneSpec = serde_json::from_str(
+            r#"{"objectStore": {"backend": "S3", "bucket": "b", "region": "eu-west-1", "endpoint": "http://rustfs:9000", "prefix": "p", "credentialsSecret": "s3-keys"}}"#,
+        )
+        .unwrap();
+        let pod = build_standalone_pod("test", "ns", &spec, test_owner_ref(), None);
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        let env: std::collections::HashMap<String, String> = container
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|e| Some((e.name.clone(), e.value.clone()?)))
+            .collect();
+        for (k, v) in [
+            ("OBJECT_STORE_BACKEND", "s3"),
+            ("S3_BUCKET", "b"),
+            ("S3_REGION", "eu-west-1"),
+            ("S3_ENDPOINT", "http://rustfs:9000"),
+            ("S3_PREFIX", "p"),
+            ("S3_DISABLE_SSL", "true"),
+        ] {
+            assert_eq!(env.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        let from = container
+            .env_from
+            .as_ref()
+            .expect("credentials from the Secret");
+        assert_eq!(from[0].secret_ref.as_ref().unwrap().name, "s3-keys");
+    }
+
+    #[test]
+    fn other_backends_use_their_own_names() {
+        let os: crate::crds::common::ObjectStoreSpec =
+            serde_json::from_str(r#"{"backend": "azure", "bucket": "c", "prefix": "p"}"#).unwrap();
+        let names: Vec<String> = object_store_env(Some(&os))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["OBJECT_STORE_BACKEND", "AZURE_CONTAINER", "AZURE_PREFIX"]
+        );
+        let os: crate::crds::common::ObjectStoreSpec =
+            serde_json::from_str(r#"{"backend": "gcs", "bucket": "g", "endpoint": "https://gcs"}"#)
+                .unwrap();
+        let names: Vec<String> = object_store_env(Some(&os))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["OBJECT_STORE_BACKEND", "GCS_BUCKET", "GCS_ENDPOINT"]
+        );
+        assert!(object_store_env(None).is_empty());
+        assert!(
+            object_store_env_from(Some(&os)).is_none(),
+            "no Secret, no envFrom"
+        );
     }
 
     #[test]

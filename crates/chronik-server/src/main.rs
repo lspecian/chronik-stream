@@ -80,6 +80,7 @@ mod columnar_catchup;  // writes archived records Parquet is missing
 mod search_coverage;  // every acknowledged record searchable (metric)
 mod retention;  // retention.ms / retention.bytes over the archive
 mod deleted_topics;  // archives deleted topics left behind
+mod object_store_layout;  // per-node namespaces in a shared remote store
 mod schema_registry;  // Phase 5: Confluent-compatible Schema Registry
 
 use integrated_server::{IntegratedKafkaServer, IntegratedServerConfig, IntegratedKafkaServerBuilder};
