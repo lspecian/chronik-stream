@@ -263,9 +263,20 @@ impl LeaderEpochStore {
         self.caches.retain(|key, _| key.0 != topic);
         if let Some(dir) = self.checkpoint_dir.get() {
             let path = dir.join(topic);
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("could not remove leader-epoch checkpoints {:?}: {}", path, e);
+            // An append still in flight when the topic was deleted can write a
+            // checkpoint into the directory while it is being removed
+            // ("Directory not empty"); remove again what it wrote.
+            for attempt in 1..=5 {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 5 => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not remove leader-epoch checkpoints {:?}: {}", path, e);
+                        break;
+                    }
                 }
             }
         }

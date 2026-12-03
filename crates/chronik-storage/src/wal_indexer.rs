@@ -1395,6 +1395,14 @@ impl WalIndexer {
         (!topic.is_empty()).then(|| (topic.to_string(), partition))
     }
 
+    /// Whether the catalog no longer holds this segment's topic.
+    async fn topic_deleted(metadata_store: &Arc<dyn MetadataStore>, segment_id: &str) -> bool {
+        match Self::segment_partition(segment_id) {
+            Some((topic, _)) => matches!(metadata_store.get_topic(&topic).await, Ok(None)),
+            None => false,
+        }
+    }
+
     /// The offset ranges this partition's cold Parquet segments cover, sorted
     /// and merged (touching ranges joined), or empty if it has none.
     ///
@@ -1986,6 +1994,11 @@ impl WalIndexer {
                 .map_err(|e| Error::Internal(format!("Failed to delete segment {}: {}", segment_id, e)))?;
             if removed {
                 info!(segment = %segment_id, "Deleted WAL segment after indexing");
+            } else if Self::topic_deleted(metadata_store, segment_id).await {
+                // The topic was deleted while this segment was being archived:
+                // its deletion removed the WAL directory (and purges what this
+                // pass wrote). Expected, not a lost file.
+                debug!(segment = %segment_id, "WAL segment already removed with its deleted topic");
             } else {
                 warn!(segment = %segment_id, "WAL segment indexed but no file was deleted (not tracked or already gone)");
             }
