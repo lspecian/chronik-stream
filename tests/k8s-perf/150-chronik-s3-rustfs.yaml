@@ -1,0 +1,145 @@
+# RustFS (S3-compatible) for Chronik's object-store tier in tests, on the PERC
+# volumes (`perc-storage`, /storage/k8s-pv): separate from the brokers' NVMe and
+# from the root disk that holds MicroK8s's datastore (saturating that disk broke
+# leases cluster-wide once). Three pods, one per node, erasure coded (EC:1: one
+# node can be lost). Mirrors the working RustFS in `databend`.
+#
+# Credentials are not here: tests/k8s-perf/rustfs-chronik.sh creates the
+# `rustfs-secret` Secret with random keys, then applies this file, creates the
+# `chronik` bucket and checks a put/get.
+#
+# Endpoint for Chronik pods: http://rustfs-svc.chronik-s3.svc.cluster.local:9000
+# (S3_ENDPOINT, S3_BUCKET=chronik, path-style).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: chronik-s3
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rustfs
+  namespace: chronik-s3
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rustfs-config
+  namespace: chronik-s3
+data:
+  RUSTFS_ADDRESS: ":9000"
+  RUSTFS_CONSOLE_ADDRESS: ":9001"
+  RUSTFS_CONSOLE_ENABLE: "true"
+  RUSTFS_OBS_ENVIRONMENT: production
+  RUSTFS_OBS_LOG_DIRECTORY: ""
+  RUSTFS_OBS_LOGGER_LEVEL: info
+  RUSTFS_REGION: us-east-1
+  RUSTFS_STORAGE_CLASS_STANDARD: "EC:1"
+  RUSTFS_VOLUMES: http://rustfs-{0...2}.rustfs-headless.chronik-s3.svc.cluster.local:9000/data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs-headless
+  namespace: chronik-s3
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: rustfs
+    app.kubernetes.io/instance: chronik-s3
+  ports:
+    - { name: endpoint, port: 9000, targetPort: 9000 }
+    - { name: console, port: 9001, targetPort: 9001 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs-svc
+  namespace: chronik-s3
+spec:
+  selector:
+    app.kubernetes.io/name: rustfs
+    app.kubernetes.io/instance: chronik-s3
+  ports:
+    - { name: endpoint, port: 9000, targetPort: 9000 }
+    - { name: console, port: 9001, targetPort: 9001 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rustfs
+  namespace: chronik-s3
+spec:
+  replicas: 3
+  podManagementPolicy: Parallel
+  serviceName: rustfs-headless
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rustfs
+      app.kubernetes.io/instance: chronik-s3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rustfs
+        app.kubernetes.io/instance: chronik-s3
+    spec:
+      serviceAccountName: rustfs
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: rustfs
+                  app.kubernetes.io/instance: chronik-s3
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.4
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/rustfs"]
+          env:
+            - name: RUSTFS_CHART_POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: RUSTFS_LOCAL_ENDPOINT_HOST
+              value: $(RUSTFS_CHART_POD_NAME).rustfs-headless.chronik-s3.svc.cluster.local
+          envFrom:
+            - configMapRef: { name: rustfs-config }
+            - secretRef: { name: rustfs-secret }
+          ports:
+            - { name: endpoint, containerPort: 9000 }
+            - { name: console, containerPort: 9001 }
+          livenessProbe:
+            httpGet: { path: /health, port: 9000 }
+            initialDelaySeconds: 30
+            periodSeconds: 5
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 9000 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 8Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: perc-storage
+        resources:
+          requests:
+            storage: 1000Gi
