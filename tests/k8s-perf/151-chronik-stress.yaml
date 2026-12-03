@@ -1,0 +1,58 @@
+# Chronik cluster for scale and stress tests: 3 brokers, replication factor 3,
+# data on the NVMe drives (`nvme-storage`, /nvme/k8s-pv — not the root disk,
+# which holds MicroK8s's datastore), archive tier on the test RustFS
+# (150-chronik-s3-rustfs.yaml). Same WAL and produce profiles as the other
+# Dell clusters, so results compare.
+#
+# The object store is configured through `env`, not `objectStore`: up to
+# operator 0.4.2 (the one on the Dells) `objectStore` set neither
+# OBJECT_STORE_BACKEND nor the credentials, so a cluster using it archived
+# locally. Fixed on main (PR #156); switch to `objectStore` once the Dells run
+# an operator with that fix.
+# The S3 keys come from the Secret `s3-credentials` in this namespace, a copy of
+# chronik-s3/rustfs-secret made by tests/k8s-perf/stress-cluster.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: chronik-stress
+---
+apiVersion: chronik.io/v1alpha1
+kind: ChronikCluster
+metadata:
+  name: stress
+  namespace: chronik-stress
+spec:
+  replicas: 3
+  image: chronik-server:v2.21.1
+  imagePullPolicy: Never
+  replicationFactor: 3
+  minInsyncReplicas: 2
+  walProfile: high
+  produceProfile: high-throughput
+  antiAffinity: required
+  antiAffinityTopologyKey: kubernetes.io/hostname
+  autoRecover: true
+  unifiedApiPort: 6092
+  logLevel: info
+  resources:
+    requests: { cpu: "4", memory: 8Gi }
+    limits: { cpu: "16", memory: 32Gi }
+  storage:
+    storageClass: nvme-storage
+    size: 400Gi
+    accessModes: [ReadWriteOnce]
+  podDisruptionBudget:
+    maxUnavailable: 1
+  env:
+    - { name: CHRONIK_UNIFIED_API_PORT, value: "6092" }
+    - { name: OBJECT_STORE_BACKEND, value: s3 }
+    - { name: S3_ENDPOINT, value: "http://rustfs-svc.chronik-s3.svc.cluster.local:9000" }
+    - { name: S3_BUCKET, value: chronik }
+    - { name: S3_PREFIX, value: stress }
+    - { name: S3_REGION, value: us-east-1 }
+    - { name: S3_PATH_STYLE, value: "true" }
+    - { name: S3_DISABLE_SSL, value: "true" }
+    - name: S3_ACCESS_KEY
+      valueFromSecret: { name: s3-credentials, key: RUSTFS_ACCESS_KEY }
+    - name: S3_SECRET_KEY
+      valueFromSecret: { name: s3-credentials, key: RUSTFS_SECRET_KEY }
