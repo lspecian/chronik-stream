@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Followers fell out of the in-sync set under sustained `acks=all` load,
+  and produce stalled for seconds about once a minute.** A read the in-memory
+  tail could not answer first brought the partition's offset index up to
+  date, and did so by reading every segment it had not indexed yet in full,
+  into one buffer: under load every partition missed at about the same time,
+  so each node read ~700MB/s for ~6 seconds and pushed ~1.7GB out of the page
+  cache, writes stalled, and followers passed the 10-second lag limit. The
+  index needs only each record's length and offsets, which sit before and
+  after the payload, so it now reads those alone (64KB at a time, stepping
+  over larger payloads) on a blocking thread. Same local three-node cluster
+  and load, search and columnar off, two rounds each: 41.5 → 56.9 MB/s, worst
+  p99 28.6 → 15.9 s, in-sync-set changes 12–17 → 0 per run, disk reads ~297 →
+  75 MB/s.
+
 - **Cluster nodes sharing one S3/GCS/Azure bucket overwrote and deleted each
   other's archives.** Every node archives every partition it holds, under
   keys named by topic, partition and offsets alone, so in one bucket the
