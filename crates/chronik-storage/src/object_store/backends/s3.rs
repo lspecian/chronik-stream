@@ -394,41 +394,44 @@ impl ObjectStore for S3Backend {
         options: ListOptions,
     ) -> ObjectStoreResult<Vec<ObjectMetadata>> {
         let full_prefix = self.build_key(prefix);
+        let limit = options.limit.unwrap_or(usize::MAX);
 
-        let mut request = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(&full_prefix);
-
-        if let Some(limit) = options.limit {
-            request = request.max_keys(limit as i32);
-        }
-
-        if let Some(token) = options.continuation_token {
-            request = request.continuation_token(token);
-        }
-
-        if let Some(delimiter) = options.delimiter {
-            request = request.delimiter(delimiter);
-        }
-
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ObjectStoreError::Other(e.to_string()))?;
-
+        // ListObjectsV2 answers at most 1,000 keys a page: follow the
+        // continuation token until the listing ends or the limit is reached.
+        // (One page only, every caller — retention, sweeps, archive adoption —
+        // saw the first 1,000 objects of a prefix and nothing after.)
         let mut objects = Vec::new();
+        let mut token = options.continuation_token;
+        loop {
+            let mut request = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(&full_prefix);
+            if limit != usize::MAX {
+                request = request.max_keys((limit - objects.len()).min(1000) as i32);
+            }
+            if let Some(t) = token.take() {
+                request = request.continuation_token(t);
+            }
+            if let Some(delimiter) = &options.delimiter {
+                request = request.delimiter(delimiter);
+            }
 
-        if let Some(contents) = response.contents {
-            for object in contents {
+            let response = request
+                .send()
+                .await
+                .map_err(|e| ObjectStoreError::ListError {
+                    prefix: prefix.to_string(),
+                    details: e.to_string(),
+                })?;
+
+            for object in response.contents.unwrap_or_default() {
                 if let (Some(key), Some(size), Some(last_modified)) =
                     (object.key, object.size, object.last_modified)
                 {
-                    let stripped_key = self.strip_prefix(&key).to_string();
-
                     objects.push(ObjectMetadata {
-                        key: stripped_key,
+                        key: self.strip_prefix(&key).to_string(),
                         size: size as u64,
                         last_modified: last_modified.secs() as u64 * 1000, // Convert to milliseconds
                         etag: object.e_tag,
@@ -442,7 +445,14 @@ impl ObjectStore for S3Backend {
                     });
                 }
             }
+
+            let more = response.is_truncated.unwrap_or(false);
+            match response.next_continuation_token {
+                Some(next) if more && objects.len() < limit => token = Some(next),
+                _ => break,
+            }
         }
+        objects.truncate(limit);
 
         debug!("Listed {} objects with prefix: {}", objects.len(), full_prefix);
         Ok(objects)
