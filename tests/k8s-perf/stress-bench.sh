@@ -48,3 +48,4 @@ for p in $(K get pods -n $NS -l job="$J" -o name 2>/dev/null); do
 done
 echo "$L acks=$ACKS size=$SIZE parts=$PARTS pods=$PODS x $C producers: $rate msg/s total ($(awk -v r=$rate -v s=$SIZE "BEGIN{printf \"%.0f\", r*s/1048576}") MB/s), worst p99 ${worst} ms"
 K delete job "$J" -n $NS >/dev/null 2>&1
+kafka_run "$NS" "/opt/kafka/bin/kafka-topics.sh --bootstrap-server $BOOT --delete --topic $TOPIC >/dev/null 2>&1" >/dev/null
