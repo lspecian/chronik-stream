@@ -3,7 +3,9 @@
 Produce throughput and latency for a 3-node Chronik cluster on dedicated
 hardware (three Dell R630s), with replication active. **Round-trip figures
 re-measured 2026-11-28 on v2.20.10**; sections marked *2026-08* are from the
-previous measurement and were not repeated.
+previous measurement and were not repeated. The **10 GbE section (2026-12-04)**
+has clients inside the cluster and pipelined producers: up to 1.95M msg/s at
+256 B `acks=0` and 1.58M at `acks=1`.
 
 | 256 B, 1024 producers, broker data on the PERC disk | msg/s | p99 |
 |---|---:|---:|
@@ -124,6 +126,72 @@ above.)
 time): 649,017 messages in ~4 minutes, every one landed (broker end offsets grew
 by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
 300–390 ms, no failed requests. This is a load test, not a ceiling test.
+
+## On 10 GbE, clients inside the cluster (2026-12-04)
+
+The Dells' pod network moved to 10 GbE (each node's 10 GbE port is the active
+link of an active-backup bond; 9.3 Gbit/s node to node). Measured on a
+ChronikCluster `stress` (3 brokers, one per Dell, data on the NVMe, raw
+segments and archives on an S3 store — RustFS on the PERC disks), built from
+main after v2.21.1 (the `acks=0` backpressure below), WAL profile `high`,
+produce profile `balanced`. The clients run as Kubernetes Jobs, one pod per
+Dell, so each client shares its host with a broker. Before every run the
+harness waits until all three nodes write under 20 MB/s and the object store is
+idle, so no run inherits the previous one's archiving. Every run's records were
+counted afterwards from the brokers' end offsets: all landed in every run.
+Three rounds of the whole matrix; the tables give the median and each round in
+order. Runs: `tests/k8s-perf/stress-bench.sh` (round trip) and
+`tests/k8s-perf/stress-pipe.sh` (pipelined).
+
+**Round trip** (`chronik-bench`, 3 pods × 342 producers each awaiting its
+acknowledgement, 3 partitions, RF=3, 30 s):
+
+| | msg/s (median) | rounds 1 · 2 · 3 | worst p99 |
+|---|---:|---|---:|
+| 256 B `acks=0` | **366,465** | 311,798 · 419,956 · 366,465 | 38 ms |
+| 256 B `acks=1` | **90,926** | 90,926 · 84,151 · 106,522 | 79 ms |
+| 256 B `acks=all` | **72,990** | 67,702 · 72,990 · 73,789 | 75 ms |
+| 1 KB `acks=0` | **139,702** | 139,702 · 165,182 · 132,536 | 49 ms |
+| 1 KB `acks=1` | **49,687** | 49,687 · 46,475 · 51,380 | 150 ms |
+| 1 KB `acks=all` | **48,884** | 51,102 · 43,383 · 48,884 | 110 ms |
+
+These match the 1 GbE figures above: a producer that waits for every
+acknowledgement is bound by the round trip (fsync plus, for `acks=all`, the
+follower), not by the link.
+
+**Pipelined** (`kafka-producer-perf-test`, 3 pods × 2 producers, asynchronous
+sends, 256 KB batches, linger 10 ms, 5 requests in flight per connection,
+12 partitions, RF=3; 30M records at 256 B, 12M at 1 KB):
+
+| | msg/s (median) | rounds 1 · 2 · 3 | MB/s (median) | `acks=all` refusals |
+|---|---:|---|---:|---|
+| 256 B `acks=0` | **1,945,751** | 1,945,751 · 2,274,690 · 1,768,402 | 475 | — |
+| 256 B `acks=1` | **1,575,895** | 1,549,660 · 1,691,761 · 1,575,895 | 385 | — |
+| 256 B `acks=all` | 783,998 | **974,838** · 783,998 · 405,772 | 191 | 0 · 0 · 88 |
+| 1 KB `acks=0` | **337,925** | 314,122 · 535,757 · 337,925 | 330 | — |
+| 1 KB `acks=1` | 308,598 | 500,122 · 308,598 · 225,496 | 301 | — |
+| 1 KB `acks=all` | 96,795 | 210,531 · 96,795 · 79,893 | 95 | 0 · 36 · 138 |
+
+The p99 of a pipelined run is the time a record waits in the client's queue at
+full load (seconds), not a latency figure; the round-trip table gives those.
+
+**Pipelined `acks=all` (and 1 KB `acks=1`) does not hold its rate across
+rounds**: 974,838 → 783,998 → 405,772 msg/s at 256 B, with followers leaving
+the in-sync set (8 → 28 in-sync set changes per run) and, by the third round,
+`acks=all` writes refused for want of `min_insync_replicas`. The brokers showed
+nothing accumulating between rounds (memory 2–2.7 GB, WAL reclaimed, no
+restarts), and the quiet gate rules out leftover archiving; the cause is open
+and is being investigated, so the first-round 974,838 is a peak, not a
+sustained figure. The `acks=0` and `acks=1` rows at 256 B hold steady.
+
+**`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
+these rates grew the brokers' memory until the kernel killed them: nothing
+held back a client that does not wait for answers. A partition's WAL queue now
+holds at most ten batches and a connection at most
+`CHRONIK_CONNECTION_MAX_INFLIGHT_BYTES` (64 MB) of unhandled requests, past
+which the broker stops reading the connection and TCP slows the client, as
+Kafka does. Measured: no restarts, broker memory under 10 GB, every record
+landed.
 
 ## Batched throughput (2026-08, not repeated)
 
@@ -291,6 +359,7 @@ Three identical cluster nodes, plus a fourth machine for the load generator.
 | Storage | 2× 1.8 TB SATA SSD behind a PERC H730P (non-volatile write cache); 1 TB consumer NVMe SSD |
 | Client link | 1 GbE |
 | Replication link | 2× 10 GbE (2026-08 only; no link in 2026-11) |
+| Pod network (2026-12) | 10 GbE, active-backup bond with 1 GbE |
 | Load generator | laptop, Ryzen 9 5900HX (8C/16T), 1 GbE |
 
 The nodes also run the MicroK8s clusters (four live Chronik clusters among
@@ -349,9 +418,10 @@ record count read back.
 - **Batched figures are from 2026-08** and were not repeated; batched `acks=1`
   and `acks=all` were not reproducible then, and no figure is claimed for them.
 - **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
-  336,049 msg/s at 665 Mbit/s on the leader, and not measured with clients
-  inside the cluster. `acks=1` and `acks=all` reach the same range either way
-  ("Clients inside the cluster"), so those two describe the brokers.
+  336,049 msg/s at 665 Mbit/s on the leader. With clients inside the cluster
+  on 10 GbE it measured 366,465 round trip and 1.95M pipelined.
+- **Pipelined `acks=all` falls across back-to-back runs** (10 GbE section);
+  its first-round figure is a peak until that is fixed.
 - **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures

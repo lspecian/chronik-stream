@@ -28,7 +28,7 @@ spec:
   replicationFactor: 3
   minInsyncReplicas: 2
   walProfile: high
-  produceProfile: high-throughput
+  produceProfile: balanced  # high-throughput holds acks for up to 500 ms and distorts round-trip runs
   antiAffinity: required
   antiAffinityTopologyKey: kubernetes.io/hostname
   autoRecover: true
