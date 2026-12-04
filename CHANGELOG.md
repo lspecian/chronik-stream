@@ -25,6 +25,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`acks=0` load faster than the disk killed brokers at their memory limit,
+  losing what they held.** Nothing held an `acks=0` client back: the
+  connection's read loop spawned a handler per request and read on, and the
+  WAL queued `acks=0` records without limit ("elastic", logging "continuing").
+  On 10 GbE a 1.2 GB/s load queued 1+ GB per partition and OOM-killed all
+  three brokers (32 GiB limit) eight times in an hour; one run landed 11,369
+  of 12,000,000 records. Now a connection may have at most
+  `CHRONIK_CONNECTION_MAX_INFLIGHT_BYTES` (64MB) of requests in handling —
+  past it the broker stops reading it and TCP holds the client back, as Kafka
+  mutes a busy channel — and an `acks=0` write waits while its partition has
+  ten batches unwritten. The budget is per connection, never node-wide, so
+  `acks=all` produces cannot hold out the follower fetches they wait for.
+  Same loads after the fix: no restarts, broker memory ≤ 9.5 GiB, every
+  record landed; `acks=0` now runs at what the WAL writes.
+- **A cluster upgraded with an archive at the shared prefix never started.**
+  Since per-node namespaces (unreleased), each node copied the shared archive
+  into its namespace before opening the Kafka port: ~41 GB took longer than
+  the operator's 10-minute startup probe, the pod was killed and the copy
+  began again, on every node, forever. The copy now runs in the background
+  after start and resumes with what is missing; until it is done the node
+  reads a data object its namespace lacks from the shared prefix, lists both,
+  and records a delete of a legacy object as a tombstone in its namespace
+  instead of deleting the copy other nodes read. On the Dell stress cluster
+  (1,784 objects, ~41 GB per node): ready in 100 s, adopted in ~20 minutes.
+- **S3 listings stopped at 1,000 objects.** `list` sent one ListObjectsV2
+  request and never followed the continuation token, so retention, the
+  deleted-topic and orphan sweeps and the archive adoption saw only the first
+  1,000 objects of a prefix. GCS and Azure were not affected.
 - **Followers fell out of the in-sync set under sustained `acks=all` load,
   and produce stalled for seconds about once a minute.** A read the in-memory
   tail could not answer first brought the partition's offset index up to
