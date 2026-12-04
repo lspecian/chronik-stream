@@ -63,7 +63,11 @@ echo "  acks=all refusals during the run (in-sync set below min.insync): $refuse
 shrinks=0; for b in $CLUSTER-1 $CLUSTER-2 $CLUSTER-3; do s=$(K logs -n "$NS" $b --since-time=$T0 2>/dev/null | grep "isr_publisher" | grep -c "in-sync set is now"); shrinks=$((shrinks + s)); done
 echo "  in-sync set changes during the run: $shrinks"
 # Bytes landed, not only acknowledged: the topic's end offsets against what was sent.
-landed=$(kafka_run "$NS" "/opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server $BOOT --topic $TOPIC 2>/dev/null" | awk -F: '{s+=$3} END {print s+0}')
+# An acks=0 producer finishes once it has sent; the broker may still be writing what
+# it read (up to a connection's in-flight budget), so read until two reads 5 s apart agree.
+ends() { kafka_run "$NS" "/opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server $BOOT --topic $TOPIC 2>/dev/null" | awk -F: '{s+=$3} END {print s+0}'; }
+landed=$(ends)
+for _ in $(seq 24); do sleep 5; again=$(ends); [ "$again" = "$landed" ] && break; landed=$again; done
 echo "  records landed (sum of end offsets): $landed of $((N * P * PODS)) sent"
 K delete job "$J" -n "$NS" >/dev/null 2>&1
 kafka_run "$NS" "/opt/kafka/bin/kafka-topics.sh --bootstrap-server $BOOT --delete --topic $TOPIC >/dev/null 2>&1" >/dev/null
