@@ -95,8 +95,58 @@ fn le_i64(b: &[u8], at: usize) -> i64 {
 /// that wants to filter on them cannot avoid walking every record — and why the
 /// index above exists.
 pub(crate) fn parse_record(buf: &[u8]) -> Parsed {
-    if buf.len() < HEADER_LEN + 2 {
+    let head = match parse_head(buf) {
+        Head::Found(head) => head,
+        Head::Incomplete => return Parsed::Incomplete,
+        Head::Invalid => return Parsed::Invalid,
+    };
+    if buf.len() < head.total_len {
         return Parsed::Incomplete;
+    }
+    let meta_at = head.meta_at;
+
+    Parsed::Record(RecordLayout {
+        total_len: head.total_len,
+        topic: head.topic_at..head.partition_at,
+        payload: head.payload_at..meta_at,
+        partition: le_i32(buf, head.partition_at),
+        base_offset: le_i64(buf, meta_at),
+        last_offset: le_i64(buf, meta_at + 8),
+        record_count: le_i32(buf, meta_at + 16),
+        magic: head.magic,
+        version: head.version,
+        flags: head.flags,
+        length: head.length,
+        crc32: head.crc32,
+    })
+}
+
+/// Where a record's parts lie, from the bytes before its payload alone.
+struct RecordHead {
+    topic_at: usize,
+    partition_at: usize,
+    payload_at: usize,
+    /// Start of the trailer (base_offset, last_offset, record_count).
+    meta_at: usize,
+    total_len: usize,
+    magic: u16,
+    version: u8,
+    flags: u8,
+    length: u32,
+    crc32: u32,
+}
+
+enum Head {
+    Found(RecordHead),
+    Incomplete,
+    Invalid,
+}
+
+/// The head of the record at the start of `buf`: needs only the bytes up to
+/// its payload, so a scan can step over a payload without reading it.
+fn parse_head(buf: &[u8]) -> Head {
+    if buf.len() < HEADER_LEN + 2 {
+        return Head::Incomplete;
     }
 
     let magic = le_u16(buf, 0);
@@ -106,7 +156,7 @@ pub(crate) fn parse_record(buf: &[u8]) -> Parsed {
     let crc32 = le_u32(buf, 8);
 
     if magic != WAL_MAGIC || version != WAL_VERSION_V2 || length == 0 {
-        return Parsed::Invalid;
+        return Head::Invalid;
     }
 
     let topic_len = le_u16(buf, HEADER_LEN) as usize;
@@ -115,37 +165,113 @@ pub(crate) fn parse_record(buf: &[u8]) -> Parsed {
     let cdl_at = partition_at + 4;
     let payload_at = cdl_at + 4;
     if buf.len() < payload_at {
-        return Parsed::Incomplete;
+        return Head::Incomplete;
     }
 
-    let partition = le_i32(buf, partition_at);
     let payload_len = le_u32(buf, cdl_at) as usize;
     let meta_at = match payload_at.checked_add(payload_len) {
         Some(p) => p,
-        None => return Parsed::Invalid,
+        None => return Head::Invalid,
     };
     let total_len = match meta_at.checked_add(TRAILER_LEN) {
         Some(t) => t,
-        None => return Parsed::Invalid,
+        None => return Head::Invalid,
     };
-    if buf.len() < total_len {
-        return Parsed::Incomplete;
-    }
 
-    Parsed::Record(RecordLayout {
+    Head::Found(RecordHead {
+        topic_at,
+        partition_at,
+        payload_at,
+        meta_at,
         total_len,
-        topic: topic_at..partition_at,
-        payload: payload_at..meta_at,
-        partition,
-        base_offset: le_i64(buf, meta_at),
-        last_offset: le_i64(buf, meta_at + 8),
-        record_count: le_i32(buf, meta_at + 16),
         magic,
         version,
         flags,
         length,
         crc32,
     })
+}
+
+/// How much an index scan reads at a time. Records up to this size are read
+/// whole, many per read; for a larger one the scan reads its head, then jumps
+/// to its trailer, never reading the payload.
+const SCAN_CHUNK: usize = 64 * 1024;
+
+/// One record an index scan found: (byte position, base_offset, last_offset).
+type ScannedRecord = (u64, i64, i64);
+
+/// Every whole record of `path` from byte `from` up to `len`, and the position
+/// after the last one (where the next scan starts). Stops at the first
+/// incomplete or invalid record, as a torn tail presents. Blocking.
+///
+/// Reads heads and trailers only. This used to read everything from `from`
+/// to `len` into one buffer: the first fetch to miss the tail cache read every
+/// segment of its partition in full, which under load meant all partitions at
+/// once — measured on a local three-node cluster as ~2.5GB/s of reads for six
+/// seconds and ~1.7GB of page cache pushed out, during which writes stalled
+/// and followers fell out of the in-sync set. Payloads are ~99% of the bytes.
+fn scan_records(path: &Path, from: u64, len: u64) -> std::io::Result<(Vec<ScannedRecord>, u64)> {
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(path)?;
+    // Up to `want` bytes at `at`, fewer only at end of file (a file cut while
+    // being scanned reads short, and the parse below stops there).
+    let read = |at: u64, want: usize| -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; want];
+        let mut got = 0;
+        while got < want {
+            match file.read_at(&mut buf[got..], at + got as u64) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(got);
+        Ok(buf)
+    };
+    let chunk_at = |at: u64| SCAN_CHUNK.min(len.saturating_sub(at) as usize);
+
+    let mut found = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut buf_at = from;
+    // Where the buffer was last filled for a head: a head still incomplete
+    // after reading from its own position is cut off by the end of the file.
+    let mut refilled_at: Option<u64> = None;
+    let mut pos = from;
+    while pos < len {
+        // The head at `pos`, from the buffer if it is there.
+        let in_buf = pos >= buf_at && pos <= buf_at + buf.len() as u64;
+        let head = match in_buf.then(|| parse_head(&buf[(pos - buf_at) as usize..])) {
+            Some(Head::Found(head)) => head,
+            Some(Head::Invalid) => break,
+            _ if refilled_at == Some(pos) => break,
+            _ => {
+                buf = read(pos, chunk_at(pos))?;
+                buf_at = pos;
+                refilled_at = Some(pos);
+                continue;
+            }
+        };
+        let end = pos + head.total_len as u64;
+        if end > len {
+            break;
+        }
+        // The trailer, from the buffer or by reading from it onward (which
+        // also brings the next record's head).
+        let trailer = pos + head.meta_at as u64;
+        if trailer + TRAILER_LEN as u64 > buf_at + buf.len() as u64 {
+            buf = read(trailer, chunk_at(trailer))?;
+            buf_at = trailer;
+            if buf.len() < TRAILER_LEN {
+                break;
+            }
+        }
+        let t = (trailer - buf_at) as usize;
+        found.push((pos, le_i64(&buf, t), le_i64(&buf, t + 8)));
+        pos = end;
+    }
+    Ok((found, pos))
 }
 
 impl RecordLayout {
@@ -239,17 +365,16 @@ impl SegmentMarks {
             return Ok(());
         }
 
-        let mut file = tokio::fs::File::open(&self.path).await?;
-        file.seek(std::io::SeekFrom::Start(self.indexed_len)).await?;
-        let mut tail = Vec::with_capacity((len - self.indexed_len) as usize);
-        file.take(len - self.indexed_len).read_to_end(&mut tail).await?;
+        // A scan stops at the first incomplete or torn record and leaves
+        // `indexed_len` below it, so the next refresh retries from there once
+        // the writer has finished.
+        let path = self.path.clone();
+        let from = self.indexed_len;
+        let (records, scanned_to) = tokio::task::spawn_blocking(move || scan_records(&path, from, len))
+            .await
+            .map_err(|e| WalError::Io(std::io::Error::other(e)))??;
 
-        let mut cursor = 0usize;
-        // Stop at the first incomplete or torn record and leave `indexed_len`
-        // below it, so the next refresh retries from there once the writer has
-        // finished.
-        while let Parsed::Record(layout) = parse_record(&tail[cursor..]) {
-            let position = self.indexed_len + cursor as u64;
+        for (position, base_offset, last_offset) in records {
             let want_mark = match self.marks.last() {
                 None => true,
                 Some((_, last_pos)) => position - last_pos >= MARK_INTERVAL,
@@ -257,16 +382,11 @@ impl SegmentMarks {
             if want_mark {
                 self.marks.push((self.max_last_offset.unwrap_or(i64::MIN), position));
             }
-            self.max_last_offset = Some(
-                self.max_last_offset.map_or(layout.last_offset, |m| m.max(layout.last_offset)),
-            );
-            self.min_base_offset = Some(
-                self.min_base_offset.map_or(layout.base_offset, |m| m.min(layout.base_offset)),
-            );
-            cursor += layout.total_len;
+            self.max_last_offset = Some(self.max_last_offset.map_or(last_offset, |m| m.max(last_offset)));
+            self.min_base_offset = Some(self.min_base_offset.map_or(base_offset, |m| m.min(base_offset)));
         }
 
-        self.indexed_len += cursor as u64;
+        self.indexed_len = scanned_to;
         Ok(())
     }
 
@@ -933,5 +1053,100 @@ mod tests {
             }
         }
         assert_eq!(seen, (0..200).map(|b| b * 5).collect::<Vec<_>>());
+    }
+
+    /// Records around and far past the scan chunk, so the scan both parses
+    /// several per read and steps over payloads it never reads.
+    fn mixed_segment() -> (Vec<u8>, Vec<ScannedRecord>) {
+        let payloads = [10, 300, SCAN_CHUNK - 40, SCAN_CHUNK, SCAN_CHUNK + 1, 50, 3 * SCAN_CHUNK + 7, 1, 900_000, 64];
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        let mut base = 0i64;
+        for (i, payload) in payloads.iter().enumerate() {
+            let last = base + i as i64;
+            expected.push((bytes.len() as u64, base, last));
+            bytes.extend_from_slice(&record_bytes("orders", 4, base, last, *payload));
+            base = last + 1;
+        }
+        (bytes, expected)
+    }
+
+    #[test]
+    fn a_scan_finds_every_record_whatever_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_4_0.log");
+        let (bytes, expected) = mixed_segment();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (found, end) = scan_records(&path, 0, bytes.len() as u64).unwrap();
+        assert_eq!(found, expected);
+        assert_eq!(end, bytes.len() as u64);
+
+        // Resuming from any record boundary finds the rest.
+        for (i, (pos, _, _)) in expected.iter().enumerate() {
+            let (found, end) = scan_records(&path, *pos, bytes.len() as u64).unwrap();
+            assert_eq!(found, expected[i..], "scan from record {i}");
+            assert_eq!(end, bytes.len() as u64);
+        }
+    }
+
+    /// A record cut anywhere — in its head, its payload or its trailer — ends
+    /// the scan at its first byte, keeping everything before it.
+    #[test]
+    fn a_scan_stops_at_a_record_cut_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_4_0.log");
+        let (bytes, expected) = mixed_segment();
+        std::fs::write(&path, &bytes).unwrap();
+
+        for (i, (pos, _, _)) in expected.iter().enumerate() {
+            let next = expected.get(i + 1).map_or(bytes.len() as u64, |r| r.0);
+            for cut in [*pos + 1, *pos + HEADER_LEN as u64 + 3, (pos + next) / 2, next - 1] {
+                if cut <= *pos || cut >= next {
+                    continue;
+                }
+                let (found, end) = scan_records(&path, 0, cut).unwrap();
+                assert_eq!(found, expected[..i], "file cut at {cut}, inside record {i}");
+                assert_eq!(end, *pos, "the next scan retries record {i} from its start");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_stops_at_garbage_and_at_a_file_shorter_than_expected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_4_0.log");
+        let (mut bytes, expected) = mixed_segment();
+        let good = bytes.len() as u64;
+        bytes.extend_from_slice(&[0xff; 100]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (found, end) = scan_records(&path, 0, bytes.len() as u64).unwrap();
+        assert_eq!(found, expected);
+        assert_eq!(end, good);
+
+        // The file was cut after its length was taken: the scan reads short
+        // and stops where the data ends.
+        let (found, end) = scan_records(&path, 0, bytes.len() as u64 + 10 * SCAN_CHUNK as u64).unwrap();
+        assert_eq!(found, expected);
+        assert_eq!(end, good);
+    }
+
+    /// Reads still land on the right records when the index stepped over
+    /// large payloads to build its marks.
+    #[tokio::test]
+    async fn reads_across_large_records_return_the_offsets_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, expected) = mixed_segment();
+        std::fs::write(dir.path().join("wal_4_0.log"), &bytes).unwrap();
+
+        let mut index = PartitionIndex::new(dir.path().to_path_buf(), 4);
+        for (_, base, last) in &expected {
+            for offset in [*base, *last] {
+                let got = index.read_from_bounded(offset, 1, 1).await.unwrap();
+                assert_eq!(got.len(), 1, "offset {offset}");
+                assert_eq!((got[0].get_base_offset(), got[0].get_last_offset()), (*base, *last));
+            }
+        }
     }
 }
