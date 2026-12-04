@@ -38,7 +38,7 @@ spec:
     requests: { cpu: "4", memory: 8Gi }
     limits: { cpu: "16", memory: 32Gi }
   storage:
-    storageClass: nvme-storage
+    storageClass: perc-storage
     size: 400Gi
     accessModes: [ReadWriteOnce]
   podDisruptionBudget:
@@ -48,7 +48,7 @@ spec:
     - { name: OBJECT_STORE_BACKEND, value: s3 }
     - { name: S3_ENDPOINT, value: "http://rustfs-svc.chronik-s3.svc.cluster.local:9000" }
     - { name: S3_BUCKET, value: chronik }
-    - { name: S3_PREFIX, value: stress }
+    - { name: S3_PREFIX, value: stress-perc }
     - { name: S3_REGION, value: us-east-1 }
     - { name: S3_PATH_STYLE, value: "true" }
     - { name: S3_DISABLE_SSL, value: "true" }

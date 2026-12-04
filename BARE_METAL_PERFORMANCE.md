@@ -131,7 +131,8 @@ by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
 
 The Dells' pod network moved to 10 GbE (each node's 10 GbE port is the active
 link of an active-backup bond; 9.3 Gbit/s node to node). Measured on a
-ChronikCluster `stress` (3 brokers, one per Dell, data on the NVMe, raw
+ChronikCluster `stress` (3 brokers, one per Dell, data on the NVMe for the
+tables below, on the PERC volume for the sustained run after them, raw
 segments and archives on an S3 store — RustFS on the PERC disks), built from
 main after v2.21.1 (the `acks=0` backpressure below), WAL profile `high`,
 produce profile `balanced`. The clients run as Kubernetes Jobs, one pod per
@@ -175,14 +176,46 @@ sends, 256 KB batches, linger 10 ms, 5 requests in flight per connection,
 The p99 of a pipelined run is the time a record waits in the client's queue at
 full load (seconds), not a latency figure; the round-trip table gives those.
 
-**Pipelined `acks=all` (and 1 KB `acks=1`) does not hold its rate across
-rounds**: 974,838 → 783,998 → 405,772 msg/s at 256 B, with followers leaving
-the in-sync set (8 → 28 in-sync set changes per run) and, by the third round,
-`acks=all` writes refused for want of `min_insync_replicas`. The brokers showed
-nothing accumulating between rounds (memory 2–2.7 GB, WAL reclaimed, no
-restarts), and the quiet gate rules out leftover archiving; the cause is open
-and is being investigated, so the first-round 974,838 is a peak, not a
-sustained figure. The `acks=0` and `acks=1` rows at 256 B hold steady.
+**The pipelined `acks=all` rows above are bursts on consumer NVMe, not a
+sustained rate.** They fall across rounds (974,838 → 783,998 → 405,772 msg/s
+at 256 B) and vary run to run, with followers leaving the in-sync set and
+writes refused. The drives explain it: during a slow run the Kingston NV3 on
+dell-1 took 170–400 ms per write at 90–97% busy (the Crucial T500 25–110 ms,
+the P3 under 3 ms). Consumer NVMe has no power-loss protection, so every
+fsync waits for flash, and once its fast write area fills it slows sharply
+until it has been idle a while; dell-1's drive also carries the live clusters.
+A fresh run after a long idle period was fast, back-to-back runs were not.
+
+**Sustained, on the PERC disks.** The same cluster recreated on the PERC
+volume (`perc-storage`), 256 B `acks=all` pipelined, back to back:
+
+| run | msg/s | MB/s | refusals | landed |
+|---|---:|---:|---:|---|
+| 1 | 245,855 | 60 | 0 | 30M of 30M |
+| 2 | 244,628 | 60 | 0 | 30M of 30M |
+| 3 | 241,538 | 59 | 46 | 30M of 30M |
+| 4 | 237,079 | 58 | 123 | 30M of 30M |
+
+Steady, and bound by the disk: each PERC volume wrote 180–210 MB/s at 90–95%
+busy throughout. The PERC confirms a single write fast (0.15 ms, see
+"Storage" above), but sustains about 200 MB/s, shared with the S3 store.
+
+**Write amplification is the limit.** Over one run (7.7 GB of payload; every
+node holds a full copy) each node wrote:
+
+| per node | GB | per payload byte |
+|---|---:|---:|
+| broker process | 24.7 | 3.2× |
+| S3 store (RustFS; compressed raw segments) | 2.6 | 0.34× |
+| PERC device, total | 27.7 | 3.6× |
+
+The broker writes each record to its WAL three times: a WAL entry holds the
+decoded records, the records section as received, and the whole original
+batch (kept so Java clients' CRCs verify). About 60 MB/s of payload is all
+200 MB/s of disk carries. Writing only the original batch would bring the WAL
+to about 1× and is the next change worth making; until then, sustained
+`acks=all` on these machines is ~245K msg/s at 256 B. The `acks=0` and
+`acks=1` rows at 256 B held steady on the NVMe as well.
 
 **`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
 these rates grew the brokers' memory until the kernel killed them: nothing
@@ -420,8 +453,9 @@ record count read back.
 - **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
   336,049 msg/s at 665 Mbit/s on the leader. With clients inside the cluster
   on 10 GbE it measured 366,465 round trip and 1.95M pipelined.
-- **Pipelined `acks=all` falls across back-to-back runs** (10 GbE section);
-  its first-round figure is a peak until that is fixed.
+- **Sustained pipelined `acks=all` is disk-bound** (10 GbE section): ~245K
+  msg/s at 256 B on the PERC volume, where the broker writes 3.2× the payload;
+  the 975K NVMe figure is a burst.
 - **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures
