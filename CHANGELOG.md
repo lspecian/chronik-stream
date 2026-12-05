@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The WAL stores each produced batch once, so a broker writes about a
+  third as much.** A message-WAL record held the batch three times: the
+  decoded records, the compressed records section and the whole wire batch
+  (a bincode `CanonicalRecord`). The broker wrote 3.2 bytes per byte
+  produced, which bounded sustained `acks=all` on every disk (~245K
+  records/s on the Dells' PERC volumes). A v2 batch is now stored as the
+  wire batch itself, marked by a WAL flag, and Fetch serves those bytes
+  without decoding them. Measured on one node (3M records of 256 B, Java
+  producer, `acks=1`): writes per payload byte 3.23 → 1.06, 763,553 →
+  975,292 records/s, average latency 83 → 6.5 ms. v0/v1 MessageSets (old
+  kafka-python) keep the previous form, since Fetch rewrites their offsets.
+
+  **No downgrade:** releases before this one cannot read the new records, so
+  a node cannot go back to v2.21.x while its WAL holds any (until the
+  indexer has archived them and deleted the segments). Upgrading is
+  unaffected: WAL written by earlier releases reads as before, followers
+  receive Fetch bytes rather than WAL bytes (a rolling upgrade mixes versions
+  safely), and raw segments in the object store keep their format.
+
 ## [2.21.2] - 2026-12-05
 
 ### Changed
