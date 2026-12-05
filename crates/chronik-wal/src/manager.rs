@@ -148,7 +148,6 @@ impl WalManager {
     #[instrument(skip(self, canonical_data), fields(
         topic = %topic,
         partition = partition,
-        data_size = canonical_data.len(),
         base_offset = base_offset,
         last_offset = last_offset
     ))]
@@ -156,7 +155,7 @@ impl WalManager {
         &self,
         topic: String,
         partition: i32,
-        canonical_data: Vec<u8>,
+        canonical_data: impl Into<crate::record::WalPayload>,
         base_offset: i64,
         last_offset: i64,
         record_count: i32,
@@ -187,7 +186,6 @@ impl WalManager {
         topic = %topic,
         partition = partition,
         acks = acks,
-        data_size = canonical_data.len(),
         base_offset = base_offset,
         last_offset = last_offset
     ))]
@@ -196,7 +194,7 @@ impl WalManager {
         &self,
         topic: String,
         partition: i32,
-        canonical_data: Vec<u8>,
+        canonical_data: impl Into<crate::record::WalPayload>,
         base_offset: i64,
         last_offset: i64,
         record_count: i32,
@@ -242,7 +240,7 @@ impl WalManager {
         &self,
         topic: String,
         partition: i32,
-        canonical_data: Vec<u8>,
+        canonical_data: impl Into<crate::record::WalPayload>,
         base_offset: i64,
         last_offset: i64,
         record_count: i32,
@@ -1016,93 +1014,6 @@ impl WalManager {
     pub fn get_segment_state(&self, topic: &str, partition: i32) -> Option<(u64, u64)> {
         self.group_commit_wal.get_segment_state(topic, partition)
     }
-}
-
-/// Extract offset range (base_offset, last_offset) from CanonicalRecord bincode data.
-///
-/// v1.3.49: We can't depend on chronik-storage due to circular dependency,
-/// so we manually deserialize just the fields we need using a minimal struct.
-///
-/// CanonicalRecord format (bincode serialized):
-/// - base_offset: i64
-/// - partition_leader_epoch: i32
-/// - producer_id: i64
-/// - producer_epoch: i16
-/// - base_sequence: i32
-/// - is_transactional: bool
-/// - is_control: bool
-/// - compression: u8 (enum)
-/// - timestamp_type: u8 (enum)
-/// - records: Vec<CanonicalRecordEntry> where each has { offset: i64, ... }
-///
-/// We only need base_offset and the last record's offset.
-fn extract_offset_range(canonical_data: &[u8]) -> Result<(i64, i64)> {
-    use serde::Deserialize;
-
-    // Minimal struct that matches CanonicalRecord field order for bincode deserialization
-    // CRITICAL: Must match EXACT field order and types from chronik-storage/src/canonical_record.rs
-    #[derive(Deserialize)]
-    struct MinimalCanonicalRecord {
-        base_offset: i64,
-        #[allow(dead_code)]
-        partition_leader_epoch: i32,
-        #[allow(dead_code)]
-        producer_id: i64,
-        #[allow(dead_code)]
-        producer_epoch: i16,
-        #[allow(dead_code)]
-        base_sequence: i32,
-        #[allow(dead_code)]
-        is_transactional: bool,
-        #[allow(dead_code)]
-        is_control: bool,
-        #[allow(dead_code)]
-        compression: MinimalCompressionType,
-        #[allow(dead_code)]
-        timestamp_type: MinimalTimestampType,
-        #[allow(dead_code)]
-        base_timestamp: i64,
-        #[allow(dead_code)]
-        max_timestamp: i64,
-        records: Vec<MinimalRecordEntry>,
-        // compressed_records_wire_bytes is Option<Vec<u8>> with skip_serializing_if
-        // We don't need to declare it because serde will stop reading after records
-    }
-
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    enum MinimalCompressionType {
-        None,
-        Gzip,
-        Snappy,
-        Lz4,
-        Zstd,
-    }
-
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    enum MinimalTimestampType {
-        CreateTime,
-        LogAppendTime,
-    }
-
-    #[derive(Deserialize)]
-    struct MinimalRecordEntry {
-        offset: i64,
-    }
-
-    let canonical: MinimalCanonicalRecord = bincode::deserialize(canonical_data)
-        .map_err(|e| WalError::CorruptRecord {
-            offset: 0,
-            reason: format!("Failed to deserialize CanonicalRecord for offset extraction: {}", e)
-        })?;
-
-    let base_offset = canonical.base_offset;
-    let last_offset = canonical.records.last()
-        .map(|r| r.offset)
-        .unwrap_or(base_offset);
-
-    Ok((base_offset, last_offset))
 }
 
 impl WalManager {

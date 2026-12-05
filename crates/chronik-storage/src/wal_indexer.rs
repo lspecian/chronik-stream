@@ -1506,9 +1506,9 @@ impl WalIndexer {
                 WalRecord::V1 { .. } => {
                     debug!("Skipping V1 record (legacy format)");
                 }
-                WalRecord::V2 { topic, partition, canonical_data, .. } => {
-                    let canonical_record: CanonicalRecord = bincode::deserialize(&canonical_data)
-                        .map_err(|e| Error::Internal(format!("Failed to deserialize CanonicalRecord: {}", e)))?;
+                WalRecord::V2 { topic, partition, flags, canonical_data, .. } => {
+                    let canonical_record = CanonicalRecord::from_wal_payload(flags, &canonical_data)
+                        .map_err(|e| Error::Internal(format!("Failed to decode WAL batch: {}", e)))?;
                     count += canonical_record.records.len();
                     tp_records.entry(TopicPartition::new(topic, partition)).or_default().push(canonical_record);
                 }
@@ -4332,11 +4332,28 @@ mod prepare_tests {
         }
     }
 
+    /// [`batch`] as a v2 wire batch decoded by the produce path.
+    fn wire_batch(base: i64, n: i64) -> CanonicalRecord {
+        use crate::kafka_records::{CompressionType, KafkaRecordBatch};
+        let mut wire = KafkaRecordBatch::new(base, 1_700_000_000_000 + base, -1, -1, -1, CompressionType::Zstd, false);
+        for o in base..base + n {
+            let value = bytes::Bytes::from(format!("{{\"n\":{o}}}"));
+            wire.add_record(None, Some(value), vec![], 1_700_000_000_000 + o);
+        }
+        CanonicalRecord::from_kafka_batch(&wire.encode().unwrap()).unwrap()
+    }
+
     async fn indexer(dir: &std::path::Path) -> WalIndexer {
         let wal_config = chronik_wal::config::WalConfig { data_dir: dir.join("wal"), ..Default::default() };
         let wal = Arc::new(WalManager::new(wal_config).await.unwrap());
+        // A WAL from an upgrade: batches written before the Kafka-batch
+        // payload (bincode) and after it, alternating.
         for b in 0..10 {
-            let data = bincode::serialize(&batch(b * 10, 10)).unwrap();
+            let data = if b % 2 == 0 {
+                bincode::serialize(&batch(b * 10, 10)).unwrap().into()
+            } else {
+                wire_batch(b * 10, 10).to_wal_payload().unwrap()
+            };
             wal.append_canonical(TOPIC.to_string(), 0, data, b * 10, b * 10 + 9, 10).await.unwrap();
         }
         assert_eq!(wal.seal_stale_segments(0).await, 1);

@@ -924,22 +924,23 @@ impl IntegratedKafkaServerBuilder {
                 let before = epochs.snapshot(&topic_name, partition).len();
                 let mut unstamped = 0usize;
                 for wal_record in &records {
-                    if let WalRecord::V2 { canonical_data, base_offset, .. } = wal_record {
-                        let canonical: CanonicalRecord = match bincode::deserialize(canonical_data) {
-                            Ok(c) => c,
-                            Err(_) => continue,
-                        };
+                    if let WalRecord::V2 { flags, canonical_data, base_offset, .. } = wal_record {
+                        let leader_epoch =
+                            match CanonicalRecord::wal_payload_leader_epoch(*flags, canonical_data) {
+                                Ok(e) => e,
+                                Err(_) => continue,
+                            };
                         // Batches written before RP-3 carry -1; observe_append
                         // ignores those rather than inventing an epoch 0 at their
                         // offset, so an upgraded cluster simply has no history
                         // until its first stamped append.
-                        if canonical.partition_leader_epoch < 0 {
+                        if leader_epoch < 0 {
                             unstamped += 1;
                         }
                         epochs.observe_append(
                             &topic_name,
                             partition,
-                            canonical.partition_leader_epoch,
+                            leader_epoch,
                             *base_offset,
                         );
                     }
@@ -1073,8 +1074,8 @@ impl IntegratedKafkaServerBuilder {
                 let mut docs: Vec<HotDoc> = Vec::new();
                 for wal_record in &records {
                     match wal_record {
-                        WalRecord::V2 { canonical_data, .. } => {
-                            let canonical: CanonicalRecord = match bincode::deserialize(canonical_data) {
+                        WalRecord::V2 { flags, canonical_data, .. } => {
+                            let canonical = match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
                                 Ok(c) => c,
                                 Err(_) => continue,
                             };
@@ -1410,8 +1411,16 @@ impl IntegratedKafkaServerBuilder {
             };
 
             for wal_record in &records {
-                let WalRecord::V2 { canonical_data, .. } = wal_record else { continue };
-                let canonical: CanonicalRecord = match bincode::deserialize(canonical_data) {
+                let WalRecord::V2 { flags, canonical_data, .. } = wal_record else { continue };
+                // A Kafka batch says in its attributes (bytes 21..23: 0x10
+                // transactional, 0x20 control) whether it matters here, so the
+                // rest are skipped without decoding them.
+                if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0
+                    && canonical_data.get(22).is_some_and(|attrs| attrs & 0x30 == 0)
+                {
+                    continue;
+                }
+                let canonical = match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };

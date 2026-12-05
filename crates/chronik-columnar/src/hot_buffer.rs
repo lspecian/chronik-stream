@@ -15,7 +15,7 @@
 //! ## How It Works
 //!
 //! 1. HotDataBuffer reads recent records from WAL using WalManager.read_from()
-//! 2. Deserializes CanonicalRecord from WAL V2 format
+//! 2. Decodes each WAL V2 batch (see [`WalBatchDecoder`])
 //! 3. Converts each record to Arrow RecordBatch (using DataFusion's arrow types)
 //! 4. Creates a DataFusion MemTable for zero-copy querying
 //!
@@ -49,69 +49,32 @@ use datafusion::error::Result as DFResult;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
-use serde::{Deserialize, Serialize};
 
 use chronik_wal::{WalManager, WalRecord};
 
 // ============================================================================
-// Local CanonicalRecord types for bincode deserialization
-// (Copied from chronik-storage to avoid cyclic dependency)
+// WAL batch decoding
 // ============================================================================
 
-/// Compression types supported by Kafka
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum CompressionType {
-    None = 0,
-    Gzip = 1,
-    Snappy = 2,
-    Lz4 = 3,
-    Zstd = 4,
+/// One record of a WAL batch, as the hot buffer needs it.
+#[derive(Debug, Clone)]
+pub struct WalBatchRecord {
+    pub offset: i64,
+    pub timestamp_ms: i64,
+    /// 0 = CreateTime, 1 = LogAppendTime.
+    pub timestamp_type: i8,
+    pub key: Option<Vec<u8>>,
+    pub value: Vec<u8>,
 }
 
-/// Timestamp type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum TimestampType {
-    CreateTime = 0,
-    LogAppendTime = 1,
-}
-
-/// Record header (key-value pair)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RecordHeader {
-    key: String,
-    value: Option<Vec<u8>>,
-}
-
-/// Single record entry within a batch
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CanonicalRecordEntry {
-    offset: i64,
-    timestamp: i64,
-    key: Option<Vec<u8>>,
-    value: Option<Vec<u8>>,
-    headers: Vec<RecordHeader>,
-    attributes: i8,
-}
-
-/// Canonical internal record format (bincode-compatible with chronik-storage)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CanonicalRecord {
-    base_offset: i64,
-    partition_leader_epoch: i32,
-    producer_id: i64,
-    producer_epoch: i16,
-    base_sequence: i32,
-    is_transactional: bool,
-    is_control: bool,
-    compression: CompressionType,
-    timestamp_type: TimestampType,
-    base_timestamp: i64,
-    max_timestamp: i64,
-    records: Vec<CanonicalRecordEntry>,
-    compressed_records_wire_bytes: Option<Vec<u8>>,
-    original_v1_wire_format: Option<Vec<u8>>,
-    original_v2_wire_format: Option<Vec<u8>>,
-}
+/// Decodes a V2 WAL payload (`flags`, `canonical_data`) into its records.
+///
+/// The payload is a Kafka batch or a bincode `CanonicalRecord`
+/// (`chronik_wal::WAL_FLAG_KAFKA_BATCH`); decoding either needs
+/// chronik-storage, which depends on this crate, so the server passes
+/// chronik-storage's decoder in.
+pub type WalBatchDecoder =
+    Arc<dyn Fn(u8, &[u8]) -> Result<Vec<WalBatchRecord>> + Send + Sync>;
 
 /// Configuration for the hot buffer
 #[derive(Debug, Clone)]
@@ -501,13 +464,16 @@ pub struct HotDataBuffer {
     /// (inclusive). Updated by the WalIndexer when Parquet files are created.
     /// Absent means nothing has been flushed yet — hot starts at offset 0.
     flushed_offsets: DashMap<TopicPartition, i64>,
+    /// Decodes WAL batch payloads (see [`WalBatchDecoder`]).
+    decoder: WalBatchDecoder,
 }
 
 impl HotDataBuffer {
     /// Create a new hot data buffer
-    pub fn new(wal_manager: Arc<WalManager>, config: HotBufferConfig) -> Self {
+    pub fn new(wal_manager: Arc<WalManager>, config: HotBufferConfig, decoder: WalBatchDecoder) -> Self {
         Self {
             wal_manager,
+            decoder,
             cache: DashMap::new(),
             config,
             flushed_offsets: DashMap::new(),
@@ -821,7 +787,7 @@ impl HotDataBuffer {
                     _ => None,
                 })
                 .max();
-            for record in Self::wal_records_to_hot_records(topic, partition, &chunk, flushed_offset)? {
+            for record in Self::wal_records_to_hot_records(&self.decoder, topic, partition, &chunk, flushed_offset)? {
                 // A batch straddling `from` comes back whole; its earlier
                 // records were in the previous chunk.
                 if newest.back().is_some_and(|last| record.offset <= last.offset) {
@@ -850,6 +816,7 @@ impl HotDataBuffer {
     /// back whole and its already-cold records would otherwise be counted twice
     /// by the hot ∪ cold view.
     fn wal_records_to_hot_records(
+        decoder: &WalBatchDecoder,
         topic: &str,
         partition: i32,
         wal_records: &[WalRecord],
@@ -860,6 +827,7 @@ impl HotDataBuffer {
         for wal_record in wal_records {
             match wal_record {
                 WalRecord::V2 {
+                    flags,
                     canonical_data,
                     topic: wal_topic,
                     partition: wal_partition,
@@ -877,12 +845,10 @@ impl HotDataBuffer {
                         continue;
                     }
 
-                    // Deserialize CanonicalRecord from bincode
-                    let canonical: CanonicalRecord = bincode::deserialize(canonical_data)
-                        .map_err(|e| anyhow!("Failed to deserialize CanonicalRecord: {}", e))?;
+                    let entries = decoder(*flags, canonical_data)
+                        .map_err(|e| anyhow!("Failed to decode WAL batch: {}", e))?;
 
-                    // Convert each record entry to HotRecord
-                    for entry in &canonical.records {
+                    for entry in entries {
                         if flushed_offset.is_some_and(|flushed| entry.offset <= flushed) {
                             continue;
                         }
@@ -890,13 +856,10 @@ impl HotDataBuffer {
                             topic: topic.to_string(),
                             partition,
                             offset: entry.offset,
-                            timestamp_ms: entry.timestamp,
-                            timestamp_type: match canonical.timestamp_type {
-                                TimestampType::CreateTime => 0,
-                                TimestampType::LogAppendTime => 1,
-                            },
-                            key: entry.key.clone(),
-                            value: entry.value.clone().unwrap_or_default(),
+                            timestamp_ms: entry.timestamp_ms,
+                            timestamp_type: entry.timestamp_type,
+                            key: entry.key,
+                            value: entry.value,
                         };
                         hot_records.push(hot_record);
                     }
@@ -978,6 +941,90 @@ pub struct HotBufferStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::{Deserialize, Serialize};
+    // ============================================================================
+    // Local CanonicalRecord types for bincode deserialization
+    // (bincode-compatible with chronik-storage's CanonicalRecord)
+    // ============================================================================
+
+    /// Compression types supported by Kafka
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    enum CompressionType {
+        None = 0,
+        Gzip = 1,
+        Snappy = 2,
+        Lz4 = 3,
+        Zstd = 4,
+    }
+
+    /// Timestamp type
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    enum TimestampType {
+        CreateTime = 0,
+        LogAppendTime = 1,
+    }
+
+    /// Record header (key-value pair)
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct RecordHeader {
+        key: String,
+        value: Option<Vec<u8>>,
+    }
+
+    /// Single record entry within a batch
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct CanonicalRecordEntry {
+        offset: i64,
+        timestamp: i64,
+        key: Option<Vec<u8>>,
+        value: Option<Vec<u8>>,
+        headers: Vec<RecordHeader>,
+        attributes: i8,
+    }
+
+    /// Canonical internal record format (bincode-compatible with chronik-storage)
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct CanonicalRecord {
+        base_offset: i64,
+        partition_leader_epoch: i32,
+        producer_id: i64,
+        producer_epoch: i16,
+        base_sequence: i32,
+        is_transactional: bool,
+        is_control: bool,
+        compression: CompressionType,
+        timestamp_type: TimestampType,
+        base_timestamp: i64,
+        max_timestamp: i64,
+        records: Vec<CanonicalRecordEntry>,
+        compressed_records_wire_bytes: Option<Vec<u8>>,
+        original_v1_wire_format: Option<Vec<u8>>,
+        original_v2_wire_format: Option<Vec<u8>>,
+    }
+
+    /// The legacy WAL payload (bincode `CanonicalRecord`, as chronik-storage
+    /// writes it) decoded the way chronik-storage's decoder does.
+    fn test_decoder() -> WalBatchDecoder {
+        Arc::new(|flags, data| {
+            assert_eq!(flags, 0, "these tests write bincode payloads");
+            let canonical: CanonicalRecord = bincode::deserialize(data)?;
+            let timestamp_type = match canonical.timestamp_type {
+                TimestampType::CreateTime => 0,
+                TimestampType::LogAppendTime => 1,
+            };
+            Ok(canonical
+                .records
+                .into_iter()
+                .map(|e| WalBatchRecord {
+                    offset: e.offset,
+                    timestamp_ms: e.timestamp,
+                    timestamp_type,
+                    key: e.key,
+                    value: e.value.unwrap_or_default(),
+                })
+                .collect())
+        })
+    }
 
     /// Build a V2 WAL record holding one batch of consecutive offsets.
     fn wal_batch(topic: &str, partition: i32, offsets: std::ops::RangeInclusive<i64>) -> WalRecord {
@@ -1033,11 +1080,11 @@ mod tests {
     fn test_flushed_records_are_excluded_from_hot() {
         let records = vec![wal_batch("t", 0, 0..=9)];
 
-        let all = HotDataBuffer::wal_records_to_hot_records("t", 0, &records, None).unwrap();
+        let all = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, None).unwrap();
         assert_eq!(all.len(), 10, "nothing flushed yet: every record is hot");
 
         let after_flush =
-            HotDataBuffer::wal_records_to_hot_records("t", 0, &records, Some(4)).unwrap();
+            HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(4)).unwrap();
         assert_eq!(
             after_flush.iter().map(|r| r.offset).collect::<Vec<_>>(),
             vec![5, 6, 7, 8, 9],
@@ -1045,7 +1092,7 @@ mod tests {
         );
 
         let fully_flushed =
-            HotDataBuffer::wal_records_to_hot_records("t", 0, &records, Some(9)).unwrap();
+            HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(9)).unwrap();
         assert!(
             fully_flushed.is_empty(),
             "a fully flushed batch contributes no hot rows"
@@ -1058,7 +1105,7 @@ mod tests {
     fn test_flushed_offset_zero_excludes_only_offset_zero() {
         let records = vec![wal_batch("t", 0, 0..=2)];
 
-        let hot = HotDataBuffer::wal_records_to_hot_records("t", 0, &records, Some(0)).unwrap();
+        let hot = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(0)).unwrap();
         assert_eq!(hot.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![1, 2]);
     }
 
@@ -1076,7 +1123,7 @@ mod tests {
     }
 
     fn buffer(wal: Arc<WalManager>, max: usize) -> HotDataBuffer {
-        HotDataBuffer::new(wal, HotBufferConfig { enabled: true, max_records_per_partition: max, refresh_interval_ms: 1000 })
+        HotDataBuffer::new(wal, HotBufferConfig { enabled: true, max_records_per_partition: max, refresh_interval_ms: 1000 }, test_decoder())
     }
 
     async fn hot_offsets(buffer: &HotDataBuffer) -> Vec<i64> {
@@ -1114,7 +1161,7 @@ mod tests {
     #[test]
     fn test_records_for_other_partitions_are_ignored() {
         let records = vec![wal_batch("t", 1, 0..=4)];
-        let hot = HotDataBuffer::wal_records_to_hot_records("t", 0, &records, None).unwrap();
+        let hot = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, None).unwrap();
         assert!(hot.is_empty());
     }
 

@@ -1878,9 +1878,8 @@ impl FetchHandler {
         let mut records = Vec::new();
         for wal_record in wal_records {
             // Process WAL V2 records (CanonicalRecord batches)
-            if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = wal_record {
-                // Deserialize CanonicalRecord from WAL
-                match bincode::deserialize::<CanonicalRecord>(&canonical_data) {
+            if let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = wal_record {
+                match CanonicalRecord::from_wal_payload(flags, &canonical_data) {
                     Ok(canonical_record) => {
                         // Extract individual records from the batch
                         for entry in &canonical_record.records {
@@ -2069,6 +2068,19 @@ impl FetchHandler {
         let mut batches_concatenated = 0;
 
         for wal_record in wal_records {
+            // A Kafka-batch payload is the served batch itself: no decode.
+            if let chronik_wal::record::WalRecord::V2 {
+                flags, canonical_data, base_offset, last_offset, ..
+            } = &wal_record
+            {
+                if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+                    if *last_offset >= fetch_offset && *base_offset < high_watermark {
+                        concatenated_bytes.extend_from_slice(canonical_data);
+                        batches_concatenated += 1;
+                    }
+                    continue;
+                }
+            }
             if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = wal_record {
                 match bincode::deserialize::<CanonicalRecord>(&canonical_data) {
                     Ok(canonical_record) => {

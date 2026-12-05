@@ -1489,6 +1489,7 @@ async fn run_cluster_mode(
         Some(Arc::new(chronik_columnar::HotDataBuffer::new(
             wal_manager,
             hot_buffer_config,
+            chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder(),
         )))
     } else {
         info!("Hot buffer disabled via CHRONIK_HOT_BUFFER_ENABLED=false");
@@ -1784,6 +1785,7 @@ async fn run_single_node_mode(
             Some(Arc::new(chronik_columnar::HotDataBuffer::new(
                 wal_manager,
                 hot_buffer_config,
+                chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder(),
             )))
         } else {
             info!("Hot buffer disabled via CHRONIK_HOT_BUFFER_ENABLED=false");

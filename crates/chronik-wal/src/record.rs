@@ -20,6 +20,36 @@ const WAL_MAGIC: u16 = 0xCA7E;
 const WAL_VERSION_V1: u8 = 1;
 const WAL_VERSION_V2: u8 = 2;
 
+/// V2 `flags` bit: `canonical_data` is one Kafka v2 RecordBatch exactly as Fetch
+/// serves it (the broker's base offset and leader epoch already stamped),
+/// instead of a bincode `CanonicalRecord`. That struct holds the batch three
+/// times (decoded records, the compressed records section and the whole wire
+/// batch), so the WAL wrote every record three times over. Readers decode a
+/// flagged payload with `CanonicalRecord::from_kafka_batch`. Releases before
+/// this flag cannot read such records: no downgrade once a node writes them.
+pub const WAL_FLAG_KAFKA_BATCH: u8 = 0x01;
+
+/// The payload of a V2 record and its `flags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalPayload {
+    pub flags: u8,
+    pub data: Vec<u8>,
+}
+
+impl WalPayload {
+    /// A Kafka v2 RecordBatch, as Fetch serves it.
+    pub fn kafka_batch(data: Vec<u8>) -> Self {
+        Self { flags: WAL_FLAG_KAFKA_BATCH, data }
+    }
+}
+
+/// A bincode `CanonicalRecord` (or any opaque payload): no flags.
+impl From<Vec<u8>> for WalPayload {
+    fn from(data: Vec<u8>) -> Self {
+        Self { flags: 0, data }
+    }
+}
+
 /// WAL record with versioning and checksums
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WalRecord {
@@ -87,15 +117,16 @@ impl WalRecord {
     pub fn new_v2(
         topic: String,
         partition: i32,
-        canonical_data: Vec<u8>,
+        payload: impl Into<WalPayload>,
         base_offset: i64,
         last_offset: i64,
         record_count: i32,
     ) -> Self {
+        let WalPayload { flags, data: canonical_data } = payload.into();
         let mut record = WalRecord::V2 {
             magic: WAL_MAGIC,
             version: WAL_VERSION_V2,
-            flags: 0,
+            flags,
             length: 0,
             crc32: 0,
             topic,
@@ -593,12 +624,9 @@ impl WalRecord {
         }
     }
 
-    /// Get canonical data (only available for V2)
-    pub fn get_canonical_data(&self) -> Option<&[u8]> {
-        match self {
-            WalRecord::V1 { .. } => None,
-            WalRecord::V2 { canonical_data, .. } => Some(canonical_data.as_slice()),
-        }
+    /// Whether a V2 payload is a Kafka batch ([`WAL_FLAG_KAFKA_BATCH`]).
+    pub fn is_kafka_batch(&self) -> bool {
+        matches!(self, WalRecord::V2 { flags, .. } if flags & WAL_FLAG_KAFKA_BATCH != 0)
     }
 
     /// Get key (only available for V1)
