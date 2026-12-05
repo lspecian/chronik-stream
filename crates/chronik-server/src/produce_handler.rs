@@ -2698,7 +2698,7 @@ impl ProduceHandler {
                         canonical_record.recalculate_record_offsets();
                     }
 
-                    match bincode::serialize(&canonical_record) {
+                    match canonical_record.to_wal_payload() {
                         Ok(serialized) => {
                             // v2.2.10 CRITICAL PERFORMANCE FIX #7: Async response delivery for acks=1
                             // OLD (v2.2.9): Synchronous WAL fsync blocking → 2,197 msg/s (168x slower)

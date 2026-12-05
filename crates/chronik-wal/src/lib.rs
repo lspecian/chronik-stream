@@ -34,7 +34,7 @@ mod tests;
 
 pub use error::{WalError, Result};
 pub use manager::WalManager;
-pub use record::WalRecord;
+pub use record::{WalPayload, WalRecord, WAL_FLAG_KAFKA_BATCH};
 pub use config::{WalConfig, CompressionType, CheckpointConfig, RecoveryConfig, RotationConfig, FsyncConfig};
 pub use checkpoint::{Checkpoint, CheckpointManager};
 pub use fsync::{FsyncBatcher, FsyncStats};

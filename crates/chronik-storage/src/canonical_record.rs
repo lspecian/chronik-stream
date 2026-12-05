@@ -370,6 +370,76 @@ impl CanonicalRecord {
         Ok(canonical)
     }
 
+    /// What the WAL stores for this batch: the v2 wire batch alone when there
+    /// is one ([`chronik_wal::WAL_FLAG_KAFKA_BATCH`]), a bincode
+    /// `CanonicalRecord` otherwise. v0/v1 MessageSets keep the bincode form:
+    /// Fetch rewrites their inner offsets, so their stored bytes are not what
+    /// is served. Batches built in memory have no wire bytes.
+    pub fn to_wal_payload(&self) -> Result<chronik_wal::WalPayload> {
+        match &self.original_v2_wire_format {
+            Some(wire) => Ok(chronik_wal::WalPayload::kafka_batch(wire.clone())),
+            None => bincode::serialize(self)
+                .map(chronik_wal::WalPayload::from)
+                .map_err(|e| Error::Serialization(format!("CanonicalRecord: {e}"))),
+        }
+    }
+
+    /// Read a V2 WAL payload written by [`Self::to_wal_payload`] or by any
+    /// earlier release (bincode, `flags` 0).
+    pub fn from_wal_payload(flags: u8, data: &[u8]) -> Result<Self> {
+        if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+            Self::from_kafka_batch(data)
+        } else {
+            bincode::deserialize(data)
+                .map_err(|e| Error::Serialization(format!("CanonicalRecord: {e}")))
+        }
+    }
+
+    /// The partition leader epoch of a V2 WAL payload. A Kafka batch carries it
+    /// at bytes 12..16 of its header, so it is read without decoding the batch.
+    pub fn wal_payload_leader_epoch(flags: u8, data: &[u8]) -> Result<i32> {
+        if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+            data.get(12..16)
+                .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| Error::Serialization(format!("Kafka batch of {} bytes", data.len())))
+        } else {
+            Self::from_wal_payload(flags, data).map(|c| c.partition_leader_epoch)
+        }
+    }
+
+    /// The SQL hot buffer's decoder of WAL payloads (see
+    /// [`chronik_columnar::WalBatchDecoder`]).
+    pub fn hot_buffer_decoder() -> chronik_columnar::WalBatchDecoder {
+        std::sync::Arc::new(|flags, data| {
+            let batch = Self::from_wal_payload(flags, data)?;
+            let timestamp_type = match batch.timestamp_type {
+                TimestampType::CreateTime => 0,
+                TimestampType::LogAppendTime => 1,
+            };
+            Ok(batch
+                .records
+                .into_iter()
+                .map(|e| chronik_columnar::WalBatchRecord {
+                    offset: e.offset,
+                    timestamp_ms: e.timestamp,
+                    timestamp_type,
+                    key: e.key,
+                    value: e.value.unwrap_or_default(),
+                })
+                .collect())
+        })
+    }
+
+    /// [`Self::from_wal_payload`] of a WAL record; `None` for a V1 record.
+    pub fn from_wal_record(record: &chronik_wal::WalRecord) -> Option<Result<Self>> {
+        match record {
+            chronik_wal::WalRecord::V2 { flags, canonical_data, .. } => {
+                Some(Self::from_wal_payload(*flags, canonical_data))
+            }
+            chronik_wal::WalRecord::V1 { .. } => None,
+        }
+    }
+
     /// Convert KafkaRecordBatch to CanonicalRecord (internal helper).
     ///
     /// This is used by from_kafka_batch() after KafkaRecordBatch::decode() has
@@ -1698,5 +1768,94 @@ mod tests {
 
         assert!(canonical2.is_transactional);
         assert_eq!(canonical2.producer_id, 12345);
+    }
+}
+
+#[cfg(test)]
+mod wal_payload_tests {
+    use super::*;
+    use crate::kafka_records::{CompressionType as WireCompression, KafkaRecordBatch};
+    use chronik_wal::WAL_FLAG_KAFKA_BATCH;
+
+    /// A v2 batch as the produce path stores it: offsets and epoch stamped.
+    fn wire_batch(base: i64, n: i64, compression: WireCompression, epoch: i32, txn: bool) -> Vec<u8> {
+        let mut batch = KafkaRecordBatch::new(base, 1_700_000_000_000, if txn { 7 } else { -1 }, 0, 0, compression, txn);
+        batch.header.partition_leader_epoch = epoch;
+        for i in 0..n {
+            let value = format!("{{\"n\":{i},\"pad\":\"{}\"}}", "x".repeat(200));
+            batch.add_record(Some(Bytes::from(format!("k{i}"))), Some(Bytes::from(value)), vec![], 1_700_000_000_000 + i);
+        }
+        batch.encode().unwrap().to_vec()
+    }
+
+    #[test]
+    fn a_v2_batch_is_stored_once_and_served_byte_for_byte() {
+        for compression in [WireCompression::None, WireCompression::Zstd, WireCompression::Gzip] {
+            let wire = wire_batch(1000, 50, compression, 9, false);
+            let produced = CanonicalRecord::from_kafka_batch(&wire).unwrap();
+
+            let payload = produced.to_wal_payload().unwrap();
+            assert_eq!(payload.flags, WAL_FLAG_KAFKA_BATCH);
+            assert_eq!(payload.data, wire, "{compression:?}: the payload is the batch itself");
+
+            let legacy = bincode::serialize(&produced).unwrap();
+            assert!(
+                payload.data.len() * 2 < legacy.len(),
+                "{compression:?}: {} bytes stored instead of {}",
+                payload.data.len(),
+                legacy.len()
+            );
+
+            let read = CanonicalRecord::from_wal_payload(payload.flags, &payload.data).unwrap();
+            assert_eq!(read.base_offset, 1000);
+            assert_eq!(read.last_offset(), 1049);
+            assert_eq!(read.records.len(), 50);
+            for (a, b) in read.records.iter().zip(&produced.records) {
+                assert_eq!((a.offset, a.timestamp, &a.key, &a.value), (b.offset, b.timestamp, &b.key, &b.value));
+            }
+            assert_eq!(read.to_kafka_batch().unwrap().as_ref(), wire.as_slice(), "{compression:?}: Fetch serves the stored bytes");
+            assert_eq!(CanonicalRecord::wal_payload_leader_epoch(payload.flags, &payload.data).unwrap(), 9);
+        }
+    }
+
+    /// Every WAL written before the flag holds bincode records with flags 0.
+    #[test]
+    fn records_written_before_the_flag_still_read() {
+        let produced = CanonicalRecord::from_kafka_batch(&wire_batch(5, 3, WireCompression::Lz4, 2, false)).unwrap();
+        let old = bincode::serialize(&produced).unwrap();
+        let read = CanonicalRecord::from_wal_payload(0, &old).unwrap();
+        assert_eq!(read.records.len(), 3);
+        assert_eq!(read.to_kafka_batch().unwrap(), produced.to_kafka_batch().unwrap());
+        assert_eq!(CanonicalRecord::wal_payload_leader_epoch(0, &old).unwrap(), 2);
+    }
+
+    /// v0/v1 MessageSets and batches built in memory have no v2 wire bytes.
+    #[test]
+    fn batches_without_v2_wire_bytes_keep_the_bincode_payload() {
+        let mut built = CanonicalRecord::from_kafka_batch(&wire_batch(0, 2, WireCompression::None, 0, false)).unwrap();
+        built.original_v2_wire_format = None;
+        let payload = built.to_wal_payload().unwrap();
+        assert_eq!(payload.flags, 0);
+        let read = CanonicalRecord::from_wal_payload(payload.flags, &payload.data).unwrap();
+        assert_eq!(read.records.len(), 2);
+    }
+
+    /// The boot-time transaction index skips batches by attribute byte 22.
+    #[test]
+    fn transactional_bit_is_at_byte_22() {
+        assert_eq!(wire_batch(0, 1, WireCompression::None, 0, true)[22] & 0x30, 0x10);
+        assert_eq!(wire_batch(0, 1, WireCompression::Snappy, 0, false)[22] & 0x30, 0);
+    }
+
+    #[test]
+    fn hot_buffer_decoder_reads_both_payloads() {
+        let produced = CanonicalRecord::from_kafka_batch(&wire_batch(10, 4, WireCompression::Zstd, 1, false)).unwrap();
+        let decode = CanonicalRecord::hot_buffer_decoder();
+        let p = produced.to_wal_payload().unwrap();
+        let new = decode(p.flags, &p.data).unwrap();
+        let old = decode(0, &bincode::serialize(&produced).unwrap()).unwrap();
+        assert_eq!(new.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![10, 11, 12, 13]);
+        assert_eq!(old.iter().map(|r| (&r.value, r.timestamp_ms)).collect::<Vec<_>>(),
+                   new.iter().map(|r| (&r.value, r.timestamp_ms)).collect::<Vec<_>>());
     }
 }

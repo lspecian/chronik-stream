@@ -343,7 +343,8 @@ pub async fn apply_canonical_batch(
     let last_offset = base_offset + record_count as i64 - 1;
     let next_offset = last_offset + 1;
 
-    let serialized = bincode::serialize(canonical)
+    let serialized = canonical
+        .to_wal_payload()
         .map_err(|e| Error::Internal(format!("Failed to serialize replicated batch: {e}")))?;
 
     wal_manager
