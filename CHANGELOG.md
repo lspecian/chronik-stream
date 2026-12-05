@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Follower fetches no longer scan the whole in-memory log tail.** A read
+  from a partition's tail cache walked it from the first record to find the
+  requested offset, under the lock every produce takes, and a caught-up
+  follower asks for the newest one on every fetch. The cache grew from 2MB
+  to up to 64MB in v2.21.2 and v2.22.0 put three times as many records in the
+  same bytes, so with small batches each fetch skipped over 100,000 records.
+  The read now finds its start by binary search. Round-trip produce at 256 B
+  on three machines (10 GbE, 1,026 producers): `acks=1` 21,597 → 164,183
+  msg/s (p99 405 → 18 ms; 85,997 before v2.22.0), `acks=all` 163,690 →
+  239,966 (p99 14 → 7 ms). Pipelined producers send large batches and were
+  not affected.
+
 - **No false "replicates nothing" warning on clusters with an RF=1 topic.**
   A node whose fetch plan was empty because it leads every partition it
   holds (an RF=1 topic such as `chronik-default`) warned every 10 s that

@@ -751,10 +751,17 @@ impl TailCache {
         let mut out = Vec::new();
         let mut messages = 0usize;
         let mut bytes = 0usize;
-        for record in &self.records {
-            if record.get_last_offset() < offset {
-                continue;
-            }
+        // The records are held in offset order (`push`), so the first one that
+        // reaches `offset` is found by binary search. Walking from the front
+        // made every read cost the whole cache, under the lock every append
+        // takes: a caught-up follower asks for the newest offset, so each of
+        // its fetches skipped past everything held. With small batches a 64MB
+        // cache is over 100,000 records, and round-trip `acks=1` on three
+        // machines fell from 86K to 21K msg/s (p99 35 → 400 ms).
+        let start = self
+            .records
+            .partition_point(|record| record.get_last_offset() < offset);
+        for record in self.records.range(start..) {
             // Stop at the durable end rather than skipping past it: the records
             // beyond are a contiguous run too, and serving the ones after a
             // not-yet-committed batch would leave a hole in the answer.
@@ -2874,6 +2881,58 @@ mod tail_cache_tests {
             got.iter().map(|r| r.get_base_offset()).collect::<Vec<_>>(),
             vec![10, 20],
             "the batch ending at 9 is entirely below the requested offset"
+        );
+    }
+
+    /// A read starts at the batch holding the requested offset, wherever in
+    /// the cache that is and wherever in the batch the offset falls.
+    #[test]
+    fn a_read_starts_at_the_batch_holding_the_offset() {
+        let mut cache = TailCache::new(1 << 24);
+        // Batches of 1..=4 records: 0..=0, 1..=2, 3..=5, 6..=9, 10..=10, ...
+        let mut bases = Vec::new();
+        let mut next = 0i64;
+        for i in 0..1000 {
+            let len = (i % 4) + 1;
+            push(&mut cache, next, next + len - 1, 16);
+            bases.push((next, next + len - 1));
+            next += len;
+        }
+        for offset in 0..next {
+            let expected = bases
+                .iter()
+                .find(|(_, last)| *last >= offset)
+                .map(|(base, _)| *base)
+                .expect("every offset is held");
+            let got = cache.read_from(offset, 1, i64::MAX).expect("held");
+            assert_eq!(got[0].get_base_offset(), expected, "offset {offset}");
+        }
+        assert!(cache.read_from(next, 1, i64::MAX).is_none(), "past the end is a miss");
+    }
+
+    /// What a caught-up follower does all day: ask for the newest offset of a
+    /// full cache. Each read must not walk the cache from the front; that scan
+    /// ran under the lock every append takes and cut round-trip `acks=1` on
+    /// three machines to a quarter (400,000 records x 5,000 reads is two
+    /// billion steps walked, a few thousand searched).
+    #[test]
+    fn reading_the_newest_offset_does_not_walk_the_whole_cache() {
+        let mut cache = TailCache::new(1 << 30);
+        let records = 400_000i64;
+        for offset in 0..records {
+            push(&mut cache, offset, offset, 16);
+        }
+        let started = Instant::now();
+        for i in 0..5_000 {
+            let got = cache
+                .read_from(records - 1 - (i % 3), 1, i64::MAX)
+                .expect("the cache holds its newest records");
+            assert_eq!(got[0].get_base_offset(), records - 1 - (i % 3));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "5,000 reads at the log end took {:?}: the read walks the cache",
+            started.elapsed()
         );
     }
 
