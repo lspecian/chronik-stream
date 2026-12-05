@@ -20,7 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wire batch itself, marked by a WAL flag, and Fetch serves those bytes
   without decoding them. Measured on one node (3M records of 256 B, Java
   producer, `acks=1`): writes per payload byte 3.23 → 1.06, 763,553 →
-  975,292 records/s, average latency 83 → 6.5 ms. v0/v1 MessageSets (old
+  975,292 records/s, average latency 83 → 6.5 ms. On the Dells' PERC
+  volumes (3 nodes, RF3, 10 GbE, 256 B pipelined `acks=all`), sustained
+  throughput went from ~243K to a median of 735,615 records/s over six runs
+  and the broker writes 1.04 bytes per byte produced. v0/v1 MessageSets (old
   kafka-python) keep the previous form, since Fetch rewrites their offsets.
 
   **No downgrade:** releases before this one cannot read the new records, so
