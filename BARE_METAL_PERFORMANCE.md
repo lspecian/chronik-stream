@@ -3,9 +3,10 @@
 Produce throughput and latency for a 3-node Chronik cluster on dedicated
 hardware (three Dell R630s), with replication active. **Round-trip figures
 re-measured 2026-11-28 on v2.20.10**; sections marked *2026-08* are from the
-previous measurement and were not repeated. The **10 GbE section (2026-12-04)**
-has clients inside the cluster and pipelined producers: up to 1.95M msg/s at
-256 B `acks=0` and 1.58M at `acks=1`.
+previous measurement and were not repeated. The **10 GbE section (2026-12-04 to 12-06)**
+has clients inside the cluster and pipelined producers: on v2.22.1 with data on
+the PERC disks, 3.20M msg/s at 256 B `acks=0`, 810,581 at `acks=1` and 730,348
+at `acks=all`; round trip 466,049 / 147,503 / 239,036.
 
 | 256 B, 1024 producers, broker data on the PERC disk | msg/s | p99 |
 |---|---:|---:|
@@ -127,12 +128,13 @@ time): 649,017 messages in ~4 minutes, every one landed (broker end offsets grew
 by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
 300–390 ms, no failed requests. This is a load test, not a ceiling test.
 
-## On 10 GbE, clients inside the cluster (2026-12-04)
+## On 10 GbE, clients inside the cluster (2026-12-04 to 12-06)
 
 The Dells' pod network moved to 10 GbE (each node's 10 GbE port is the active
 link of an active-backup bond; 9.3 Gbit/s node to node). Measured on a
 ChronikCluster `stress` (3 brokers, one per Dell, data on the NVMe for the
-tables below, on the PERC volume for the sustained run after them, raw
+tables below, on the PERC volume for the sustained runs and the v2.22.1
+matrix after them, raw
 segments and archives on an S3 store — RustFS on the PERC disks), built from
 main after v2.21.1 (the `acks=0` backpressure below), WAL profile `high`,
 produce profile `balanced`. The clients run as Kubernetes Jobs, one pod per
@@ -214,6 +216,44 @@ the batch itself. Per node, per payload byte (every node holds a full copy):
 | PERC device, total | 27.7 GB · 3.6× | 32.8 GB · **1.42×** |
 
 The `acks=0` and `acks=1` rows at 256 B held steady on the NVMe as well.
+
+**The whole matrix on the PERC disks, v2.22.1 (2026-12-06).** Same cluster,
+harness and three rounds as the NVMe tables above, broker data on
+`perc-storage`. Every pipelined run landed all its records, with no `acks=all`
+refusals.
+
+| round trip | msg/s (median) | rounds 1 · 2 · 3 | worst p99 | NVMe, v2.21.1 |
+|---|---:|---|---:|---:|
+| 256 B `acks=0` | **466,049** | 466,049 · 423,533 · 468,455 | 26 ms | 366,465 |
+| 256 B `acks=1` | **147,503** | 151,290 · 147,503 · 140,492 | 21 ms | 90,926 |
+| 256 B `acks=all` | **239,036** | 229,495 · 248,342 · 239,036 | 7 ms | 72,990 |
+| 1 KB `acks=0` | **206,056** | 206,056 · 173,368 · 215,477 | 58 ms | 139,702 |
+| 1 KB `acks=1` | **94,814** | 86,036 · 96,421 · 94,814 | 32 ms | 49,687 |
+| 1 KB `acks=all` | **130,474** | 135,930 · 130,474 · 93,836 | 88 ms | 48,884 |
+
+| pipelined | msg/s (median) | rounds 1 · 2 · 3 | MB/s (median) | NVMe, v2.21.1 |
+|---|---:|---|---:|---:|
+| 256 B `acks=0` | **3,197,094** | 3,197,094 · 3,235,588 · 3,187,265 | 781 | 1,945,751 |
+| 256 B `acks=1` | **810,581** | 788,217 · 876,015 · 810,581 | 198 | 1,575,895 |
+| 256 B `acks=all` | **730,348** | 748,079 · 730,348 · 728,545 | 178 | 783,998 |
+| 1 KB `acks=0` | **578,100** | 781,024 · 565,042 · 578,100 | 565 | 337,925 |
+| 1 KB `acks=1` | **193,481** | 193,481 · 196,200 · 179,508 | 189 | 308,598 |
+| 1 KB `acks=all` | **170,368** | 174,432 · 170,368 · 164,999 | 166 | 96,795 |
+
+Round trip is higher than the v2.21.1 NVMe figures at every size and level.
+`acks=all` now beats `acks=1` (239,036
+against 147,503 msg/s at 256 B, p99 7 against 21 ms); the two wait for the
+commit by different paths, and why `acks=1`'s is slower is not yet
+explained. Pipelined `acks=1` and `acks=all` sit at 165–200 MB/s, steady across rounds:
+about what a PERC volume sustains (each wrote 180–210 MB/s at 90–95% busy in
+the v2.21.x runs), so these rows are disk-bound. On the NVMe `acks=1` reached
+385 MB/s. `acks=0` does not wait for the disk and reached 781
+MB/s.
+
+v2.22.0 itself measured 20,572 msg/s round trip at 256 B `acks=1` (p99 over
+400 ms): a follower's read of the in-memory log tail walked it from the
+oldest record, under the lock every produce takes, and v2.22.0 had made that
+tail three times longer. v2.22.1 finds the offset by binary search.
 
 **`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
 these rates grew the brokers' memory until the kernel killed them: nothing
@@ -450,10 +490,12 @@ record count read back.
   and `acks=all` were not reproducible then, and no figure is claimed for them.
 - **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
   336,049 msg/s at 665 Mbit/s on the leader. With clients inside the cluster
-  on 10 GbE it measured 366,465 round trip and 1.95M pipelined.
-- **Sustained pipelined `acks=all` varies ±12% run to run** (10 GbE section):
-  median 735,615 msg/s at 256 B on the PERC volume with v2.22.0 (~245K before
-  it, when the broker wrote 3.2× the payload); the NVMe figures are bursts.
+  on 10 GbE it measured 466,049 round trip and 3.20M pipelined (v2.22.1).
+- **Pipelined `acks=1` and `acks=all` are bound by the PERC disks** (10 GbE
+  section): 165–200 MB/s, about what a volume sustains; sustained 256 B
+  `acks=all` varies ±12% run to run (median 735,615 msg/s over six runs, ~245K
+  before v2.22.0, when the broker wrote 3.2× the payload). The NVMe figures
+  are bursts.
 - **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures
