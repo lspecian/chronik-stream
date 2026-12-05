@@ -187,35 +187,33 @@ until it has been idle a while; dell-1's drive also carries the live clusters.
 A fresh run after a long idle period was fast, back-to-back runs were not.
 
 **Sustained, on the PERC disks.** The same cluster recreated on the PERC
-volume (`perc-storage`), 256 B `acks=all` pipelined, back to back:
+volume (`perc-storage`), 256 B `acks=all` pipelined, back to back, every run
+30M of 30M records landed:
 
-| run | msg/s | MB/s | refusals | landed |
-|---|---:|---:|---:|---|
-| 1 | 245,855 | 60 | 0 | 30M of 30M |
-| 2 | 244,628 | 60 | 0 | 30M of 30M |
-| 3 | 241,538 | 59 | 46 | 30M of 30M |
-| 4 | 237,079 | 58 | 123 | 30M of 30M |
+| build | runs (msg/s) | median | worst p99 | in-sync changes / run | refusals |
+|---|---|---:|---:|---|---|
+| v2.21.x | 245,855 · 244,628 · 241,538 · 237,079 | 243,083 | 30–37 s | 24–36 | 0–123 |
+| **v2.22.0** | 865,278 · 722,039 · 697,201 · 801,397 · 749,190 · 683,049 | **735,615** | 13–18 s | 8–16 | 0 |
 
-Steady, and bound by the disk: each PERC volume wrote 180–210 MB/s at 90–95%
-busy throughout. The PERC confirms a single write fast (0.15 ms, see
-"Storage" above), but sustains about 200 MB/s, shared with the S3 store.
+The v2.22.0 runs (2026-12-05) spread ±12% around the median with no trend:
+the fourth ran without a restart, the fifth and sixth after restarting every
+broker, and broker memory stayed between 0.1 and 1.8 GB. Each broker used
+about 3 of its 32 cores; the PERC volumes averaged 23–72% busy and peaked at
+89–94%, so a run goes at the pace of whichever disk is busiest.
 
-**Write amplification is the limit.** Over one run (7.7 GB of payload; every
-node holds a full copy) each node wrote:
+**Write amplification was the limit.** Up to v2.21.x a WAL entry held each
+batch three times: the decoded records, the records section as received, and
+the whole original batch (kept so Java clients' CRCs verify). About 60 MB/s of
+payload was all 200 MB/s of disk carried. v2.22.0 stores a v2 batch once, as
+the batch itself. Per node, per payload byte (every node holds a full copy):
 
-| per node | GB | per payload byte |
+| per node | v2.21.x (one run, 7.7 GB) | v2.22.0 (three runs, 23.0 GB) |
 |---|---:|---:|
-| broker process | 24.7 | 3.2× |
-| S3 store (RustFS; compressed raw segments) | 2.6 | 0.34× |
-| PERC device, total | 27.7 | 3.6× |
+| broker process | 24.7 GB · 3.2× | 24.0 GB · **1.04×** |
+| S3 store (RustFS; compressed raw segments) | 2.6 GB · 0.34× | 8.0 GB · 0.35× |
+| PERC device, total | 27.7 GB · 3.6× | 32.8 GB · **1.42×** |
 
-The broker writes each record to its WAL three times: a WAL entry holds the
-decoded records, the records section as received, and the whole original
-batch (kept so Java clients' CRCs verify). About 60 MB/s of payload is all
-200 MB/s of disk carries. Writing only the original batch would bring the WAL
-to about 1× and is the next change worth making; until then, sustained
-`acks=all` on these machines is ~245K msg/s at 256 B. The `acks=0` and
-`acks=1` rows at 256 B held steady on the NVMe as well.
+The `acks=0` and `acks=1` rows at 256 B held steady on the NVMe as well.
 
 **`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
 these rates grew the brokers' memory until the kernel killed them: nothing
@@ -453,9 +451,9 @@ record count read back.
 - **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
   336,049 msg/s at 665 Mbit/s on the leader. With clients inside the cluster
   on 10 GbE it measured 366,465 round trip and 1.95M pipelined.
-- **Sustained pipelined `acks=all` is disk-bound** (10 GbE section): ~245K
-  msg/s at 256 B on the PERC volume, where the broker writes 3.2× the payload;
-  the 975K NVMe figure is a burst.
+- **Sustained pipelined `acks=all` varies ±12% run to run** (10 GbE section):
+  median 735,615 msg/s at 256 B on the PERC volume with v2.22.0 (~245K before
+  it, when the broker wrote 3.2× the payload); the NVMe figures are bursts.
 - **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures
