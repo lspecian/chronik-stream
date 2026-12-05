@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **No false "replicates nothing" warning on clusters with an RF=1 topic.**
+  A node whose fetch plan was empty because it leads every partition it
+  holds (an RF=1 topic such as `chronik-default`) warned every 10 s that
+  data was not being replicated. It warns now only when it should be
+  following a partition led elsewhere.
+
 ## [2.22.0] - 2026-12-05
 
 ### Changed

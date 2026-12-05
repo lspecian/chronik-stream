@@ -785,32 +785,11 @@ impl ReplicaFetcher {
         assignments: &[(String, i32, Option<u64>, Vec<u64>)],
         plan: &BTreeMap<u64, Vec<FollowedPartition>>,
     ) {
-        if !plan.is_empty() || assignments.is_empty() {
+        if !plan.is_empty() {
             return;
         }
-
-        let assigned_here = assignments
-            .iter()
-            .filter(|(_, _, _, replicas)| replicas.contains(&self.node_id))
-            .count();
-        let leaderless = assignments
-            .iter()
-            .filter(|(_, _, leader, replicas)| leader.is_none() && replicas.contains(&self.node_id))
-            .count();
-
-        if assigned_here == 0 {
-            warn!(
-                "Node {} replicates nothing: it is not listed as a replica for any of the {} known partitions. \
-                 If this cluster has RF>1, this node's partition assignments are missing or stale.",
-                self.node_id,
-                assignments.len()
-            );
-        } else {
-            warn!(
-                "Node {} replicates nothing despite being a replica for {} partition(s) — {} of them have no leader \
-                 in this node's metadata. Data is NOT being replicated here, whatever the leader's /admin/status says.",
-                self.node_id, assigned_here, leaderless
-            );
+        if let Some(message) = replicating_nothing_warning(self.node_id, assignments) {
+            warn!("{}", message);
         }
     }
 
@@ -1879,6 +1858,50 @@ pub enum ReconcileAction {
     Truncate { to: i64 },
 }
 
+/// What to warn, if anything, when a node's fetch plan came out empty.
+///
+/// `None` when an empty plan is correct: no partitions known yet, or every
+/// partition this node holds is one it leads (an RF=1 topic, say), so there is
+/// nothing to follow. Counting led partitions as "should be replicating" made
+/// every node of a cluster with an RF=1 topic warn every ten seconds while idle.
+fn replicating_nothing_warning(
+    node_id: u64,
+    assignments: &[(String, i32, Option<u64>, Vec<u64>)],
+) -> Option<String> {
+    if assignments.is_empty() {
+        return None;
+    }
+    let assigned_here = assignments
+        .iter()
+        .filter(|(_, _, _, replicas)| replicas.contains(&node_id))
+        .count();
+    if assigned_here == 0 {
+        return Some(format!(
+            "Node {} replicates nothing: it is not listed as a replica for any of the {} known partitions. \
+             If this cluster has RF>1, this node's partition assignments are missing or stale.",
+            node_id,
+            assignments.len()
+        ));
+    }
+    // Partitions this node should be fetching: a replica it does not lead.
+    let to_follow = assignments
+        .iter()
+        .filter(|(_, _, leader, replicas)| replicas.contains(&node_id) && *leader != Some(node_id))
+        .count();
+    if to_follow == 0 {
+        return None;
+    }
+    let leaderless = assignments
+        .iter()
+        .filter(|(_, _, leader, replicas)| leader.is_none() && replicas.contains(&node_id))
+        .count();
+    Some(format!(
+        "Node {} replicates nothing despite following {} partition(s) — {} of them have no leader \
+         in this node's metadata. Data is NOT being replicated here, whatever the leader's /admin/status says.",
+        node_id, to_follow, leaderless
+    ))
+}
+
 /// Decide what to do with one epoch answer.
 ///
 /// Pure, because this is the decision that deletes data. Every branch that
@@ -2766,5 +2789,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assignment(
+        topic: &str,
+        partition: i32,
+        leader: Option<u64>,
+        replicas: &[u64],
+    ) -> (String, i32, Option<u64>, Vec<u64>) {
+        (topic.to_string(), partition, leader, replicas.to_vec())
+    }
+
+    #[test]
+    fn an_rf1_topic_led_here_is_nothing_to_follow() {
+        // chronik-default on the stress cluster: one RF=1 partition per node,
+        // each led by its only replica. Every node warned every 10 s while idle.
+        let assignments = vec![
+            assignment("chronik-default", 0, Some(1), &[1]),
+            assignment("chronik-default", 1, Some(2), &[2]),
+            assignment("chronik-default", 2, Some(3), &[3]),
+        ];
+        for node in 1..=3 {
+            assert_eq!(
+                replicating_nothing_warning(node, &assignments),
+                None,
+                "node {node}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replica_with_a_leader_elsewhere_and_no_plan_still_warns() {
+        let assignments = vec![assignment("t", 0, Some(1), &[1, 2, 3])];
+        let warning =
+            replicating_nothing_warning(2, &assignments).expect("node 2 should follow t-0");
+        assert!(
+            warning.contains("following 1 partition(s) — 0 of them have no leader"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_leaderless_replica_warns_and_says_so() {
+        let assignments = vec![
+            assignment("t", 0, None, &[1, 2, 3]),
+            assignment("t", 1, Some(2), &[2, 3, 1]),
+        ];
+        let warning =
+            replicating_nothing_warning(2, &assignments).expect("node 2 should follow t-0");
+        assert!(
+            warning.contains("following 1 partition(s) — 1 of them have no leader"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_node_in_no_replica_set_warns_and_no_partitions_does_not() {
+        let assignments = vec![assignment("t", 0, Some(1), &[1, 2, 3])];
+        let warning = replicating_nothing_warning(4, &assignments).expect("node 4 holds nothing");
+        assert!(
+            warning.contains("not listed as a replica for any of the 1 known partitions"),
+            "{warning}"
+        );
+        assert_eq!(replicating_nothing_warning(4, &[]), None);
     }
 }
