@@ -413,6 +413,10 @@ struct PartitionCommitQueue {
     /// Notification for new writes
     write_notify: Arc<Notify>,
 
+    /// Signalled whenever queued bytes leave the queue (written, dropped by a
+    /// truncation, or failed): wakes acks=0 writers waiting for room.
+    space_freed: Notify,
+
     /// Metrics
     metrics: Arc<CommitMetrics>,
 
@@ -1119,14 +1123,16 @@ impl GroupCommitWal {
         result
     }
 
-    /// Enqueue without waiting (acks=0 mode)
+    /// Enqueue without waiting for the fsync (acks=0).
     ///
-    /// Elastic buffer for acks=0 with high threshold
-    /// - Monitor queue size but DON'T block/error for acks=0 (fire-and-forget semantics)
-    /// - Queue grows elastically during bursts, background committer drains at its own pace
-    /// - Warn only if queue exceeds 10x batch size (very large accumulation)
-    /// - Ultra profile: 10MB batch size × 10 = 100MB warning threshold
-    /// - This prevents false "message loss" from backpressure errors
+    /// The caller is not told when the record is written, but it does wait for
+    /// room: a partition holds at most ten batches (`max_batch_bytes` × 10) of
+    /// unwritten acks=0 records. Past that the write waits until the commit
+    /// worker has drained below it, which holds the producer's request — and
+    /// with it the connection — so the client slows to what the disk takes, as
+    /// with Kafka. The queue used to grow without limit ("elastic"): on 10 GbE
+    /// a 1.2 GB/s acks=0 load outran the fsyncs and queues of 1+ GB per
+    /// partition killed brokers at their memory limit, losing what they held.
     async fn enqueue_nowait(
         &self,
         queue: Arc<PartitionCommitQueue>,
@@ -1136,14 +1142,30 @@ impl GroupCommitWal {
     ) -> Result<()> {
         let data_len = data.len();
 
-        // Monitor backpressure but don't block - elastic buffer with high threshold
-        let queued_bytes = queue.total_queued_bytes.load(Ordering::Relaxed);
-        if queued_bytes >= (self.config.max_batch_bytes * 10) as u64 {
+        let limit = (self.config.max_batch_bytes * 10) as u64;
+        if queue.total_queued_bytes.load(Ordering::Relaxed) >= limit {
             queue.metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                "acks=0 queue growing large: {} MB (elastic threshold {} MB), continuing",
-                queued_bytes / 1_000_000,
-                (self.config.max_batch_bytes * 10) / 1_000_000
+            let started = Instant::now();
+            loop {
+                // Registered before the check, so a drain between the check
+                // and the wait still wakes this writer.
+                let freed = queue.space_freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                if let Some(reason) = queue.failed.get() {
+                    return Err(Self::fenced_error(&queue, reason));
+                }
+                if queue.total_queued_bytes.load(Ordering::Relaxed) < limit {
+                    break;
+                }
+                queue.write_notify.notify_one();
+                let _ = tokio::time::timeout(Duration::from_millis(100), freed).await;
+            }
+            debug!(
+                topic = %queue.topic,
+                partition = queue.partition,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "acks=0 write waited for room in the commit queue"
             );
         }
 
@@ -1299,6 +1321,7 @@ impl GroupCommitWal {
             file: Arc::new(Mutex::new(writer)),
             last_fsync: Mutex::new(Instant::now()),
             write_notify: Arc::new(Notify::new()),
+            space_freed: Notify::new(),
             metrics: Arc::new(CommitMetrics::default()),
             segment_id: Arc::new(AtomicU64::new(next_segment_id)),
             segment_created_at: Arc::new(Mutex::new(Instant::now())),
@@ -1486,6 +1509,7 @@ impl GroupCommitWal {
         queue
             .total_queued_bytes
             .fetch_sub((batch_bytes + queued_bytes) as u64, Ordering::Relaxed);
+        queue.space_freed.notify_waiters();
         // None of these records is known to be on disk.
         queue.tail.lock().await.clear();
 
@@ -1569,6 +1593,7 @@ impl GroupCommitWal {
         if queue.truncation_epoch.load(Ordering::SeqCst) != drained_at_epoch {
             drop(file);
             queue.total_queued_bytes.fetch_sub(total_bytes as u64, Ordering::Relaxed);
+            queue.space_freed.notify_waiters();
             // These records are not going to disk, so the tail cache must not
             // keep answering reads with them. `truncate_to` clears the cache,
             // but a batch already drained is past that point — it is dropped
@@ -1622,6 +1647,7 @@ impl GroupCommitWal {
 
         // Update queue size atomically (lock-free)
         queue.total_queued_bytes.fetch_sub(total_bytes as u64, Ordering::Relaxed);
+        queue.space_freed.notify_waiters();
 
         // These records are now on disk, so the tail cache may serve them.
         if let Some(max_offset) = batch.iter().map(|w| w.last_offset).max() {
@@ -2005,6 +2031,7 @@ impl GroupCommitWal {
 
         let dropped: Vec<PendingWrite> = pending.drain(..).collect();
         queue.total_queued_bytes.store(0, Ordering::Relaxed);
+        queue.space_freed.notify_waiters();
 
         // A cut log must not be answered out of records the cut removed. The
         // cache holds only a suffix, which is exactly the part a truncation
@@ -2746,6 +2773,50 @@ mod truncation_race_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let size = std::fs::metadata(&segment).map(|m| m.len()).unwrap_or(0);
         assert_eq!(size, 0, "the stale batch was written to disk anyway");
+    }
+
+    /// acks=0 writes stop at the queue limit while the disk is stalled, instead
+    /// of growing the queue without bound, and all go through once it drains.
+    #[tokio::test]
+    async fn acks0_writes_wait_for_room_instead_of_growing_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = GroupCommitConfig { max_batch_bytes: 10_000, ..GroupCommitConfig::default() };
+        let limit = (config.max_batch_bytes * 10) as u64;
+        let wal = Arc::new(GroupCommitWal::new(dir.path().to_path_buf(), config));
+        let (topic, partition) = ("acks0", 0);
+        let queue = wal.get_or_create_queue(topic, partition).await.unwrap();
+
+        // The disk stalls: the commit worker cannot write.
+        let file_guard = queue.file.lock().await;
+
+        let writes = 40i64;
+        let writer = {
+            let wal = Arc::clone(&wal);
+            tokio::spawn(async move {
+                for offset in 0..writes {
+                    let record = WalRecord::new_v2(topic.to_string(), partition, vec![1u8; 9_000], offset, offset, 1);
+                    wal.append_enqueued(topic.to_string(), partition, record, 0).await.unwrap();
+                }
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "40 x 9 KB went into a 100 KB queue while nothing was written");
+        let queued = queue.total_queued_bytes.load(Ordering::Relaxed);
+        assert!(queued <= limit + 10_000, "queue held {queued} bytes, limit {limit}");
+
+        drop(file_guard);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("acks=0 writes must resume once the queue drains")
+            .unwrap();
+        for _ in 0..1_000 {
+            if queue.total_queued_bytes.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(queue.total_queued_bytes.load(Ordering::Relaxed), 0, "every write reached the file");
     }
 
     /// The guard must not fire when no truncation happened, or every ordinary

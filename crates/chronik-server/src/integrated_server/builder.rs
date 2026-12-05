@@ -548,14 +548,17 @@ impl IntegratedKafkaServerBuilder {
         // Create object store
         let object_store = ObjectStoreFactory::create(object_store_config.clone()).await?;
         let object_store_arc: Arc<dyn ObjectStoreTrait> = Arc::from(object_store);
-        let shared_store: Arc<dyn ObjectStoreTrait> = if per_node {
+        let (object_store_arc, shared_store) = if per_node {
             let shared: Arc<dyn ObjectStoreTrait> = Arc::from(ObjectStoreFactory::create(shared_config).await?);
-            crate::object_store_layout::adopt_legacy_archive(&shared, self.config.node_id as u64)
+            // Copies an archive written at the shared prefix by an older version
+            // into the namespace in the background, serving it from the shared
+            // prefix until then.
+            let store = crate::object_store_layout::node_store(object_store_arc, shared.clone(), self.config.node_id as u64)
                 .await
-                .context("adopting the archive written at the shared prefix")?;
-            shared
+                .context("checking whether this node's namespace holds the shared archive")?;
+            (store, shared)
         } else {
-            object_store_arc.clone()
+            (object_store_arc.clone(), object_store_arc)
         };
         self.dr_object_store = Some(shared_store);
 

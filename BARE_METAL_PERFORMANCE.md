@@ -3,7 +3,9 @@
 Produce throughput and latency for a 3-node Chronik cluster on dedicated
 hardware (three Dell R630s), with replication active. **Round-trip figures
 re-measured 2026-11-28 on v2.20.10**; sections marked *2026-08* are from the
-previous measurement and were not repeated.
+previous measurement and were not repeated. The **10 GbE section (2026-12-04)**
+has clients inside the cluster and pipelined producers: up to 1.95M msg/s at
+256 B `acks=0` and 1.58M at `acks=1`.
 
 | 256 B, 1024 producers, broker data on the PERC disk | msg/s | p99 |
 |---|---:|---:|
@@ -124,6 +126,105 @@ above.)
 time): 649,017 messages in ~4 minutes, every one landed (broker end offsets grew
 by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
 300–390 ms, no failed requests. This is a load test, not a ceiling test.
+
+## On 10 GbE, clients inside the cluster (2026-12-04)
+
+The Dells' pod network moved to 10 GbE (each node's 10 GbE port is the active
+link of an active-backup bond; 9.3 Gbit/s node to node). Measured on a
+ChronikCluster `stress` (3 brokers, one per Dell, data on the NVMe for the
+tables below, on the PERC volume for the sustained run after them, raw
+segments and archives on an S3 store — RustFS on the PERC disks), built from
+main after v2.21.1 (the `acks=0` backpressure below), WAL profile `high`,
+produce profile `balanced`. The clients run as Kubernetes Jobs, one pod per
+Dell, so each client shares its host with a broker. Before every run the
+harness waits until all three nodes write under 20 MB/s and the object store is
+idle, so no run inherits the previous one's archiving. Every run's records were
+counted afterwards from the brokers' end offsets: all landed in every run.
+Three rounds of the whole matrix; the tables give the median and each round in
+order. Runs: `tests/k8s-perf/stress-bench.sh` (round trip) and
+`tests/k8s-perf/stress-pipe.sh` (pipelined).
+
+**Round trip** (`chronik-bench`, 3 pods × 342 producers each awaiting its
+acknowledgement, 3 partitions, RF=3, 30 s):
+
+| | msg/s (median) | rounds 1 · 2 · 3 | worst p99 |
+|---|---:|---|---:|
+| 256 B `acks=0` | **366,465** | 311,798 · 419,956 · 366,465 | 38 ms |
+| 256 B `acks=1` | **90,926** | 90,926 · 84,151 · 106,522 | 79 ms |
+| 256 B `acks=all` | **72,990** | 67,702 · 72,990 · 73,789 | 75 ms |
+| 1 KB `acks=0` | **139,702** | 139,702 · 165,182 · 132,536 | 49 ms |
+| 1 KB `acks=1` | **49,687** | 49,687 · 46,475 · 51,380 | 150 ms |
+| 1 KB `acks=all` | **48,884** | 51,102 · 43,383 · 48,884 | 110 ms |
+
+These match the 1 GbE figures above: a producer that waits for every
+acknowledgement is bound by the round trip (fsync plus, for `acks=all`, the
+follower), not by the link.
+
+**Pipelined** (`kafka-producer-perf-test`, 3 pods × 2 producers, asynchronous
+sends, 256 KB batches, linger 10 ms, 5 requests in flight per connection,
+12 partitions, RF=3; 30M records at 256 B, 12M at 1 KB):
+
+| | msg/s (median) | rounds 1 · 2 · 3 | MB/s (median) | `acks=all` refusals |
+|---|---:|---|---:|---|
+| 256 B `acks=0` | **1,945,751** | 1,945,751 · 2,274,690 · 1,768,402 | 475 | — |
+| 256 B `acks=1` | **1,575,895** | 1,549,660 · 1,691,761 · 1,575,895 | 385 | — |
+| 256 B `acks=all` | 783,998 | **974,838** · 783,998 · 405,772 | 191 | 0 · 0 · 88 |
+| 1 KB `acks=0` | **337,925** | 314,122 · 535,757 · 337,925 | 330 | — |
+| 1 KB `acks=1` | 308,598 | 500,122 · 308,598 · 225,496 | 301 | — |
+| 1 KB `acks=all` | 96,795 | 210,531 · 96,795 · 79,893 | 95 | 0 · 36 · 138 |
+
+The p99 of a pipelined run is the time a record waits in the client's queue at
+full load (seconds), not a latency figure; the round-trip table gives those.
+
+**The pipelined `acks=all` rows above are bursts on consumer NVMe, not a
+sustained rate.** They fall across rounds (974,838 → 783,998 → 405,772 msg/s
+at 256 B) and vary run to run, with followers leaving the in-sync set and
+writes refused. The drives explain it: during a slow run the Kingston NV3 on
+dell-1 took 170–400 ms per write at 90–97% busy (the Crucial T500 25–110 ms,
+the P3 under 3 ms). Consumer NVMe has no power-loss protection, so every
+fsync waits for flash, and once its fast write area fills it slows sharply
+until it has been idle a while; dell-1's drive also carries the live clusters.
+A fresh run after a long idle period was fast, back-to-back runs were not.
+
+**Sustained, on the PERC disks.** The same cluster recreated on the PERC
+volume (`perc-storage`), 256 B `acks=all` pipelined, back to back:
+
+| run | msg/s | MB/s | refusals | landed |
+|---|---:|---:|---:|---|
+| 1 | 245,855 | 60 | 0 | 30M of 30M |
+| 2 | 244,628 | 60 | 0 | 30M of 30M |
+| 3 | 241,538 | 59 | 46 | 30M of 30M |
+| 4 | 237,079 | 58 | 123 | 30M of 30M |
+
+Steady, and bound by the disk: each PERC volume wrote 180–210 MB/s at 90–95%
+busy throughout. The PERC confirms a single write fast (0.15 ms, see
+"Storage" above), but sustains about 200 MB/s, shared with the S3 store.
+
+**Write amplification is the limit.** Over one run (7.7 GB of payload; every
+node holds a full copy) each node wrote:
+
+| per node | GB | per payload byte |
+|---|---:|---:|
+| broker process | 24.7 | 3.2× |
+| S3 store (RustFS; compressed raw segments) | 2.6 | 0.34× |
+| PERC device, total | 27.7 | 3.6× |
+
+The broker writes each record to its WAL three times: a WAL entry holds the
+decoded records, the records section as received, and the whole original
+batch (kept so Java clients' CRCs verify). About 60 MB/s of payload is all
+200 MB/s of disk carries. Writing only the original batch would bring the WAL
+to about 1× and is the next change worth making; until then, sustained
+`acks=all` on these machines is ~245K msg/s at 256 B. The `acks=0` and
+`acks=1` rows at 256 B held steady on the NVMe as well.
+
+**`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
+these rates grew the brokers' memory until the kernel killed them: nothing
+held back a client that does not wait for answers. A partition's WAL queue now
+holds at most ten batches and a connection at most
+`CHRONIK_CONNECTION_MAX_INFLIGHT_BYTES` (64 MB) of unhandled requests, past
+which the broker stops reading the connection and TCP slows the client, as
+Kafka does. Measured: no restarts, broker memory under 10 GB, every record
+landed.
 
 ## Batched throughput (2026-08, not repeated)
 
@@ -291,6 +392,7 @@ Three identical cluster nodes, plus a fourth machine for the load generator.
 | Storage | 2× 1.8 TB SATA SSD behind a PERC H730P (non-volatile write cache); 1 TB consumer NVMe SSD |
 | Client link | 1 GbE |
 | Replication link | 2× 10 GbE (2026-08 only; no link in 2026-11) |
+| Pod network (2026-12) | 10 GbE, active-backup bond with 1 GbE |
 | Load generator | laptop, Ryzen 9 5900HX (8C/16T), 1 GbE |
 
 The nodes also run the MicroK8s clusters (four live Chronik clusters among
@@ -349,9 +451,11 @@ record count read back.
 - **Batched figures are from 2026-08** and were not repeated; batched `acks=1`
   and `acks=all` were not reproducible then, and no figure is claimed for them.
 - **`acks=0` may be bound by the single client** (one laptop, one 1 GbE link):
-  336,049 msg/s at 665 Mbit/s on the leader, and not measured with clients
-  inside the cluster. `acks=1` and `acks=all` reach the same range either way
-  ("Clients inside the cluster"), so those two describe the brokers.
+  336,049 msg/s at 665 Mbit/s on the leader. With clients inside the cluster
+  on 10 GbE it measured 366,465 round trip and 1.95M pipelined.
+- **Sustained pipelined `acks=all` is disk-bound** (10 GbE section): ~245K
+  msg/s at 256 B on the PERC volume, where the broker writes 3.2× the payload;
+  the 975K NVMe figure is a burst.
 - **The nodes are shared** with live MicroK8s workloads, which adds noise.
 
 ## Withdrawn figures

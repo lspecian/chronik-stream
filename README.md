@@ -267,7 +267,7 @@ Stated up front, so you don't have to dig for them:
 - **Vector search needs an embedding provider** (OpenAI or an external endpoint); embedding calls add latency and cost.
 - **Default-off features.** Agent memory (`/memory/v1/*`) and the ontology layer are experimental. They are compiled only with `--features memory` (the Docker image and the `-gnu` release tarballs; not the static `linux-amd64`/`linux-arm64` tarballs or a default `cargo build`), and are switched on at runtime (`CHRONIK_MEMORY_ENABLED`, `CHRONIK_ONTOLOGY_ENABLED=true`). See [Optional add-ons](#optional-add-ons).
 - **The HTTP query API is open by default.** `/_sql`, `/_search`, `/_vector` and `/_query` on port 6092 need no credentials unless you set `CHRONIK_API_KEY`; Chronik logs a warning at startup when it is unset. Kafka-port SASL and ACLs do not apply to this port. The key is a single shared secret: whoever holds it can query every topic. Set it, or keep 6092 off untrusted networks. See [Security](#security).
-- **Benchmarks have caveats.** The streaming figures come from one developer machine (three brokers sharing it) and from three Dell servers over 1 GbE. The search comparison below is one node, one partition, on a synthetic corpus. Read the caveats next to each table.
+- **Benchmarks have caveats.** The streaming figures come from one developer machine (three brokers sharing it) and from three Dell servers over 1 GbE and 10 GbE. The search comparison below is one node, one partition, on a synthetic corpus. Read the caveats next to each table.
 
 ## Benchmarks and Validation
 
@@ -333,7 +333,7 @@ Produce throughput with `chronik-bench`: 1024 producers, each waiting for its ac
 | 3 nodes, RF=3, min ISR 2 | 230,674 | 108,234 | 88,555 |
 | 3 nodes, batched (kcat, 200K × 100 B) | 1,111,111 | 680,272 | 406,504 |
 
-On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10).
+On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10). On the same Dells over 10 GbE with pipelined clients inside the cluster (2026-12-04, main after v2.21.1): 1,945,751 / 1,575,895 msg/s at 256 B acks 0 / 1; sustained acks=all is ~245K, bound by disk writes (the broker writes each record to its WAL three times; bursts on NVMe reach 974,838).
 
 Single-record `acks=all` latency on the 3-node cluster: 13 ms (`acks=1`: 12 ms). Method, samples and the comparison with the August measurement: [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md). Dell cluster, in-cluster clients and storage comparison: [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
 

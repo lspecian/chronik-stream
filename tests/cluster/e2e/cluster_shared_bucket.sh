@@ -74,7 +74,9 @@ cluster_stop
 echo "-- 2. this binary on the same data"
 BIN=$NEW
 start_all
+# The copy runs in the background (the broker serves the shared copies meanwhile).
 for n in 1 2 3; do
+  for _ in $(seq 60); do [ "$(keys node-$n/.layout-v1 | grep -c layout)" = 1 ] && break; sleep 2; done
   expect "node $n adopted the shared archive (marker)" "$(keys node-$n/.layout-v1 | grep -c layout)" "1"
   held=$(keys node-$n/segments/legacy/ | grep -c '\.segment$')
   expect "node $n holds at least the legacy segments" "$([ "$held" -ge "$shared_before" ] && echo yes || echo "no ($held of $shared_before)")" "yes"

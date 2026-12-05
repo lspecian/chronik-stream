@@ -279,6 +279,36 @@ impl IntegratedKafkaServer {
         Ok((socket_reader, socket_writer))
     }
 
+    /// Bytes of requests one connection may have read and not yet handled
+    /// (`CHRONIK_CONNECTION_MAX_INFLIGHT_BYTES`, default 64 MB; `KB`/`MB`/`GB`
+    /// or bytes).
+    ///
+    /// The read loop spawns a handler per request and reads on, so a client
+    /// that does not wait for answers — acks=0 sends none — was read as fast as
+    /// it could write and every request held in memory while it waited for the
+    /// WAL. On 10 GbE a 1.2 GB/s acks=0 load killed brokers at their memory
+    /// limit. With a budget the loop stops reading once the connection's
+    /// requests in handling reach it, and TCP holds the client back. Per
+    /// connection, never node-wide: a node-wide budget held by acks=all
+    /// produces could keep out the follower fetches they wait for.
+    fn connection_inflight_budget() -> usize {
+        static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            std::env::var("CHRONIK_CONNECTION_MAX_INFLIGHT_BYTES")
+                .ok()
+                .and_then(|v| chronik_common::env::parse_bytes(&v))
+                .map(|b| b as usize)
+                .unwrap_or(64 * 1024 * 1024)
+                .clamp(1024 * 1024, u32::MAX as usize)
+        })
+    }
+
+    /// The permits a request of `size` bytes takes from its connection's
+    /// budget: a request larger than the whole budget takes all of it.
+    fn inflight_permits(size: usize) -> u32 {
+        size.clamp(1, Self::connection_inflight_budget()) as u32
+    }
+
     /// Read and validate a Kafka request frame from the socket
     ///
     /// Complexity: < 25
@@ -629,6 +659,9 @@ impl IntegratedKafkaServer {
                         // CorrelationIdMismatch on consumer .close()). See
                         // spawn_ordered_writer.
                         let resp_order_tx = Self::spawn_ordered_writer(socket_writer, addr);
+                        // Bytes of requests this connection may have in handling at once
+                        // (see connection_inflight_budget).
+                        let inflight = Arc::new(tokio::sync::Semaphore::new(Self::connection_inflight_budget()));
 
                         loop {
                             // Read request frame
@@ -655,6 +688,18 @@ impl IntegratedKafkaServer {
                                 break;
                             }
 
+                            // Reading stops while this connection has its budget in handling:
+
+                            // the client is held back by TCP, as Kafka mutes a busy channel.
+
+                            let inflight_permit = match Arc::clone(&inflight).acquire_many_owned(Self::inflight_permits(request_size)).await {
+
+                                Ok(p) => p,
+
+                                Err(_) => break,
+
+                            };
+
                             let request_data = bytes::Bytes::copy_from_slice(&request_buffer[..request_size]);
                             // A Produce takes its place in the connection's write order here,
                             // on the read loop, so places follow read order (see produce_order).
@@ -678,6 +723,7 @@ impl IntegratedKafkaServer {
                             let conn_ctx_clone = conn_ctx.clone();
 
                             tokio::spawn(async move {
+                                let _inflight_permit = inflight_permit;
                                 // Select semaphore based on API key
                                 let semaphore_clone = Self::select_semaphore_for_request(
                                     &request_data,
@@ -802,6 +848,9 @@ impl IntegratedKafkaServer {
                         // Ordered response writer (see spawn_ordered_writer) —
                         // same request-order guarantee as the plaintext path.
                         let resp_order_tx = Self::spawn_ordered_writer(socket_writer, addr);
+                        // Bytes of requests this connection may have in handling at once
+                        // (see connection_inflight_budget).
+                        let inflight = Arc::new(tokio::sync::Semaphore::new(Self::connection_inflight_budget()));
 
                         loop {
                             // Read request frame (TLS-aware)
@@ -819,6 +868,18 @@ impl IntegratedKafkaServer {
                             if conn_ctx.check_request_allowed(api_key).await.is_err() {
                                 break;
                             }
+
+                            // Reading stops while this connection has its budget in handling:
+
+                            // the client is held back by TCP, as Kafka mutes a busy channel.
+
+                            let inflight_permit = match Arc::clone(&inflight).acquire_many_owned(Self::inflight_permits(request_size)).await {
+
+                                Ok(p) => p,
+
+                                Err(_) => break,
+
+                            };
 
                             let request_data = bytes::Bytes::copy_from_slice(&request_buffer[..request_size]);
                             // A Produce takes its place in the connection's write order here,
@@ -839,6 +900,7 @@ impl IntegratedKafkaServer {
                             let conn_ctx_clone = conn_ctx.clone();
 
                             tokio::spawn(async move {
+                                let _inflight_permit = inflight_permit;
                                 let semaphore_clone = Self::select_semaphore_for_request(
                                     &request_data,
                                     &produce_sem_clone,
