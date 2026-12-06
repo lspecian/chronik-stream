@@ -2960,9 +2960,13 @@ impl ProduceHandler {
         // between the reservation and here. Do not release it explicitly here or
         // it double-frees.
 
-        // Update fetch handler buffer with RAW batch bytes (v1.3.32 CRC FIX)
-        // CRITICAL: Store original wire-format bytes to preserve CRC
-        if let Some(ref fetch_handler) = self.fetch_handler {
+        // Keep the raw batch (re-encoded, CRC intact) in the fetch buffer, only
+        // for acks=0: its watermark moved above before the WAL wrote the batch,
+        // so a fetch may ask for offsets the WAL cannot serve yet. acks=1 and
+        // acks=all moved it after the fsync, when the WAL tail cache already
+        // holds the batch, and buffering them too only copied every batch under
+        // the buffer's one lock for all partitions.
+        if let (0, Some(fetch_handler)) = (acks, self.fetch_handler.as_ref()) {
             let high_watermark = partition_state.high_watermark.load(Ordering::Relaxed) as i64;
             let record_count = records.len() as i32;
 

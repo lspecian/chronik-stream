@@ -495,8 +495,11 @@ struct PartitionCommitQueue {
 /// The file remains the source of truth. This never acknowledges a write, and
 /// nothing here changes when a record is considered durable.
 struct TailCache {
-    /// Held in offset order, which is not always arrival order.
-    records: VecDeque<WalRecord>,
+    /// Held in offset order, which is not always arrival order. Shared, so a
+    /// read takes references under the lock and copies nothing there: the
+    /// commit worker takes the same lock for every append, and a read that
+    /// cloned each payload held it for a whole fetch worth of copying.
+    records: VecDeque<Arc<WalRecord>>,
     bytes: usize,
     /// The node-wide budget this cache draws from; see `TailBudget`.
     budget: Arc<TailBudget>,
@@ -673,7 +676,7 @@ impl TailCache {
             if self.records.is_empty() {
                 self.contiguous_from = Some(base);
             }
-            self.records.push_back(record);
+            self.records.push_back(Arc::new(record));
             self.bytes += size;
             self.budget.used.fetch_add(size, Ordering::Relaxed);
         } else {
@@ -696,7 +699,7 @@ impl TailCache {
             {
                 return; // already held; a duplicate must not double-count bytes
             }
-            self.records.insert(pos, record);
+            self.records.insert(pos, Arc::new(record));
             self.bytes += size;
             self.budget.used.fetch_add(size, Ordering::Relaxed);
             self.recompute_contiguous_from();
@@ -728,7 +731,7 @@ impl TailCache {
         offset: i64,
         max_records: usize,
         durable_through: i64,
-    ) -> Option<Vec<WalRecord>> {
+    ) -> Option<Vec<Arc<WalRecord>>> {
         self.read_bounded(offset, max_records, usize::MAX, durable_through)
     }
 
@@ -740,7 +743,7 @@ impl TailCache {
         max_records: usize,
         max_bytes: usize,
         durable_through: i64,
-    ) -> Option<Vec<WalRecord>> {
+    ) -> Option<Vec<Arc<WalRecord>>> {
         // Serve only from within the gap-free run that reaches the log end.
         // Below it the cache has a hole, and a short answer there would be read
         // as the whole of the log.
@@ -777,7 +780,7 @@ impl TailCache {
             }
             bytes += size;
             messages += record.get_record_count().max(1) as usize;
-            out.push(record.clone());
+            out.push(Arc::clone(record));
         }
 
         // Nothing durable to give. Say "miss" rather than "empty": the file may
@@ -2005,7 +2008,7 @@ impl GroupCommitWal {
         offset: i64,
         max_records: usize,
         max_bytes: usize,
-    ) -> Option<Vec<WalRecord>> {
+    ) -> Option<Vec<Arc<WalRecord>>> {
         // Clone the Arc out and drop the map reference before awaiting: holding
         // a DashMap guard across an await is how this codebase has deadlocked
         // before.

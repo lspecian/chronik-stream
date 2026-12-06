@@ -1871,15 +1871,15 @@ impl FetchHandler {
         // Old limit (max_bytes / 100) caused consumer timeouts at ~75K messages
         let max_records = std::cmp::max(10000, max_bytes as usize / 10);
 
-        let wal_records = wal_manager.read_from_bounded(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes)).await
+        let wal_records = wal_manager.read_shared_bounded(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes)).await
             .map_err(|e| Error::Internal(format!("WAL read failed: {}", e)))?;
 
         // Convert WalRecord to chronik_storage::Record
         let mut records = Vec::new();
         for wal_record in wal_records {
             // Process WAL V2 records (CanonicalRecord batches)
-            if let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = wal_record {
-                match CanonicalRecord::from_wal_payload(flags, &canonical_data) {
+            if let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = &*wal_record {
+                match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
                     Ok(canonical_record) => {
                         // Extract individual records from the batch
                         for entry in &canonical_record.records {
@@ -2043,12 +2043,10 @@ impl FetchHandler {
         high_watermark: i64,
         max_bytes: i32,
     ) -> Result<Option<Vec<u8>>> {
-        use chronik_storage::canonical_record::CanonicalRecord;
-
         let max_records = std::cmp::max(10000, max_bytes as usize / 10);
 
         let read_start = Instant::now();
-        let wal_records = wal_manager.read_from_bounded(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes)).await
+        let wal_records = wal_manager.read_shared_bounded(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes)).await
             .map_err(|e| Error::Internal(format!("WAL read failed: {}", e)))?;
         let read_took = read_start.elapsed();
         if read_took > Duration::from_millis(1) {
@@ -2058,8 +2056,22 @@ impl FetchHandler {
             );
         }
 
+        Ok(Self::wal_records_to_batches(&wal_records, fetch_offset, high_watermark, topic, partition))
+    }
+
+    /// The Kafka batches of `wal_records` that overlap `[fetch_offset,
+    /// high_watermark)`, concatenated, or `None` if there are none.
+    fn wal_records_to_batches(
+        wal_records: &[Arc<chronik_wal::record::WalRecord>],
+        fetch_offset: i64,
+        high_watermark: i64,
+        topic: &str,
+        partition: i32,
+    ) -> Option<Vec<u8>> {
+        use chronik_storage::canonical_record::CanonicalRecord;
+
         if wal_records.is_empty() {
-            return Ok(None);
+            return None;
         }
 
         // CRITICAL FIX (v1.3.59): Concatenate ORIGINAL batch bytes without modification
@@ -2071,7 +2083,7 @@ impl FetchHandler {
             // A Kafka-batch payload is the served batch itself: no decode.
             if let chronik_wal::record::WalRecord::V2 {
                 flags, canonical_data, base_offset, last_offset, ..
-            } = &wal_record
+            } = &**wal_record
             {
                 if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
                     if *last_offset >= fetch_offset && *base_offset < high_watermark {
@@ -2081,8 +2093,8 @@ impl FetchHandler {
                     continue;
                 }
             }
-            if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = wal_record {
-                match bincode::deserialize::<CanonicalRecord>(&canonical_data) {
+            if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = &**wal_record {
+                match bincode::deserialize::<CanonicalRecord>(canonical_data) {
                     Ok(canonical_record) => {
                         // Verify this batch's records are in the requested range
                         let base_offset = canonical_record.base_offset;
@@ -2129,7 +2141,7 @@ impl FetchHandler {
         }
 
         if concatenated_bytes.is_empty() {
-            return Ok(None);
+            return None;
         }
 
         debug!(
@@ -2137,7 +2149,7 @@ impl FetchHandler {
             batches_concatenated, concatenated_bytes.len(), topic, partition
         );
 
-        Ok(Some(concatenated_bytes))
+        Some(concatenated_bytes)
     }
 
     /// Fetch raw Kafka batch bytes directly (preserves CRC) - try buffer first, then segments
@@ -2178,6 +2190,25 @@ impl FetchHandler {
         for tier in 0..4 {
             if tier == 1 {
                 if let Some(wal) = self.wal_manager.as_ref() {
+                    // What a caught-up follower or consumer asks for is in the
+                    // WAL's in-memory tail. When the tail answers, the WAL holds
+                    // the offset and the probe below is not needed: it refreshes
+                    // the partition's segment index, which lists the directory
+                    // and reads every byte appended since the last refresh, on
+                    // every fetch.
+                    let max_records = std::cmp::max(10000, max_bytes as usize / 10);
+                    if let Some(records) = wal
+                        .read_tail_shared(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes))
+                        .await
+                    {
+                        if let Some(bytes) = Self::wal_records_to_batches(&records, fetch_offset, upper, topic, partition) {
+                            // The tail serves only from within its gap-free run,
+                            // so its first batch reaches the offset.
+                            if first_batch_base(&bytes).is_none_or(|base| base <= fetch_offset) {
+                                return Ok(Some(bytes));
+                            }
+                        }
+                    }
                     if let Ok(Some(lowest)) = wal.lowest_offset(topic, partition).await {
                         if lowest > fetch_offset && lowest < upper {
                             upper = lowest;
