@@ -323,17 +323,17 @@ Measured on the [WANDS dataset](https://github.com/wayfair/WANDS) (42,994 produc
 
 Run on v2.4.0 (March 2026), before the replication fixes above, on a 3-node bare-metal cluster (Dell Xeon E5-2667v4, 32 cores, 256 GB RAM, 1 GbE, MicroK8s). Kept for history; not re-measured on current releases.
 
-### Streaming Throughput (v2.20.10, 2026-11-28)
+### Streaming Throughput (v2.22.1, 2026-12-06)
 
 Produce throughput with `chronik-bench`: 1024 producers, each waiting for its acknowledgement, 256-byte messages, 3 partitions, median of three runs on fresh clusters. One developer machine (Ryzen 9 5900HX, NVMe); the 3-node cluster runs all three brokers on it.
 
 | msg/s | acks=0 | acks=1 | acks=all |
 |---|---:|---:|---:|
-| single node | 1,097,474 | 319,124 | 310,730 |
-| 3 nodes, RF=3, min ISR 2 | 230,674 | 108,234 | 88,555 |
-| 3 nodes, batched (kcat, 200K × 100 B) | 1,111,111 | 680,272 | 406,504 |
+| single node | 936,276 | 364,430 | 353,372 |
+| 3 nodes, RF=3, min ISR 2 | 253,982 | 141,704 | 135,579 |
+| 3 nodes, batched (kcat, 200K × 100 B) | 1,219,512 | 966,183 | 921,658 |
 
-On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10). On the same Dells over 10 GbE with pipelined clients inside the cluster (2026-12-04, main after v2.21.1): 1,945,751 / 1,575,895 msg/s at 256 B acks 0 / 1; sustained acks=all on the PERC disks is 735,615 msg/s (median of six runs, v2.22.0; ~245K before it, when the broker wrote each record to its WAL three times).
+On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10). On the same Dells over 10 GbE with clients inside the cluster and broker data on the PERC disks (v2.22.1, 2026-12-06): pipelined 3,197,094 / 810,581 / 730,348 msg/s at 256 B acks 0 / 1 / all (acks=1 and all bound by the disks at ~200 MB/s), round trip 466,049 / 147,503 / 239,036. Sustained pipelined acks=all is 735,615 msg/s (median of six runs; ~245K before v2.22.0, when the broker wrote each record to its WAL three times).
 
 Single-record `acks=all` latency on the 3-node cluster: 13 ms (`acks=1`: 12 ms). Method, samples and the comparison with the August measurement: [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md). Dell cluster, in-cluster clients and storage comparison: [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
 
