@@ -35,7 +35,7 @@ use crate::io_uring_thread::IoUringThreadHandle;
 use std::sync::Arc as StdArc;
 
 /// v2.2.10: Callback invoked after successful batch commit
-/// Enables async response delivery without blocking on WAL fsync
+/// The server raises watermarks and wakes parked follower fetches from it
 /// Args: (topic, partition, min_offset, max_offset)
 pub type CommitCallback = Arc<dyn Fn(&str, i32, i64, i64) + Send + Sync>;
 
@@ -388,11 +388,11 @@ struct PendingWrite {
     /// Channel to notify caller when commit completes
     response_tx: Option<oneshot::Sender<Result<()>>>,
 
-    /// v2.2.10: Metadata for async response callbacks
-    /// Base offset of this batch (for ResponsePipeline notification)
+    /// Offsets of this batch, reported to the commit callback
+    /// Base offset of this batch (for the commit callback)
     base_offset: i64,
 
-    /// Last offset of this batch (for ResponsePipeline notification)
+    /// Last offset of this batch (for the commit callback)
     last_offset: i64,
 }
 
@@ -830,7 +830,7 @@ pub struct GroupCommitWal {
     io_uring_handle: Option<StdArc<IoUringThreadHandle>>,
 
     /// v2.2.10: Optional callback invoked after successful batch commit
-    /// Enables async response delivery for acks=1 without blocking on fsync
+    /// Run after each commit; see [`CommitCallback`]
     /// Wrapped in Arc<RwLock<>> for interior mutability (can be set after construction)
     commit_callback: Arc<RwLock<Option<CommitCallback>>>,
 
@@ -885,7 +885,7 @@ impl GroupCommitWal {
             shutdown: Arc::new(Notify::new()),
             #[cfg(all(target_os = "linux", feature = "async-io"))]
             io_uring_handle,
-            commit_callback: Arc::new(RwLock::new(None)),  // v2.2.10: Interior mutability for async responses
+            commit_callback: Arc::new(RwLock::new(None)),  // Set after construction
             failure_callback: Arc::new(RwLock::new(None)),
             runtime_handle: tokio::runtime::Handle::current(),
         };
@@ -900,7 +900,7 @@ impl GroupCommitWal {
         wal
     }
 
-    /// Create a new group commit WAL manager with a callback for async response delivery (v2.2.10)
+    /// Create a new group commit WAL manager with a commit callback
     pub fn with_callback(base_dir: PathBuf, config: GroupCommitConfig, callback: CommitCallback) -> Self {
         // Spawn io_uring thread if available
         #[cfg(all(target_os = "linux", feature = "async-io"))]
@@ -935,7 +935,7 @@ impl GroupCommitWal {
             shutdown: Arc::new(Notify::new()),
             #[cfg(all(target_os = "linux", feature = "async-io"))]
             io_uring_handle,
-            commit_callback: Arc::new(RwLock::new(Some(callback))),  // v2.2.10: Interior mutability for async responses
+            commit_callback: Arc::new(RwLock::new(Some(callback))),
             failure_callback: Arc::new(RwLock::new(None)),
             runtime_handle: tokio::runtime::Handle::current(),
         };
@@ -950,13 +950,13 @@ impl GroupCommitWal {
         wal
     }
 
-    /// Set the commit callback for async response delivery (v2.2.10)
+    /// Set the callback run after each commit (the server raises watermarks and wakes followers)
     /// Allows setting callback after construction for flexible initialization ordering
-    /// This enables WalManager to be created first, then ResponsePipeline wired later
+    /// This enables WalManager to be created first, then the callback wired later
     pub fn set_commit_callback(&self, callback: CommitCallback) {
         if let Ok(mut guard) = self.commit_callback.write() {
             *guard = Some(callback);
-            info!("✅ Commit callback registered for async response delivery (v2.2.10 - CRITICAL FIX #7)");
+            info!("✅ Commit callback registered");
         } else {
             warn!("Failed to acquire write lock for commit_callback - callback NOT set");
         }
@@ -1086,7 +1086,7 @@ impl GroupCommitWal {
         record: WalRecord,
         acks: i16,
     ) -> Result<CommitWait> {
-        // v2.2.10: Extract offset metadata from WalRecord before serialization (for async response callbacks)
+        // v2.2.10: Extract offset metadata from WalRecord before serialization (for the commit callback)
         let (base_offset, last_offset) = match &record {
             WalRecord::V2 { base_offset, last_offset, .. } => (*base_offset, *last_offset),
             WalRecord::V1 { offset, .. } => (*offset, *offset),  // V1 has single offset
@@ -1144,8 +1144,8 @@ impl GroupCommitWal {
         &self,
         queue: Arc<PartitionCommitQueue>,
         data: Bytes,
-        base_offset: i64,  // v2.2.10: For async response callbacks
-        last_offset: i64,  // v2.2.10: For async response callbacks
+        base_offset: i64,  // For the commit callback
+        last_offset: i64,  // For the commit callback
     ) -> Result<()> {
         let data_len = data.len();
 
@@ -1207,8 +1207,8 @@ impl GroupCommitWal {
         queue: Arc<PartitionCommitQueue>,
         data: Bytes,
         data_len: usize,
-        base_offset: i64,  // v2.2.10: For async response callbacks
-        last_offset: i64,  // v2.2.10: For async response callbacks
+        base_offset: i64,  // For the commit callback
+        last_offset: i64,  // For the commit callback
     ) -> Result<oneshot::Receiver<Result<()>>> {
         debug!("🟢 ENQUEUE_START: Enqueuing write with {} bytes", data_len);
 
@@ -1371,7 +1371,7 @@ impl GroupCommitWal {
         let partition_queues = self.partition_queues.clone();
         #[cfg(all(target_os = "linux", feature = "async-io"))]
         let io_uring_handle = self.io_uring_handle.clone();
-        let commit_callback = self.commit_callback.clone();  // v2.2.10: For async response delivery
+        let commit_callback = self.commit_callback.clone();
         let failure_callback = self.failure_callback.clone();
 
         debug!("🚀 WORKER_SPAWN: Starting partition committer on construction-time runtime (prevents WalIndexer starvation)");
@@ -1463,7 +1463,7 @@ impl GroupCommitWal {
                     &base_dir,
                     #[cfg(all(target_os = "linux", feature = "async-io"))]
                     &io_uring_handle,
-                    &commit_callback,  // v2.2.10: Pass callback for async response delivery
+                    &commit_callback,
                 ).await {
                     error!("❌ WORKER_ERROR: Commit batch failed: {}", e);
                     if queue.failed.get().is_some() {
@@ -1688,7 +1688,7 @@ impl GroupCommitWal {
             batch_count, total_bytes, fsync_duration
         );
 
-        // v2.2.10: Invoke commit callback for async response delivery (if configured)
+        // Run the commit callback (if configured)
         if let Ok(callback_guard) = commit_callback.read() {
             if let Some(callback) = callback_guard.as_ref() {
                 if !batch.is_empty() {

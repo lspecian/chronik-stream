@@ -77,7 +77,6 @@ pub struct IntegratedKafkaServerBuilder {
     fetch_handler: Option<Arc<FetchHandler>>,
     isr_ack_tracker: Option<Arc<crate::isr_ack_tracker::IsrAckTracker>>,
     isr_tracker: Option<Arc<crate::isr_tracker::IsrTracker>>,
-    response_pipeline: Option<Arc<crate::response_pipeline::ResponsePipeline>>,
     kafka_handler: Option<Arc<KafkaProtocolHandler>>,
     wal_indexer: Option<Arc<WalIndexer>>,
     // HP-1.2: In-memory hot text index (NRT search). None = feature disabled.
@@ -126,7 +125,6 @@ impl IntegratedKafkaServerBuilder {
             fetch_handler: None,
             isr_ack_tracker: None,
             isr_tracker: None,
-            response_pipeline: None,
             kafka_handler: None,
             wal_indexer: None,
             hot_text_index: None,
@@ -685,8 +683,8 @@ impl IntegratedKafkaServerBuilder {
         // Step 4: Wire Raft dependencies (cluster mode only)
         self.wire_raft_dependencies(&mut produce_handler_inner, &isr_ack_tracker, &isr_tracker, metadata_store);
 
-        // Step 5: Setup response pipeline with WAL callback
-        let response_pipeline = self.setup_response_pipeline(&mut produce_handler_inner, wal_manager);
+        // Step 5: WAL commit and failure callbacks
+        self.setup_commit_callbacks(&produce_handler_inner, wal_manager);
 
         // Step 5b (HP-1.2): Attach hot text index if enabled
         if let Some(hot_idx) = self.init_hot_text_index() {
@@ -711,7 +709,6 @@ impl IntegratedKafkaServerBuilder {
         self.wal_produce_handler = Some(wal_handler);
         self.isr_ack_tracker = Some(isr_ack_tracker);
         self.isr_tracker = Some(isr_tracker);
-        self.response_pipeline = Some(response_pipeline);
 
         info!("✅ ProduceHandler initialized with all dependencies and wiring");
         Ok(())
@@ -1207,23 +1204,18 @@ impl IntegratedKafkaServerBuilder {
         info!("✅ Pull replication: followers fetch from the leader; nothing is pushed");
     }
 
-    /// Helper: Setup ResponsePipeline with WAL commit callback
-    fn setup_response_pipeline(
+    /// Helper: the WAL commit and failure callbacks. A commit wakes parked
+    /// follower fetches and raises the partition's watermark; producers wait
+    /// for their own commit receipt, so nothing here answers a client.
+    fn setup_commit_callbacks(
         &self,
-        produce_handler: &mut crate::produce_handler::ProduceHandler,
+        produce_handler: &crate::produce_handler::ProduceHandler,
         wal_manager: &Arc<WalManager>,
-    ) -> Arc<crate::response_pipeline::ResponsePipeline> {
-        let response_pipeline = Arc::new(crate::response_pipeline::ResponsePipeline::new());
-
-        // Create commit callback for WAL batches.
-        // The ResponsePipeline notification is spawned async to avoid blocking
-        // the GroupCommitWal worker thread (which caused acks=1 timeouts at scale).
-        let response_pipeline_clone = response_pipeline.clone();
+    ) {
         let partition_states = produce_handler.partition_states.clone();
-        let callback_handle = tokio::runtime::Handle::current();
         let commit_notify = Arc::clone(&self.append_notify);
         let commit_callback: chronik_wal::group_commit::CommitCallback = Arc::new(
-            move |topic: &str, partition: i32, min_offset: i64, max_offset: i64| {
+            move |topic: &str, partition: i32, _min_offset: i64, max_offset: i64| {
                 // A parked follower fetch is waiting for exactly this moment.
                 //
                 // The produce path signals on append, which is when the record
@@ -1246,12 +1238,6 @@ impl IntegratedKafkaServerBuilder {
                     state.raise_watermark(new_watermark.max(0) as u64);
                     debug!("✅ WAL_CALLBACK: Updated high watermark {}-{} = {}", topic, partition, new_watermark);
                 }
-                // Notify ResponsePipeline asynchronously to avoid blocking the worker
-                let pipeline = response_pipeline_clone.clone();
-                let topic = topic.to_string();
-                callback_handle.spawn(async move {
-                    pipeline.notify_batch_committed(&topic, partition, min_offset, max_offset);
-                });
             }
         );
 
@@ -1259,10 +1245,6 @@ impl IntegratedKafkaServerBuilder {
         wal_manager
             .group_commit_wal()
             .set_failure_callback(crate::wal_integration::halt_on_wal_failure("message"));
-        produce_handler.set_response_pipeline(response_pipeline.clone());
-        info!("✅ ResponsePipeline wired to GroupCommitWal and ProduceHandler");
-
-        response_pipeline
     }
 
     /// Helper: Finalize ProduceHandler - wrap in Arc and start background tasks
@@ -2372,7 +2354,6 @@ mod tests {
         assert!(builder.produce_handler_base.is_some());
         assert!(builder.wal_produce_handler.is_some());
         assert!(builder.isr_ack_tracker.is_some());
-        assert!(builder.response_pipeline.is_some());
     }
 
     #[tokio::test]
