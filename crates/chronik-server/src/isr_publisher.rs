@@ -532,7 +532,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(InMemoryMetadataStore::new());
         let handler = Arc::new(
-            crate::produce_handler::tests::handler_with_pipeline(&temp_dir, store.clone()).await,
+            crate::produce_handler::tests::handler_with_wal(&temp_dir, store.clone()).await,
         );
 
         let config = TopicConfig {

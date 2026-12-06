@@ -304,6 +304,43 @@ impl WalManager {
         max_records: usize,
         max_bytes: usize,
     ) -> Result<Vec<WalRecord>> {
+        let shared = self
+            .read_shared_bounded(topic, partition, offset, max_records, max_bytes)
+            .await?;
+        Ok(shared
+            .into_iter()
+            .map(|record| Arc::try_unwrap(record).unwrap_or_else(|held| (*held).clone()))
+            .collect())
+    }
+
+    /// Records from `offset` on, from the in-memory tail only: `None` when the
+    /// tail does not reach back that far (or holds nothing durable there), and
+    /// no file is touched. A caller that only needs to know whether the WAL
+    /// can answer cheaply asks this first.
+    pub async fn read_tail_shared(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<Arc<WalRecord>>> {
+        self.group_commit_wal
+            .read_tail(topic, partition, offset, max_records, max_bytes)
+            .await
+    }
+
+    /// [`read_from_bounded`](Self::read_from_bounded) without copying what the
+    /// tail cache holds: its records come back shared. The fetch path serves
+    /// their bytes into a response, so a copy here would be a second one.
+    pub async fn read_shared_bounded(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Arc<WalRecord>>> {
         debug!(
             "Reading from WAL (GroupCommitWal): topic={}, partition={}, offset={}, max_records={}, max_bytes={}",
             topic, partition, offset, max_records, max_bytes
@@ -367,7 +404,7 @@ impl WalManager {
             "WAL read completed: {} records for {}/{} from offset {}",
             records.len(), topic, partition, offset
         );
-        Ok(records)
+        Ok(records.into_iter().map(Arc::new).collect())
     }
 
     /// The lowest offset the partition's WAL holds, without reading a record

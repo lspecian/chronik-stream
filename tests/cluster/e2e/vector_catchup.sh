@@ -15,7 +15,7 @@
 #   3. Deleting the topic removes its vector index (it used to outlive it).
 #
 # Usage: vector_catchup.sh <binary> <label>
-# Needs: KAFKA_HOME, kcat; builds the fake_embedder example.
+# Needs: KAFKA_HOME, kcat; the fake_embedder example (built here when cargo is present).
 set -u
 BIN=${1:?binary under test}; LABEL=${2:?label}
 K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
@@ -31,7 +31,12 @@ expect() {
 vectors() { curl -s -m 10 localhost:6092/_vector/$T/stats | grep -o '"total_vectors":[0-9]*' | head -1 | cut -d: -f2; }
 
 echo "=== $LABEL ($BIN)"
-cargo build --release -q -p chronik-embeddings --example fake_embedder || { echo "FAIL: could not build fake_embedder"; exit 1; }
+# Built here when cargo is available; a host without it (an e2e runner given
+# only binaries) uses a prebuilt target/release/examples/fake_embedder.
+if command -v cargo >/dev/null; then
+  cargo build --release -q -p chronik-embeddings --example fake_embedder || { echo "FAIL: could not build fake_embedder"; exit 1; }
+fi
+[ -x target/release/examples/fake_embedder ] || { echo "FAIL: build the embedder: cargo build --release -p chronik-embeddings --example fake_embedder"; exit 1; }
 tests/cluster/stop.sh >/dev/null 2>&1
 . tests/cluster/ports_free.sh # exits when the ports are taken
 rm -rf "$D"; mkdir -p "$D" "$(dirname "$LOG")"

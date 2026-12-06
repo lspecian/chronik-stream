@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`acks=1` no longer runs below `acks=all`.** An `acks=1` produce was
+  answered by a task the WAL commit callback spawned, a hand-off that left
+  a large share of requests waiting ~17 ms (p50 1.4 ms, p90 17 ms). It now
+  waits for its own commit receipt, as `acks=all` already did. Round-trip
+  produce at 256 B on three machines (10 GbE, 1,026 producers): `acks=1`
+  ~155,000 → 253,000–361,000 msg/s (p99 10–14 ms), now above `acks=all`
+  (215,000–262,000) as it should be. `acks=1` answers also carry the
+  partition's log start offset and log append time (they reported -1).
+
+### Changed
+
+- **Follower fetches read the in-memory log tail without copying it under
+  the commit lock.** A tail read cloned every payload while holding the
+  lock each append takes, and the fetch then copied the bytes again; a
+  fetch the tail can serve also refreshed the partition's segment index
+  first (a directory listing and a read of everything appended since).
+  The tail now holds shared records, the fetch copies once, and a tail hit
+  skips the refresh. The fetch buffer, which answered follower fetches for
+  `acks=1`/`acks=all` batches before the tail did, is kept for `acks=0`
+  only (its watermark moves before the WAL write). Pipelined 256 B, three
+  balanced rounds against v2.22.1: `acks=all` median 678,000 vs 667,000
+  msg/s, `acks=1` 914,000 vs 920,000 (this load varies 880,000–1,270,000
+  between runs of one binary); every run landed all 30M records.
+
 ## [2.22.1] - 2026-12-06
 
 ### Fixed

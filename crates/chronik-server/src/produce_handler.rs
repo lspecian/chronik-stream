@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{RwLock, Mutex, oneshot};  // v2.2.10: oneshot for ResponsePipeline
+use tokio::sync::{RwLock, Mutex};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn, trace, instrument};
 use bytes::Bytes;
@@ -594,12 +594,6 @@ pub struct ProduceHandler {
     /// OLD (v2.2.8 - synchronous): 2,197 msg/s @ 51ms p99 (head-of-line blocking)
     /// NEW (v2.2.9 - async pipelined): Expected 300,000+ msg/s @ <5ms p99 (100x+ improvement)
     pipelined_pool: Arc<PipelinedConnectionPool>,
-    /// CRITICAL PERFORMANCE FIX #7 (v2.2.10): Async response pipeline for local acks=1
-    /// Eliminates synchronous WAL fsync blocking via callback-based response delivery
-    /// OLD (v2.2.9 - sync fsync wait): 2,197 msg/s @ 50ms p99 (blocking on group commit)
-    /// NEW (v2.2.10 - async responses): Expected 300,000+ msg/s @ <5ms p99 (150x+ improvement)
-    /// This is the ACTUAL bottleneck - async pipelining (v2.2.9) only helps follower forwarding
-    response_pipeline: Option<Arc<crate::response_pipeline::ResponsePipeline>>,
     /// v2.2.16: Cache for topic searchability to avoid metadata store lookups on every produce
     /// Key: topic name, Value: (is_searchable, last_updated)
     /// TTL: 60 seconds to pick up config changes within reasonable time
@@ -1349,7 +1343,6 @@ impl ProduceHandler {
             leader_epochs: Arc::new(crate::replication::leader_epoch::LeaderEpochStore::new()),
             event_bus: None,  // v2.2.7.2: Initialize as None (set via set_event_bus)
             pipelined_pool: Arc::new(PipelinedConnectionPool::new(10000)),  // v2.2.9: Async pipelined connection pool (capacity increased from 1000 → 10000 to prevent channel blocking)
-            response_pipeline: None,  // v2.2.10: Initialize as None (set via set_response_pipeline) - CRITICAL FIX #7
             searchable_topic_cache: Arc::new(DashMap::new()),  // v2.2.16: Cache for topic searchability
             search_throttle_cache: Arc::new(DashMap::new()),
             vector_topic_cache: Arc::new(DashMap::new()),      // same, for the hot-vector check
@@ -1533,13 +1526,6 @@ impl ProduceHandler {
     pub fn set_event_bus(&mut self, event_bus: Arc<crate::metadata_events::MetadataEventBus>) {
         info!("Setting MetadataEventBus for ProduceHandler - enables < 10ms watermark replication");
         self.event_bus = Some(event_bus);
-    }
-
-    /// Set the response pipeline for async acks=1 responses (v2.2.10)
-    /// CRITICAL PERFORMANCE FIX #7: Eliminates 168x bottleneck by decoupling responses from WAL fsync
-    pub fn set_response_pipeline(&mut self, pipeline: Arc<crate::response_pipeline::ResponsePipeline>) {
-        info!("Setting ResponsePipeline for ProduceHandler - enables async acks=1 responses (150x+ improvement)");
-        self.response_pipeline = Some(pipeline);
     }
 
     /// Raise the in-memory high watermark directly, outside the replication
@@ -2661,21 +2647,6 @@ impl ProduceHandler {
             warn!("WAL manager is None - WAL writes DISABLED! Data will NOT be durable!");
         }
 
-        // v2.2.0: Store serialized WAL data for replication (zero-copy optimization)
-        // The async-response path (acks != 0) used to `return` straight from inside
-        // the WAL block, which silently skipped every post-write side effect below —
-        // most importantly the WAL replication hook, so `acks=1` / `acks=all` never
-        // replicated to followers at all (only `acks=0` did). v2.2.16 papered over
-        // the same early return for indexing by duplicating it into the async branch;
-        // replication and the produced-records metrics stayed stranded behind it.
-        //
-        // Instead of adding a third copy, the async branch now parks its response
-        // here and falls through to the single shared tail, which runs the side
-        // effects exactly once for every path. The tail returns this value before
-        // the `match acks` block, since the ResponsePipeline callback has already
-        // delivered the watermark update and the client response.
-        let mut async_response: Option<ProduceResponsePartition> = None;
-
         // DIAGNOSTIC: Verify wal_manager state at runtime
         debug!("🔍 DIAGNOSTIC: wal_manager present: {}, topic: {}, partition: {}",
               self.wal_manager.is_some(), topic, partition);
@@ -2700,146 +2671,51 @@ impl ProduceHandler {
 
                     match canonical_record.to_wal_payload() {
                         Ok(serialized) => {
-                            // v2.2.10 CRITICAL PERFORMANCE FIX #7: Async response delivery for acks=1
-                            // OLD (v2.2.9): Synchronous WAL fsync blocking → 2,197 msg/s (168x slower)
-                            // NEW (v2.2.10): Async callback-based responses → 300,000+ msg/s (150x+ improvement)
+                            // Enqueue under the partition's append lock, then wait for the fsync
+                            // without it: waiting while holding it would make every request to
+                            // this partition fsync alone, one after another. acks=0 returns from
+                            // the wait at once; acks=1 and acks=all wait for their own commit
+                            // receipt, which the commit worker answers right after the fsync.
                             //
-                            // Architecture:
-                            // - acks=0: Fire-and-forget (no change - already fast)
-                            // - acks=1/all WITH response_pipeline: Register → WAL(acks=0) → Wait for callback
-                            // - acks=1/all WITHOUT response_pipeline: Fallback to synchronous path
+                            // acks=1 used to register in a ResponsePipeline instead (v2.2.10, when
+                            // waiting here meant holding the lock across the fsync) and was answered
+                            // by a task the commit callback spawned. That hand-off left a large
+                            // share of acks=1 requests waiting ~17 ms: round trip at 256 B on three
+                            // machines over 10 GbE, acks=1 measured 155K msg/s (p90 17 ms), below
+                            // acks=all's 249K; on this path it is 276K.
                             let wal_start = Instant::now();
-
-                            // Check if we should use async response delivery
-                            // RP-1.3: `acks == 1` only. `acks=-1` must fall through to the
-                            // `match acks` arm below, which registers with IsrAckTracker and
-                            // waits for follower ACKs before answering the client.
-                            //
-                            // This guard previously read `acks != 0`, which sent acks=-1 down
-                            // the fast path too — so `acks=all` returned on the leader's local
-                            // fsync and the ISR quorum code below was unreachable for nine
-                            // months. Only viable now that #29 makes followers actually receive
-                            // data; before that, waiting here would have hung until timeout on
-                            // every request.
-                            let use_async_responses = self.response_pipeline.is_some() && acks == 1;
-
-                            if use_async_responses {
-                                // ASYNC PATH: Register for callback notification, write with acks=0 (non-blocking)
-                                debug!("🔵 ASYNC_RESPONSE_PATH: topic={} partition={} base_offset={} last_offset={} acks={}",
-                                      topic, partition, base_offset, last_offset, acks);
-
-                                // Create oneshot channel for async response
-                                let (response_tx, response_rx) = oneshot::channel();
-
-                                // Register with ResponsePipeline BEFORE WAL write
-                                // (callback will be triggered after group commit completes)
-                                if let Some(ref pipeline) = self.response_pipeline {
-                                    debug!("🔵 REGISTERING: topic={} partition={} base_offset={} last_offset={}",
-                                          topic, partition, base_offset, last_offset);
-                                    pipeline.register(
-                                        topic.to_string(),
-                                        partition,
-                                        base_offset as i64,
-                                        last_offset as i64,
-                                        response_tx,
-                                    );
-                                }
-
-                                // Write to WAL with acks=0 (fire-and-forget, no blocking!)
-                                // Background group commit will trigger callback when fsync completes
-                                debug!("📝 CALLING WAL (async path): topic={} partition={} base_offset={}", topic, partition, base_offset);
-                                if let Err(e) = wal_mgr.append_canonical_with_acks(
-                                    topic.to_string(),
-                                    partition,
-                                    serialized,
-                                    base_offset as i64,
-                                    last_offset as i64,
-                                    records.len() as i32,
-                                    0  // acks=0 → non-blocking
-                                ).await {
-                                    error!("WAL WRITE FAILED (async path): topic={} partition={} error={}",
-                                           topic, partition, e);
-                                    return Err(Error::Internal(format!("WAL write failed: {}", e)));
-                                }
-                                if let Some(c) = committing.as_mut() {
-                                    c.enqueued = true;
-                                }
-                                // In the queue, so its place in the log is fixed:
-                                // let the next request reserve and enqueue.
-                                drop(append_guard);
-
-                                // Wait for async callback notification (non-blocking on WAL!)
-                                // The response_rx will be signaled when GroupCommitWal completes the batch fsync
-                                match response_rx.await {
-                                    Ok(pipeline_response) => {
-                                        let wal_elapsed = wal_start.elapsed();
-                                        debug!("✅ ASYNC RESPONSE DELIVERED: topic={} partition={} latency={:?}, falling through to shared tail",
-                                               topic, partition, wal_elapsed);
-
-                                        // Park the response and fall through to the shared tail.
-                                        // The tail runs replication + metrics + indexing once for
-                                        // every path, then returns this without touching `match acks`
-                                        // (the ResponsePipeline callback already updated the
-                                        // watermark and unblocked the client).
-                                        //
-                                        // Indexing and the hot-vector enqueue used to be duplicated
-                                        // here (v2.2.16) to dodge the early return; the tail owns
-                                        // them now, so there is exactly one copy.
-                                        async_response = Some(ProduceResponsePartition {
-                                            index: pipeline_response.index,
-                                            error_code: pipeline_response.error_code,
-                                            base_offset: pipeline_response.base_offset,
-                                            log_append_time: pipeline_response.log_append_time,
-                                            log_start_offset: pipeline_response.log_start_offset,
-                                        });
+                            debug!("📝 CALLING WAL (sync path): topic={} partition={} base_offset={} acks={}",
+                                  topic, partition, base_offset, acks);
+                            let commit = match wal_mgr.append_canonical_enqueued(
+                                topic.to_string(),
+                                partition,
+                                serialized,
+                                base_offset as i64,
+                                last_offset as i64,
+                                records.len() as i32,
+                                acks
+                            ).await {
+                                Ok(commit) => {
+                                    if let Some(c) = committing.as_mut() {
+                                        c.enqueued = true;
                                     }
-                                    Err(_) => {
-                                        error!("ASYNC RESPONSE CHANNEL CLOSED: topic={} partition={} base_offset={}",
-                                               topic, partition, base_offset);
-                                        return Err(Error::Internal("Async response channel closed".into()));
-                                    }
+                                    commit
                                 }
-                            } else {
-                                // SYNCHRONOUS PATH: Original blocking behavior (acks=0 or no response_pipeline)
-                                // - acks=0: Already fast (fire-and-forget)
-                                // - acks=1/all: Blocks on fsync (fallback mode)
-                                debug!("📝 CALLING WAL (sync path): topic={} partition={} base_offset={} acks={}",
-                                      topic, partition, base_offset, acks);
-                                // Enqueue under the append lock, then wait for the
-                                // fsync without it. Waiting while holding it would
-                                // make every acks=all request to this partition
-                                // fsync alone, one after another.
-                                let commit = match wal_mgr.append_canonical_enqueued(
-                                    topic.to_string(),
-                                    partition,
-                                    serialized,
-                                    base_offset as i64,
-                                    last_offset as i64,
-                                    records.len() as i32,
-                                    acks
-                                ).await {
-                                    Ok(commit) => {
-                                        if let Some(c) = committing.as_mut() {
-                                            c.enqueued = true;
-                                        }
-                                        commit
-                                    }
-                                    Err(e) => {
-                                        error!("WAL WRITE FAILED (sync path): topic={} partition={} acks={} error={}",
-                                               topic, partition, acks, e);
-                                        return Err(Error::Internal(format!("WAL write failed: {}", e)));
-                                    }
-                                };
-                                drop(append_guard);
-                                if let Err(e) = commit.wait().await {
-                                    error!("WAL WRITE FAILED (sync path, commit): topic={} partition={} acks={} error={}",
+                                Err(e) => {
+                                    error!("WAL WRITE FAILED (sync path): topic={} partition={} acks={} error={}",
                                            topic, partition, acks, e);
                                     return Err(Error::Internal(format!("WAL write failed: {}", e)));
                                 }
-
-                                let wal_elapsed = wal_start.elapsed();
-                                debug!("⏱️  PERF: WAL write (acks={}, sync path): {:?}", acks, wal_elapsed);
+                            };
+                            drop(append_guard);
+                            if let Err(e) = commit.wait().await {
+                                error!("WAL WRITE FAILED (sync path, commit): topic={} partition={} acks={} error={}",
+                                       topic, partition, acks, e);
+                                return Err(Error::Internal(format!("WAL write failed: {}", e)));
                             }
+
+                            let wal_elapsed = wal_start.elapsed();
+                            debug!("⏱️  PERF: WAL write (acks={}, sync path): {:?}", acks, wal_elapsed);
                         }
                         Err(e) => {
                             error!("WAL SERIALIZATION FAILED: topic={} partition={} error={}", topic, partition, e);
@@ -2897,15 +2773,6 @@ impl ProduceHandler {
             self.send_to_hot_vector_batcher(topic, partition, &records);
         }
 
-        // Async-response path (acks != 0 with a ResponsePipeline): the client was
-        // already answered by the pipeline callback, which also advanced the high
-        // watermark. Everything above this point — replication, metrics, indexing —
-        // has now run for it, so return before `match acks` re-registers the same
-        // offset range with the pipeline (a second oneshot that would never fire).
-        if let Some(response) = async_response {
-            return Ok(response);
-        }
-
         // Handle acknowledgment modes
         debug!("🎯 PRODUCE REQUEST: topic={}, partition={}, acks={}, base_offset={}, last_offset={}",
               topic, partition, acks, base_offset, last_offset);
@@ -2938,107 +2805,22 @@ impl ProduceHandler {
                 }
             }
             1 => {
-                // CRITICAL FIX (v2.2.14): Integrate acks=1 with ResponsePipeline for async response delivery
-                //
-                // Problem: Previous implementation returned immediately without waiting for batch commit,
-                // causing clients to timeout because no response was ever sent.
-                //
-                // Solution: Register with ResponsePipeline and await async callback after WAL fsync.
-                // This is NON-BLOCKING (tokio can schedule other tasks while waiting).
-                //
-                // Performance: Eliminates synchronous WAL fsync blocking:
-                // - OLD: Blocked waiting for fsync (50ms) → 2,197 msg/s
-                // - NEW: Await async notification → 300,000+ msg/s (150x improvement!)
+                // The WAL block above waited for this batch's fsync, so it is
+                // durable on the leader: advance the high watermark and answer.
+                let old_watermark = partition_state.high_watermark.load(Ordering::SeqCst) as i64;
+                let new_watermark = (last_offset + 1) as i64;
+                let prev_watermark = partition_state.high_watermark.fetch_max(new_watermark as u64, Ordering::SeqCst) as i64;
 
-                if let Some(ref pipeline) = self.response_pipeline {
-                    debug!(
-                        "🔔 ACKS=1 ASYNC: Registering with ResponsePipeline for {}-{} offsets {}..={}",
-                        topic, partition, base_offset, last_offset
-                    );
+                debug!(
+                    "WATERMARK UPDATE [acks=1]: topic={}, partition={}, old={}, new={}, last_offset={}, actually_updated={}",
+                    topic, partition, old_watermark, new_watermark, last_offset, prev_watermark < new_watermark
+                );
 
-                    // Create oneshot channel for async response delivery
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                self.emit_watermark_event(topic, partition, new_watermark);
 
-                    // Register with ResponsePipeline
-                    // Callback will fire when GroupCommitWal notifies batch committed
-                    pipeline.register(
-                        topic.to_string(),
-                        partition,
-                        base_offset as i64,
-                        last_offset as i64,
-                        tx,
-                    );
-
-                    // Update high watermark for acks=1 (BEFORE awaiting response)
-                    // Use fetch_max to prevent backward progression during retries (idempotent)
-                    let old_watermark = partition_state.high_watermark.load(Ordering::SeqCst) as i64;
-                    let new_watermark = (last_offset + 1) as i64;
-                    let prev_watermark = partition_state.high_watermark.fetch_max(new_watermark as u64, Ordering::SeqCst) as i64;
-
-                    debug!(
-                        "🔥 WATERMARK UPDATE [acks=1]: topic={}, partition={}, old={}, new={}, last_offset={}, actually_updated={}",
-                        topic, partition, old_watermark, new_watermark, last_offset, prev_watermark < new_watermark
-                    );
-
-                    // v2.2.7.2: Emit watermark event for < 10ms replication
-                    self.emit_watermark_event(topic, partition, new_watermark);
-
-                    // v2.7.1: Debounced watermark update (see acks=0 branch above).
-                    if prev_watermark < new_watermark {
-                        self.watermark_flusher.note(topic, partition, new_watermark);
-                    }
-
-                    // CRITICAL: Await async response from ResponsePipeline
-                    // This is NON-BLOCKING - tokio runtime can schedule other tasks
-                    // Response will arrive when GroupCommitWal calls notify_batch_committed()
-                    let pipeline_response = rx.await.map_err(|e| {
-                        Error::Internal(format!(
-                            "ResponsePipeline callback dropped for {}-{} offsets {}..={}: {}",
-                            topic, partition, base_offset, last_offset, e
-                        ))
-                    })?;
-
-                    debug!(
-                        "✅ ACKS=1 ASYNC RESPONSE RECEIVED: {}-{} offsets {}..={} base_offset={}",
-                        topic, partition, base_offset, last_offset, pipeline_response.base_offset
-                    );
-
-                    // Reconstruct response to match normal return pattern (5 fields only)
-                    // This ensures type compatibility with the function signature
-                    return Ok(ProduceResponsePartition {
-                        index: pipeline_response.index,
-                        error_code: pipeline_response.error_code,
-                        base_offset: pipeline_response.base_offset,
-                        log_append_time: pipeline_response.log_append_time,
-                        log_start_offset: pipeline_response.log_start_offset,
-                    });
-                } else {
-                    // FALLBACK: No ResponsePipeline available (shouldn't happen in production)
-                    warn!(
-                        "⚠️  ResponsePipeline not available for {}-{}, falling back to immediate response (not recommended!)",
-                        topic, partition
-                    );
-
-                    // Update high watermark
-                    let old_watermark = partition_state.high_watermark.load(Ordering::SeqCst) as i64;
-                    let new_watermark = (last_offset + 1) as i64;
-                    let prev_watermark = partition_state.high_watermark.fetch_max(new_watermark as u64, Ordering::SeqCst) as i64;
-
-                    debug!(
-                        "🔥 WATERMARK UPDATE [acks=1 fallback]: topic={}, partition={}, old={}, new={}, last_offset={}, actually_updated={}",
-                        topic, partition, old_watermark, new_watermark, last_offset, prev_watermark < new_watermark
-                    );
-
-                    // Emit watermark event
-                    self.emit_watermark_event(topic, partition, new_watermark);
-
-                    // v2.7.1: Debounced watermark update (see acks=0 branch above).
-                    if prev_watermark < new_watermark {
-                        self.watermark_flusher.note(topic, partition, new_watermark);
-                    }
-
-                    // Return immediate response (fallback behavior)
-                    // WARNING: This may return before data is durable!
+                // v2.7.1: Debounced watermark update (see acks=0 branch above).
+                if prev_watermark < new_watermark {
+                    self.watermark_flusher.note(topic, partition, new_watermark);
                 }
             }
             -1 => {
@@ -3178,9 +2960,13 @@ impl ProduceHandler {
         // between the reservation and here. Do not release it explicitly here or
         // it double-frees.
 
-        // Update fetch handler buffer with RAW batch bytes (v1.3.32 CRC FIX)
-        // CRITICAL: Store original wire-format bytes to preserve CRC
-        if let Some(ref fetch_handler) = self.fetch_handler {
+        // Keep the raw batch (re-encoded, CRC intact) in the fetch buffer, only
+        // for acks=0: its watermark moved above before the WAL wrote the batch,
+        // so a fetch may ask for offsets the WAL cannot serve yet. acks=1 and
+        // acks=all moved it after the fsync, when the WAL tail cache already
+        // holds the batch, and buffering them too only copied every batch under
+        // the buffer's one lock for all partitions.
+        if let (0, Some(fetch_handler)) = (acks, self.fetch_handler.as_ref()) {
             let high_watermark = partition_state.high_watermark.load(Ordering::Relaxed) as i64;
             let record_count = records.len() as i32;
 
@@ -4063,7 +3849,6 @@ impl Clone for ProduceHandler {
             leader_epochs: self.leader_epochs.clone(),
             event_bus: self.event_bus.clone(),  // v2.2.7.2
             pipelined_pool: Arc::clone(&self.pipelined_pool),  // v2.2.9: Async pipelined connection pool
-            response_pipeline: self.response_pipeline.clone(),  // v2.2.10: Async response delivery (CRITICAL FIX #7)
             searchable_topic_cache: Arc::clone(&self.searchable_topic_cache),  // v2.2.16: Share cache
             search_throttle_cache: Arc::clone(&self.search_throttle_cache),
             vector_topic_cache: Arc::clone(&self.vector_topic_cache),
@@ -5672,14 +5457,9 @@ pub(crate) mod tests {
         // via the public handle_fetch API in separate integration tests.
     }
 
-    /// Build a ProduceHandler in the exact shape cluster mode uses: a real WAL
-    /// and a ResponsePipeline wired to the GroupCommitWal commit callback.
-    ///
-    /// The ResponsePipeline is the part that matters. `use_async_responses` is
-    /// `response_pipeline.is_some() && acks != 0`, so a handler *without* one takes
-    /// the synchronous path and replicates fine — which is why every pre-existing
-    /// test missed this bug. Only this wiring reproduces the async path.
-    pub(crate) async fn handler_with_pipeline(
+    /// Build a ProduceHandler with a real WAL, as both server modes use: produce
+    /// waits for the group commit's fsync before answering.
+    pub(crate) async fn handler_with_wal(
         temp_dir: &tempfile::TempDir,
         metadata_store: Arc<InMemoryMetadataStore>,
     ) -> ProduceHandler {
@@ -5716,7 +5496,7 @@ pub(crate) mod tests {
             node_id: 1,
             ..ProduceHandlerConfig::default()
         };
-        let mut handler = ProduceHandler::new_with_wal(
+        let handler = ProduceHandler::new_with_wal(
             produce_config,
             object_store,
             metadata_store,
@@ -5728,23 +5508,6 @@ pub(crate) mod tests {
         // No followers: with `metadata_store: None` the manager falls back to
         // replicate_serialized(), which still enqueues. We assert on the queue,
         // not on a socket, so no peer is needed.
-
-        // Mirror builder.rs `setup_response_pipeline`: without the commit callback
-        // the async path's oneshot never resolves.
-        let response_pipeline = Arc::new(crate::response_pipeline::ResponsePipeline::new());
-        let pipeline_for_cb = response_pipeline.clone();
-        let cb_handle = tokio::runtime::Handle::current();
-        let commit_callback: chronik_wal::group_commit::CommitCallback = Arc::new(
-            move |topic: &str, partition: i32, min_offset: i64, max_offset: i64| {
-                let pipeline = pipeline_for_cb.clone();
-                let topic = topic.to_string();
-                cb_handle.spawn(async move {
-                    pipeline.notify_batch_committed(&topic, partition, min_offset, max_offset);
-                });
-            },
-        );
-        wal_manager.group_commit_wal().set_commit_callback(commit_callback);
-        handler.set_response_pipeline(response_pipeline);
 
         handler
     }
@@ -5762,7 +5525,7 @@ pub(crate) mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let metadata_store = Arc::new(InMemoryMetadataStore::new());
-        let mut handler = handler_with_pipeline(&temp_dir, metadata_store.clone()).await;
+        let mut handler = handler_with_wal(&temp_dir, metadata_store.clone()).await;
 
         // Two replicas, and require both (leader + one follower) to acknowledge.
         handler.config.min_insync_replicas = 2;
@@ -5841,7 +5604,7 @@ pub(crate) mod tests {
         use chronik_common::metadata::traits::PartitionAssignment;
 
         let metadata_store = Arc::new(InMemoryMetadataStore::new());
-        let mut handler = handler_with_pipeline(temp_dir, metadata_store.clone()).await;
+        let mut handler = handler_with_wal(temp_dir, metadata_store.clone()).await;
         handler.config.min_insync_replicas = 2;
         let ack_tracker = crate::isr_ack_tracker::IsrAckTracker::new();
         handler.set_isr_ack_tracker(ack_tracker.clone());
@@ -5898,6 +5661,66 @@ pub(crate) mod tests {
                 partitions: vec![ProduceRequestPartition { index: 0, records }],
             }],
         }
+    }
+
+    /// acks=1 waits for its own commit receipt and answers with the standard
+    /// response: its real base offset and the partition's log start.
+    ///
+    /// It used to be answered by a ResponsePipeline task the commit callback
+    /// spawned, which reported `log_start_offset: -1` (and `log_append_time: -1`
+    /// even on LogAppendTime batches) and left many requests waiting ~17 ms for
+    /// that task to run.
+    #[tokio::test]
+    async fn acks_1_answers_from_its_own_commit_with_the_real_offsets() {
+        use chronik_common::metadata::traits::PartitionAssignment;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let metadata_store = Arc::new(InMemoryMetadataStore::new());
+        let handler = handler_with_wal(&temp_dir, metadata_store.clone()).await;
+        let topic_config = TopicConfig {
+            partition_count: 1,
+            ..Default::default()
+        };
+        metadata_store.create_topic("one", topic_config).await.unwrap();
+        metadata_store
+            .assign_partition(PartitionAssignment {
+                topic: "one".to_string(),
+                partition: 0,
+                broker_id: 1,
+                is_leader: true,
+                replicas: vec![1],
+                leader_id: 1,
+                leader_epoch: 0,
+                isr: vec![1],
+            })
+            .await
+            .unwrap();
+
+        for round in 0..3i64 {
+            let request = ProduceRequest {
+                transactional_id: None,
+                acks: 1,
+                timeout_ms: 5000,
+                topics: vec![ProduceRequestTopic {
+                    name: "one".to_string(),
+                    partitions: vec![ProduceRequestPartition {
+                        index: 0,
+                        records: create_simple_record_batch(0, vec!["a", "b"]),
+                    }],
+                }],
+            };
+            let response = tokio::time::timeout(Duration::from_secs(5), handler.handle_produce(request, 1))
+                .await
+                .expect("acks=1 must be answered once its batch is committed")
+                .unwrap();
+            let answer = &response.topics[0].partitions[0];
+            assert_eq!(answer.error_code, 0, "round {round}");
+            assert_eq!(answer.base_offset, round * 2, "round {round}: base offset");
+            assert_eq!(answer.log_start_offset, 0, "round {round}: log start, not -1");
+        }
+
+        let state = handler.partition_states.get(&("one".to_string(), 0)).unwrap();
+        assert_eq!(state.high_watermark.load(Ordering::SeqCst), 6);
     }
 
     /// With the in-sync set already below `min_insync_replicas`, acks=all is
@@ -6172,14 +5995,14 @@ pub(crate) mod tests {
     async fn the_log_start_survives_a_restart() {
         let store = Arc::new(InMemoryMetadataStore::new());
         let before = tempfile::tempdir().unwrap();
-        let handler = handler_with_pipeline(&before, store.clone()).await;
+        let handler = handler_with_wal(&before, store.clone()).await;
         handler.update_high_watermark("t", 0, 100).await.unwrap();
         handler.update_high_watermark("t", 1, 100).await.unwrap();
         assert_eq!(handler.delete_records("t", 0, 60).await, Ok(60));
         assert_eq!(handler.delete_records("t", 1, 70).await, Ok(70));
 
         let after = tempfile::tempdir().unwrap();
-        let restarted = handler_with_pipeline(&after, store).await;
+        let restarted = handler_with_wal(&after, store).await;
         restarted.restore_partition_state("t", 0, 100).await.unwrap();
         restarted.update_high_watermark("t", 1, 100).await.unwrap();
         assert_eq!(restarted.get_log_start_offset("t", 0).await, 60, "restored by WAL recovery");
@@ -6191,7 +6014,7 @@ pub(crate) mod tests {
     async fn delete_records_trims_the_epoch_history() {
         let store = Arc::new(InMemoryMetadataStore::new());
         let tmp = tempfile::tempdir().unwrap();
-        let handler = handler_with_pipeline(&tmp, store).await;
+        let handler = handler_with_wal(&tmp, store).await;
         handler.update_high_watermark("t", 0, 300).await.unwrap();
         for (epoch, start) in [(0, 0), (1, 100), (2, 200)] {
             handler.leader_epochs().observe_append("t", 0, epoch, start);

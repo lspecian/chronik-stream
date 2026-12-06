@@ -23,6 +23,7 @@ fail=0
 pid=
 trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null' EXIT
 
+command -v cargo >/dev/null || { echo "SKIP: cargo not installed (this check builds the operator's tests)"; exit 77; }
 cargo build -q -p chronik-operator --tests 2>/dev/null || { echo "FAIL: operator tests do not build"; exit 1; }
 tests/cluster/stop.sh >/dev/null 2>&1
 . tests/cluster/ports_free.sh # exits when the ports are taken
