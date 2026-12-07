@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
+lz4_flex = { workspace = true }
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 # Core dependencies
 serde = { workspace = true }
 serde_json = { workspace = true }

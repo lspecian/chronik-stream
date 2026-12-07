@@ -1386,6 +1386,7 @@ name = "chronik-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow",
  "axum",
  "chrono",
  "clap",
@@ -1393,6 +1394,7 @@ dependencies = [
  "hdrhistogram",
  "indicatif",
  "lazy_static",
+ "parquet",
  "prometheus",
  "rand 0.8.8",
  "rdkafka",
@@ -1465,6 +1467,7 @@ dependencies = [
  "chrono",
  "dashmap 5.5.3",
  "flate2",
+ "lz4_flex 0.11.7",
  "parking_lot 0.12.5",
  "prometheus",
  "serde",
@@ -1474,6 +1477,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "twox-hash",
  "uuid",
 ]
 
@@ -1668,7 +1672,6 @@ dependencies = [
  "criterion",
  "flate2",
  "hmac 0.12.1",
- "lz4_flex 0.11.7",
  "pbkdf2",
  "proptest",
  "rand 0.8.8",
@@ -1873,7 +1876,6 @@ dependencies = [
  "hmac 0.12.1",
  "instant-distance",
  "libc",
- "lz4_flex 0.11.7",
  "memmap2",
  "opendal",
  "parking_lot 0.12.5",

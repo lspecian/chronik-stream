@@ -122,8 +122,8 @@ impl CompressionHandler {
     /// Compress with LZ4
     fn compress_lz4(data: &[u8]) -> Result<Bytes> {
         debug!("Compressing {} bytes with lz4", data.len());
-        // Note: Kafka uses LZ4 block format, not frame format
-        let compressed = lz4_flex::compress_prepend_size(data);
+        // Kafka carries LZ4 as frames (chronik_common::kafka_lz4)
+        let compressed = chronik_common::kafka_lz4::compress(data);
         debug!("Compressed to {} bytes", compressed.len());
         Ok(Bytes::from(compressed))
     }
@@ -131,8 +131,7 @@ impl CompressionHandler {
     /// Decompress with LZ4
     fn decompress_lz4(data: &[u8]) -> Result<Bytes> {
         debug!("Decompressing {} bytes with lz4", data.len());
-        // Note: Kafka uses LZ4 block format with size prefix
-        let decompressed = lz4_flex::decompress_size_prepended(data)
+        let decompressed = chronik_common::kafka_lz4::decompress(data, false)
             .map_err(|e| Error::Protocol(format!("LZ4 decompression failed: {}", e)))?;
         debug!("Decompressed to {} bytes", decompressed.len());
         Ok(Bytes::from(decompressed))

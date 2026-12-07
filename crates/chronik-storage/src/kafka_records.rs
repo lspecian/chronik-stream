@@ -10,7 +10,6 @@ use flate2::write::GzEncoder;
 use flate2::read::GzDecoder;
 use flate2::Compression;
 use snap::raw::Decoder as SnappyDecoder;
-use lz4_flex::decompress_size_prepended as lz4_decompress;
 
 /// Magic byte for RecordBatch format v2
 const MAGIC_V2: i8 = 2;
@@ -51,6 +50,78 @@ impl CompressionType {
             4 => CompressionType::Zstd,
             _ => CompressionType::None,
         }
+    }
+
+    /// The codec with this Kafka id (attributes bits 0-2).
+    pub fn from_id(id: u8) -> Self {
+        Self::from_attributes(id as u16)
+    }
+}
+
+/// Compress a records section (v2) or nested message set (v0/v1) the way Kafka
+/// clients read it. One codec for every encoder in this crate.
+pub fn compress_payload(compression: CompressionType, data: Vec<u8>) -> Result<Vec<u8>> {
+    match compression {
+        CompressionType::None => Ok(data),
+        CompressionType::Gzip => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&data)
+                .map_err(|e| Error::Internal(format!("Gzip compression failed: {}", e)))?;
+            encoder.finish()
+                .map_err(|e| Error::Internal(format!("Gzip finish failed: {}", e)))
+        }
+        // Raw snappy: Java's SnappyInputStream and librdkafka read it as well as xerial frames.
+        CompressionType::Snappy => snap::raw::Encoder::new().compress_vec(&data)
+            .map_err(|e| Error::Internal(format!("Snappy compression failed: {}", e))),
+        CompressionType::Lz4 => Ok(chronik_common::kafka_lz4::compress(&data)),
+        CompressionType::Zstd => zstd::encode_all(&data[..], 3)
+            .map_err(|e| Error::Internal(format!("Zstd compression failed: {}", e))),
+    }
+}
+
+/// Decompress a records section or nested message set. `lz4_magic_v0`: the
+/// payload is a magic 0 message value (see `chronik_common::kafka_lz4`).
+pub fn decompress_payload(compression: CompressionType, data: Vec<u8>, lz4_magic_v0: bool) -> Result<Vec<u8>> {
+    match compression {
+        CompressionType::None => Ok(data),
+        CompressionType::Gzip => {
+            let mut decompressed = Vec::new();
+            GzDecoder::new(&data[..]).read_to_end(&mut decompressed)
+                .map_err(|e| Error::Internal(format!("Gzip decompression failed: {}", e)))?;
+            Ok(decompressed)
+        }
+        CompressionType::Snappy => decompress_snappy(&data),
+        CompressionType::Lz4 => chronik_common::kafka_lz4::decompress(&data, lz4_magic_v0)
+            .map_err(|e| Error::Internal(format!("LZ4 decompression failed: {}", e))),
+        CompressionType::Zstd => zstd::decode_all(&data[..])
+            .map_err(|e| Error::Internal(format!("Zstd decompression failed: {}", e))),
+    }
+}
+
+/// Snappy as Kafka clients write it: xerial framing (Java) or raw (librdkafka).
+fn decompress_snappy(data: &[u8]) -> Result<Vec<u8>> {
+    const XERIAL_HEADER: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
+    let mut decoder = SnappyDecoder::new();
+    if data.len() > 16 && data.starts_with(XERIAL_HEADER) {
+        // 16-byte header (magic, version, compatible version), then
+        // big-endian length-prefixed raw snappy blocks.
+        let mut pos = 16;
+        let mut output = Vec::with_capacity(data.len() * 3);
+        while pos + 4 <= data.len() {
+            let block_size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            pos += 4;
+            if block_size == 0 || pos + block_size > data.len() {
+                return Err(Error::Internal(format!("Invalid Xerial block size: {}", block_size)));
+            }
+            let block = decoder.decompress_vec(&data[pos..pos + block_size])
+                .map_err(|e| Error::Internal(format!("Xerial block decompression failed: {}", e)))?;
+            output.extend_from_slice(&block);
+            pos += block_size;
+        }
+        Ok(output)
+    } else {
+        decoder.decompress_vec(data)
+            .map_err(|e| Error::Internal(format!("Snappy decompression failed: {}", e)))
     }
 }
 
@@ -240,30 +311,7 @@ impl KafkaRecordBatch {
         
         // Apply compression if needed
         let compression = CompressionType::from_attributes(self.header.attributes);
-        match compression {
-            CompressionType::None => Ok(buf),
-            CompressionType::Gzip => {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(&buf)
-                    .map_err(|e| Error::Internal(format!("Gzip compression failed: {}", e)))?;
-                encoder.finish()
-                    .map_err(|e| Error::Internal(format!("Gzip finish failed: {}", e)))
-            }
-            CompressionType::Snappy => {
-                let mut encoder = snap::raw::Encoder::new();
-                encoder.compress_vec(&buf)
-                    .map_err(|e| Error::Internal(format!("Snappy compression failed: {}", e)))
-            }
-            CompressionType::Lz4 => {
-                // Kafka uses LZ4 block format with size prefix
-                Ok(lz4_flex::compress_prepend_size(&buf))
-            }
-            CompressionType::Zstd => {
-                // Use actual zstd compression
-                zstd::encode_all(&buf[..], 3) // compression level 3
-                    .map_err(|e| Error::Internal(format!("Zstd compression failed: {}", e)))
-            }
-        }
+        compress_payload(compression, buf)
     }
     
     /// Encode a single record
@@ -465,68 +513,7 @@ impl KafkaRecordBatch {
                   compressed_buf.len(), compression);
 
         // Decompress if needed
-        let records_data = match compression {
-            CompressionType::None => compressed_buf,
-            CompressionType::Gzip => {
-                let mut decoder = GzDecoder::new(&compressed_buf[..]);
-                let mut decompressed = Vec::new();
-                decoder.read_to_end(&mut decompressed)
-                    .map_err(|e| Error::Internal(format!("Gzip decompression failed: {}", e)))?;
-                decompressed
-            }
-            CompressionType::Snappy => {
-                // Fast path: Try Xerial format first (most common for Kafka producers)
-                const XERIAL_HEADER: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
-                if compressed_buf.len() > 16 && compressed_buf.starts_with(XERIAL_HEADER) {
-                    // Xerial Snappy - optimized decompression
-                    let mut pos = 16;
-
-                    // Pre-allocate output buffer (estimate 3x compression ratio)
-                    let mut output = Vec::with_capacity(compressed_buf.len() * 3);
-
-                    // Reuse single decoder for all blocks
-                    let mut decoder = SnappyDecoder::new();
-
-                    while pos + 4 <= compressed_buf.len() {
-                        let block_size = u32::from_be_bytes([
-                            compressed_buf[pos],
-                            compressed_buf[pos + 1],
-                            compressed_buf[pos + 2],
-                            compressed_buf[pos + 3],
-                        ]) as usize;
-                        pos += 4;
-
-                        if block_size == 0 || pos + block_size > compressed_buf.len() {
-                            return Err(Error::Internal(format!("Invalid Xerial block size: {}", block_size)));
-                        }
-
-                        let block_data = &compressed_buf[pos..pos + block_size];
-                        let decompressed_block = decoder.decompress_vec(block_data)
-                            .map_err(|e| Error::Internal(format!("Xerial block decompression failed: {}", e)))?;
-
-                        output.extend_from_slice(&decompressed_block);
-                        pos += block_size;
-                    }
-
-                    output
-                } else {
-                    // Fallback: Try raw Snappy
-                    let mut decoder = SnappyDecoder::new();
-                    decoder.decompress_vec(&compressed_buf)
-                        .map_err(|e| Error::Internal(format!("Snappy decompression failed: {}", e)))?
-                }
-            }
-            CompressionType::Lz4 => {
-                // Kafka uses LZ4 block format with size prefix
-                lz4_decompress(&compressed_buf)
-                    .map_err(|e| Error::Internal(format!("LZ4 decompression failed: {}", e)))?
-            }
-            CompressionType::Zstd => {
-                // Use actual zstd decompression
-                zstd::decode_all(&compressed_buf[..])
-                    .map_err(|e| Error::Internal(format!("Zstd decompression failed: {}", e)))?
-            }
-        };
+        let records_data = decompress_payload(compression, compressed_buf, false)?;
 
         // Decode records
         let records = Self::decode_records(&records_data, records_count)?;
@@ -628,66 +615,7 @@ impl KafkaRecordBatch {
             // In v0/v1, when a message has compression, its value is a nested compressed MessageSet
             if compression != CompressionType::None && !value_bytes.is_empty() {
                 // Decompress the value (optimized path - removed excessive logging)
-                let decompressed = match compression {
-                    CompressionType::Gzip => {
-                        let mut decoder = GzDecoder::new(&value_bytes[..]);
-                        let mut decompressed = Vec::new();
-                        decoder.read_to_end(&mut decompressed)
-                            .map_err(|e| Error::Internal(format!("Legacy Gzip decompression failed: {}", e)))?;
-                        decompressed
-                    }
-                    CompressionType::Snappy => {
-                        // Fast path: Try Xerial format first (most common for Kafka producers)
-                        const XERIAL_HEADER: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
-                        if value_bytes.len() > 16 && value_bytes.starts_with(XERIAL_HEADER) {
-                            // Xerial Snappy - optimized decompression
-                            let mut pos = 16;
-
-                            // Pre-allocate output buffer (estimate 3x compression ratio)
-                            let mut output = Vec::with_capacity(value_bytes.len() * 3);
-
-                            // Reuse single decoder for all blocks
-                            let mut decoder = SnappyDecoder::new();
-
-                            while pos + 4 <= value_bytes.len() {
-                                let block_size = u32::from_be_bytes([
-                                    value_bytes[pos],
-                                    value_bytes[pos + 1],
-                                    value_bytes[pos + 2],
-                                    value_bytes[pos + 3],
-                                ]) as usize;
-                                pos += 4;
-
-                                if block_size == 0 || pos + block_size > value_bytes.len() {
-                                    return Err(Error::Internal(format!("Invalid Xerial block size: {}", block_size)));
-                                }
-
-                                let block_data = &value_bytes[pos..pos + block_size];
-                                let decompressed_block = decoder.decompress_vec(block_data)
-                                    .map_err(|e| Error::Internal(format!("Xerial block decompression failed: {}", e)))?;
-
-                                output.extend_from_slice(&decompressed_block);
-                                pos += block_size;
-                            }
-
-                            output
-                        } else {
-                            // Fallback: Try raw Snappy
-                            let mut decoder = SnappyDecoder::new();
-                            decoder.decompress_vec(&value_bytes)
-                                .map_err(|e| Error::Internal(format!("Legacy Snappy decompression failed: {}", e)))?
-                        }
-                    }
-                    CompressionType::Lz4 => {
-                        lz4_decompress(&value_bytes)
-                            .map_err(|e| Error::Internal(format!("Legacy LZ4 decompression failed: {}", e)))?
-                    }
-                    CompressionType::Zstd => {
-                        zstd::decode_all(&value_bytes[..])
-                            .map_err(|e| Error::Internal(format!("Legacy Zstd decompression failed: {}", e)))?
-                    }
-                    _ => value_bytes.clone(),
-                };
+                let decompressed = decompress_payload(compression, value_bytes.clone(), magic == MAGIC_V0)?;
 
                 // Recursively parse the decompressed MessageSet
                 let (nested_batch, _) = Self::decode_legacy_message_set(&decompressed)?;

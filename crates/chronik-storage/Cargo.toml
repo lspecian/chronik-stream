@@ -36,7 +36,6 @@ flate2 = { workspace = true }
 zstd = "0.13"
 tar = "0.4"
 snap = { workspace = true }
-lz4_flex = { workspace = true }
 
 # Checksum
 crc32fast = { workspace = true }

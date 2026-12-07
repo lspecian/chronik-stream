@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **LZ4 batches from librdkafka clients are accepted.** Kafka carries LZ4
+  in the LZ4 frame format; Chronik read it as the size-prefixed block
+  format, so every LZ4 batch from librdkafka (confluent-kafka, kcat,
+  rdkafka; record batches and the old magic 0/1 message sets) was refused
+  as corrupt ("LZ4 decompression failed: the offset to copy is not
+  contained in the decompressed buffer"): the producer retried until its
+  delivery timeout and nothing was written. Batches Chronik compresses
+  itself are now frames as well, and the zstd codec Chronik used when
+  re-encoding a batch without its original bytes wrote zlib (snappy and
+  LZ4 were refused there); one codec (`kafka_records::compress_payload`)
+  now serves every encoder. Test: `tests/cluster/e2e/compression_codecs.sh`
+  (every codec from the Java client and librdkafka, read back by both).
 - **`match` honours `operator` and `minimum_should_match`.** Only the
   query text was read, so every `match` ran as OR: `{"match": {"Body":
   {"query": "failed order", "operator": "and"}}}` counted records holding
