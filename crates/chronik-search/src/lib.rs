@@ -16,6 +16,7 @@ pub mod prefilter;
 pub mod legacy_index;
 pub mod topic_aggs;
 pub mod result_cache;
+pub mod term_patterns;
 
 pub use api::SearchApi;
 

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`match` honours `operator` and `minimum_should_match`.** Only the
+  query text was read, so every `match` ran as OR: `{"match": {"Body":
+  {"query": "failed order", "operator": "and"}}}` counted records holding
+  either word (800 instead of 600 in the test). `minimum_should_match`
+  takes a count, a negative count, or a percentage, as in Elasticsearch.
+- **`x.keyword` is the exact value.** A `term` on a JSON string matches
+  every value holding its words (`frontend` also finds `frontend-proxy`);
+  `term`/`match` on `ServiceName.keyword` now matches only the exact,
+  case-sensitive value, from the JSON field's raw column. `term` also takes
+  Elasticsearch's long form `{"field": {"value": v}}`.
+
+### Added
+
+- **`match_phrase`, `prefix`, `wildcard` and `regexp` queries**, on JSON
+  fields and on the record's text, from the hot index and from archives
+  (no reindex: archives already hold positions). They were refused. A
+  phrase takes `slop`; a stop word inside a phrase is a gap any word fills.
+  Patterns match indexed terms, which are lowercased and stemmed (`charg.*`
+  finds "charge" and "charging"; `*tion` does not find "connection",
+  indexed as `connect`); `case_insensitive` is accepted. Test:
+  `tests/cluster/e2e/search_query_dsl.sh`.
+
 ## [2.22.2] - 2026-12-06
 
 ### Fixed

@@ -160,6 +160,18 @@ fn default_number_of_fragments() -> usize {
 #[serde(rename_all = "snake_case")]
 pub enum QueryDsl {
     Match(MatchQuery),
+    /// `{"field": "words"}` or `{"field": {"query": "words", "slop": n}}`:
+    /// the analyzed words at consecutive positions (up to `slop` apart).
+    MatchPhrase(MatchQuery),
+    /// `{"field": "pre"}` or `{"field": {"value": "pre"}}`: an indexed term
+    /// starting with `pre` (not analyzed; see `term_patterns`).
+    Prefix(MatchQuery),
+    /// `{"field": "c?n*"}`: an indexed term matching the pattern, `*` any
+    /// run of characters and `?` one.
+    Wildcard(MatchQuery),
+    /// `{"field": "conn.*"}`: an indexed term the whole of which matches the
+    /// regular expression.
+    Regexp(MatchQuery),
     Term(TermQueryDsl),
     Range(RangeQueryDsl),
     Bool(BoolQuery),

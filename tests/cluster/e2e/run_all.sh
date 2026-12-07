@@ -78,6 +78,8 @@ run wal_write_failure_acks1 env ACKS=1 "$E2E/wal_write_failure.sh" "$BIN" "$LABE
 run hot_buffer_limit "$E2E/hot_buffer_limit.sh" "$BIN" "$LABEL"
 run search_coverage "$E2E/search_coverage.sh" "$BIN" "$LABEL"
 run search_aggregations "$E2E/search_aggregations.sh" "$BIN" "$LABEL"
+run search_sort "$E2E/search_sort.sh" "$BIN" "$LABEL"
+run search_query_dsl "$E2E/search_query_dsl.sh" "$BIN" "$LABEL"
 run reindex "$E2E/reindex.sh" "$BIN" "$FORMAT_OLD_BIN" "$LABEL"
 run archive_damage "$E2E/archive_damage.sh" "$BIN" "$LABEL"
 run search_coverage_metric "$E2E/search_coverage_metric.sh" "$BIN" "$LABEL"

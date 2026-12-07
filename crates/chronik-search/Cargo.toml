@@ -17,6 +17,8 @@ tower-http = { workspace = true }
 
 # Search
 tantivy = { workspace = true }
+# Term automata for pattern queries (the version tantivy uses)
+tantivy-fst = "0.5"
 
 # Serialization
 serde = { workspace = true }

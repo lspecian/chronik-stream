@@ -74,7 +74,10 @@ fn extract_simple_query_text(dsl: &QueryDsl) -> Option<String> {
                 .field_value
                 .keys()
                 .next()
-                .is_some_and(|f| matches!(f.as_str(), "value" | "_value" | "_all")) =>
+                .is_some_and(|f| matches!(f.as_str(), "value" | "_value" | "_all"))
+                // The simple path matches any word: an AND or
+                // minimum_should_match query goes structured.
+                && m.field_value.values().next().is_some_and(MatchOptions::is_any_word) =>
         {
             m.field_value.values().next().and_then(|v| match v {
                 serde_json::Value::String(s) => Some(s.clone()),
@@ -2145,8 +2148,29 @@ fn json_match_query(
     json: tantivy::schema::Field,
     path: &str,
     value: &serde_json::Value,
+    required: Required,
 ) -> Result<Box<dyn TantivyQuery>> {
     with_query_index(schema, index, |idx| {
+        if let serde_json::Value::String(s) = value {
+            let mut text_terms = json_text_terms(idx, json, path, s)?;
+            if text_terms.is_empty() {
+                debug!("Query '{}' on {} has only stop words, matching all", s, path);
+                return Ok(Box::new(AllQuery) as Box<dyn TantivyQuery>);
+            }
+            text_terms.sort();
+            text_terms.dedup();
+            return Ok(required.combine(
+                text_terms
+                    .into_iter()
+                    .map(|t| {
+                        Box::new(TermQuery::new(t, tantivy::schema::IndexRecordOption::WithFreqs))
+                            as Box<dyn TantivyQuery>
+                    })
+                    .collect(),
+            ));
+        }
+        // A number or boolean is one value: its typed term, or the same
+        // characters held as a string.
         let mut terms = Vec::new();
         let text = match value {
             serde_json::Value::Number(n) => {
@@ -2227,6 +2251,274 @@ fn legacy_term_query(
     })
 }
 
+/// How many of a `match` query's words a document must hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Required {
+    /// Any one (`"operator": "or"`, the default).
+    Any,
+    /// Every one (`"operator": "and"`).
+    All,
+    /// `minimum_should_match` as a count; negative = all but that many.
+    Count(i64),
+    /// `minimum_should_match` as a percentage of the words, rounded down;
+    /// negative = all but that share.
+    Percent(i64),
+}
+
+impl Required {
+    /// How many of `n` clauses must match: at least one, at most all.
+    fn of(self, n: usize) -> usize {
+        let n_i = n as i64;
+        let k = match self {
+            Required::Any => 1,
+            Required::All => n_i,
+            Required::Count(c) if c >= 0 => c,
+            Required::Count(c) => n_i + c,
+            Required::Percent(p) if p >= 0 => n_i * p / 100,
+            Required::Percent(p) => n_i - n_i * (-p) / 100,
+        };
+        k.clamp(1, n_i.max(1)) as usize
+    }
+
+    /// The clauses combined so that `self.of(len)` of them must match.
+    fn combine(self, mut clauses: Vec<Box<dyn TantivyQuery>>) -> Box<dyn TantivyQuery> {
+        if clauses.len() == 1 {
+            return clauses.pop().expect("one clause");
+        }
+        let k = self.of(clauses.len());
+        if k >= clauses.len() {
+            return Box::new(BooleanQuery::new(clauses.into_iter().map(|q| (Occur::Must, q)).collect()));
+        }
+        let should = clauses.into_iter().map(|q| (Occur::Should, q)).collect();
+        if k <= 1 {
+            Box::new(BooleanQuery::new(should))
+        } else {
+            Box::new(BooleanQuery::with_minimum_required_clauses(should, k))
+        }
+    }
+
+    /// `minimum_should_match`: `2`, `"2"`, `"-1"`, `"75%"`, `"-25%"`.
+    /// Elasticsearch's combinations (`"3<90%"`) are refused.
+    fn parse_minimum(value: &serde_json::Value) -> Result<Self> {
+        let bad = || {
+            Error::InvalidInput(format!(
+                "minimum_should_match must be an integer or a percentage, got {}",
+                value
+            ))
+        };
+        match value {
+            serde_json::Value::Number(n) => n.as_i64().map(Required::Count).ok_or_else(bad),
+            serde_json::Value::String(s) => {
+                let s = s.trim();
+                match s.strip_suffix('%') {
+                    Some(p) => p.trim().parse().map(Required::Percent).map_err(|_| bad()),
+                    None => s.parse().map(Required::Count).map_err(|_| bad()),
+                }
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// A `match` clause's value: the text, and how many of its words must match.
+struct MatchOptions<'a> {
+    query: &'a serde_json::Value,
+    required: Required,
+}
+
+impl<'a> MatchOptions<'a> {
+    fn parse(raw: &'a serde_json::Value) -> Result<Self> {
+        let serde_json::Value::Object(o) = raw else {
+            return Ok(Self { query: raw, required: Required::Any });
+        };
+        let query = o
+            .get("query")
+            .ok_or_else(|| Error::InvalidInput("match needs a query".to_string()))?;
+        let and = match o.get("operator") {
+            None => false,
+            Some(serde_json::Value::String(op)) if op.eq_ignore_ascii_case("and") => true,
+            Some(serde_json::Value::String(op)) if op.eq_ignore_ascii_case("or") => false,
+            Some(other) => {
+                return Err(Error::InvalidInput(format!("match operator must be \"and\" or \"or\", got {}", other)))
+            }
+        };
+        let required = if and {
+            Required::All
+        } else {
+            match o.get("minimum_should_match") {
+                Some(m) => Required::parse_minimum(m)?,
+                None => Required::Any,
+            }
+        };
+        Ok(Self { query, required })
+    }
+
+    /// Whether this is a plain any-word match, which the hot index's simple
+    /// text path can answer.
+    fn is_any_word(raw: &serde_json::Value) -> bool {
+        MatchOptions::parse(raw).is_ok_and(|o| o.required == Required::Any)
+    }
+}
+
+/// `term`/`match` on `x.keyword`: documents whose JSON value at `x` is exactly
+/// the given string (case and every character), as on an Elasticsearch
+/// keyword field. `None` when the field is not of that form or not a JSON path
+/// here; the caller then treats the name as usual.
+///
+/// The value's analyzed tokens narrow the documents through the inverted
+/// index; the JSON field's raw column decides exactness (a `term` on the
+/// analyzed field alone also matched `frontend-proxy` for `frontend`).
+fn keyword_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    field_name: &str,
+    value: &serde_json::Value,
+) -> Result<Option<Box<dyn TantivyQuery>>> {
+    let Some(base) = field_name.strip_suffix(".keyword") else {
+        return Ok(None);
+    };
+    let FieldTarget::JsonPath(json, path) = resolve_target(schema, base)? else {
+        return Ok(None);
+    };
+    let serde_json::Value::String(s) = value else {
+        // Numbers and booleans are typed terms: already exact.
+        return json_term_query(schema, index, json, &path, value).map(Some);
+    };
+    if !schema.get_field_entry(json).field_type().is_fast() {
+        return Err(Error::InvalidInput(format!(
+            "Exact matches on JSON fields ({}) need an index written with JSON columns",
+            path
+        )));
+    }
+    let mut exact = Term::from_field_json_path(json, &path, true);
+    exact.append_type_and_str(s);
+    let exact: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(
+        std::ops::Bound::Included(exact.clone()),
+        std::ops::Bound::Included(exact),
+    ));
+    let tokens = with_query_index(schema, index, |idx| json_text_terms(idx, json, &path, s))?;
+    if tokens.is_empty() {
+        return Ok(Some(exact));
+    }
+    let mut clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = tokens
+        .into_iter()
+        .map(|t| {
+            (Occur::Must, Box::new(TermQuery::new(t, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>)
+        })
+        .collect();
+    clauses.push((Occur::Must, exact));
+    Ok(Some(Box::new(tantivy::query::ConstScoreQuery::new(Box::new(BooleanQuery::new(clauses)), 1.0))))
+}
+
+/// Analyzed tokens of `text` with their positions (stop words leave gaps).
+fn analyzed_tokens_with_positions(
+    index: &tantivy::Index,
+    field: tantivy::schema::Field,
+    text: &str,
+) -> Result<Vec<(usize, String)>> {
+    let mut analyzer = index
+        .tokenizer_for_field(field)
+        .map_err(|e| Error::Internal(format!("tokenizer for field: {}", e)))?;
+    let mut stream = analyzer.token_stream(text);
+    let mut tokens = Vec::new();
+    while let Some(token) = stream.next() {
+        tokens.push((token.position, token.text.clone()));
+    }
+    Ok(tokens)
+}
+
+/// `match_phrase`: the analyzed words of `text` in order, at their relative
+/// positions, at most `slop` moves apart. A stop word in the phrase is a gap
+/// any word fills (stop words are not indexed). Only stop words: matches all,
+/// like `match`.
+fn phrase_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    field_name: &str,
+    text: &str,
+    slop: u32,
+) -> Result<Box<dyn TantivyQuery>> {
+    if field_name == "_all" {
+        return Err(Error::InvalidInput("match_phrase needs a field, not _all".to_string()));
+    }
+    let (field, json_path) = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("match_phrase needs a text field, {} is not", field_name)));
+            }
+            (f, None)
+        }
+        FieldTarget::JsonPath(json, path) => (json, Some(path)),
+    };
+    let tokens = with_query_index(schema, index, |idx| analyzed_tokens_with_positions(idx, field, text))?;
+    let Some(first) = tokens.first().map(|(p, _)| *p) else {
+        return Ok(Box::new(AllQuery));
+    };
+    let mut terms: Vec<(usize, Term)> = tokens
+        .into_iter()
+        .map(|(pos, tok)| {
+            let term = match &json_path {
+                Some(path) => {
+                    let mut t = Term::from_field_json_path(field, path, true);
+                    t.append_type_and_str(&tok);
+                    t
+                }
+                None => Term::from_field_text(field, &tok),
+            };
+            (pos - first, term)
+        })
+        .collect();
+    if terms.len() == 1 {
+        let (_, term) = terms.pop().expect("one term");
+        return Ok(Box::new(TermQuery::new(term, tantivy::schema::IndexRecordOption::WithFreqs)));
+    }
+    Ok(Box::new(tantivy::query::PhraseQuery::new_with_offset_and_slop(terms, slop)))
+}
+
+/// A `prefix`/`wildcard`/`regexp` clause: field, pattern text, and whether it
+/// is case-insensitive. Short form `{"f": "x"}`, long form
+/// `{"f": {"<key>": "x", "case_insensitive": true}}` (`value` is accepted for
+/// every kind).
+fn pattern_clause(q: &crate::api::MatchQuery, kind: &str, key: &str) -> Result<(String, String, bool)> {
+    let (field, raw) = q
+        .field_value
+        .iter()
+        .next()
+        .ok_or_else(|| Error::InvalidInput(format!("{} must specify a field", kind)))?;
+    let (value, ci) = match raw {
+        serde_json::Value::String(s) => (s.clone(), false),
+        serde_json::Value::Object(o) => {
+            let v = o
+                .get(key)
+                .or_else(|| o.get("value"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::InvalidInput(format!("{} needs a string {}", kind, key)))?;
+            let ci = o.get("case_insensitive").and_then(|c| c.as_bool()).unwrap_or(false);
+            (v.to_string(), ci)
+        }
+        other => return Err(Error::InvalidInput(format!("{} value must be a string, got {}", kind, other))),
+    };
+    Ok((field.clone(), value, ci))
+}
+
+/// A term-pattern query on `field_name` (see `term_patterns`).
+fn pattern_query(
+    schema: &tantivy::schema::Schema,
+    field_name: &str,
+    pattern: &str,
+) -> Result<Box<dyn TantivyQuery>> {
+    use crate::term_patterns::TermPatternQuery;
+    Ok(match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("Pattern queries need a text field, {} is not", field_name)));
+            }
+            Box::new(TermPatternQuery::on_field(f, pattern)?)
+        }
+        FieldTarget::JsonPath(json, path) => Box::new(TermPatternQuery::on_json_path(json, &path, pattern)?),
+    })
+}
+
 /// Build Tantivy query from Elasticsearch query DSL.
 ///
 /// Exposed crate-wide so the hot text index can build structured queries
@@ -2242,15 +2534,19 @@ pub(crate) fn build_tantivy_query(
 
         QueryDsl::Match(match_query) => {
             // Get the field and value from the match query
-            let (field_name, value) = match_query.field_value.iter().next()
+            let (field_name, raw) = match_query.field_value.iter().next()
                 .ok_or_else(|| Error::InvalidInput("Match query must specify a field".to_string()))?;
-            // Long form `{"field": {"query": "text", ...}}` means the same as
-            // `{"field": "text"}`; without this the object's JSON text was
-            // searched for literally.
-            let value = match value {
-                serde_json::Value::Object(o) => o.get("query").unwrap_or(value),
-                _ => value,
-            };
+            // Long form `{"field": {"query": "text", "operator": "and", ...}}`.
+            // Up to v2.22.2 only `query` was read: `operator` and
+            // `minimum_should_match` were ignored, so every match ran as OR
+            // and an AND search counted documents holding any one word.
+            let options = MatchOptions::parse(raw)?;
+            let value = options.query;
+
+            // `x.keyword` is the exact value, as on an Elasticsearch keyword field.
+            if let Some(exact) = keyword_query(schema, index, field_name, value)? {
+                return Ok(exact);
+            }
 
             // Handle _all meta-field: search across all TEXT and JSON fields
             let fields = if field_name == "_all" {
@@ -2270,7 +2566,7 @@ pub(crate) fn build_tantivy_query(
                 match resolve_target(schema, field_name)? {
                     FieldTarget::Schema(field) | FieldTarget::LegacyFullText(field) => vec![field],
                     FieldTarget::JsonPath(json, path) => {
-                        return json_match_query(schema, index, json, &path, value);
+                        return json_match_query(schema, index, json, &path, value, options.required);
                     }
                 }
             };
@@ -2313,30 +2609,84 @@ pub(crate) fn build_tantivy_query(
                 query_parser.parse_query(&query_text)
                     .map_err(|e| Error::InvalidInput(format!("Invalid query: {}", e)))?
             } else {
-                // Create per-word sub-queries and OR them together,
-                // skipping words that are stop words
-                let mut sub_queries: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
+                // One sub-query per word, skipping stop words, combined as
+                // the operator / minimum_should_match asks.
+                let mut sub_queries: Vec<Box<dyn TantivyQuery>> = Vec::new();
                 for word in &words {
                     if chronik_storage::text_analysis::has_tokens(word) {
                         if let Ok(sub_q) = query_parser.parse_query(word) {
-                            sub_queries.push((Occur::Should, sub_q));
+                            sub_queries.push(sub_q);
                         }
                     }
                 }
                 if sub_queries.is_empty() {
                     Box::new(AllQuery)
                 } else {
-                    Box::new(BooleanQuery::new(sub_queries))
+                    options.required.combine(sub_queries)
                 }
             };
 
             Ok(query)
         },
+
+        QueryDsl::MatchPhrase(phrase) => {
+            let (field_name, raw) = phrase.field_value.iter().next()
+                .ok_or_else(|| Error::InvalidInput("match_phrase must specify a field".to_string()))?;
+            let (text, slop) = match raw {
+                serde_json::Value::Object(o) => {
+                    let text = o.get("query").ok_or_else(|| {
+                        Error::InvalidInput("match_phrase needs a query".to_string())
+                    })?;
+                    let slop = match o.get("slop") {
+                        None => 0,
+                        Some(s) => s.as_u64().and_then(|s| u32::try_from(s).ok()).ok_or_else(|| {
+                            Error::InvalidInput(format!("match_phrase slop must be a non-negative integer, got {}", s))
+                        })?,
+                    };
+                    (text, slop)
+                }
+                other => (other, 0),
+            };
+            let text = match text {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => text.to_string(),
+                other => return Err(Error::InvalidInput(format!("match_phrase query must be text, got {}", other))),
+            };
+            phrase_query(schema, index, field_name, &text, slop)
+        }
+
+        QueryDsl::Prefix(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "prefix", "value")?;
+            let value = if case_insensitive { value.to_lowercase() } else { value };
+            pattern_query(schema, &field_name, &crate::term_patterns::prefix_regex(&value))
+        }
+
+        QueryDsl::Wildcard(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "wildcard", "wildcard")?;
+            let value = if case_insensitive { value.to_lowercase() } else { value };
+            pattern_query(schema, &field_name, &crate::term_patterns::wildcard_regex(&value))
+        }
+
+        QueryDsl::Regexp(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "regexp", "value")?;
+            let pattern = if case_insensitive { format!("(?i){}", value) } else { value };
+            pattern_query(schema, &field_name, &pattern)
+        }
         
         QueryDsl::Term(term_query) => {
             let (field_name, value) = term_query.field_value.iter().next()
                 .ok_or_else(|| Error::InvalidInput("Term query must specify a field".to_string()))?;
-            
+            // Elasticsearch's long form `{"field": {"value": v}}`.
+            let value = match value {
+                serde_json::Value::Object(o) => o.get("value").ok_or_else(|| {
+                    Error::InvalidInput("Term query needs a value".to_string())
+                })?,
+                v => v,
+            };
+            if let Some(exact) = keyword_query(schema, index, field_name, value)? {
+                return Ok(exact);
+            }
+
             let field = match resolve_target(schema, field_name)? {
                 FieldTarget::Schema(field) => field,
                 // A JSON string field is analyzed text, so an exact term is
@@ -3309,6 +3659,181 @@ mod json_field_tests {
         assert_eq!(extract_simple_query_text(&q), None);
         let q: QueryDsl = serde_json::from_value(serde_json::json!({"match": {"value": "x"}})).unwrap();
         assert_eq!(extract_simple_query_text(&q), Some("x".to_string()));
+    }
+}
+
+/// `match` operators, `match_phrase`, exact keyword values and term patterns,
+/// on log-shaped records (the shapes SearchBench's queries use).
+#[cfg(test)]
+mod query_dsl_tests {
+    use super::*;
+    use tantivy::schema::{Schema, INDEXED, STORED, TEXT};
+
+    const DOCS: &[&str] = &[
+        r#"{"Body":"failed to place order","ServiceName":"frontend"}"#,
+        r#"{"Body":"failed order lookup","ServiceName":"frontend-proxy"}"#,
+        r#"{"Body":"charge card failed cache","ServiceName":"payment"}"#,
+        r#"{"Body":"place the order failed","ServiceName":"checkout"}"#,
+        r#"{"Body":"connection refused","ServiceName":"Frontend"}"#,
+        "failed to place order now",
+    ];
+
+    fn index(legacy: bool) -> tantivy::Index {
+        let mut b = Schema::builder();
+        let value = b.add_text_field("value", TEXT | STORED);
+        let offset = b.add_i64_field("offset", INDEXED | STORED);
+        let json = (!legacy).then(|| {
+            b.add_json_field(
+                chronik_storage::json_index::JSON_FIELD,
+                chronik_storage::json_index::json_field_options(),
+            )
+        });
+        let index = tantivy::Index::create_in_ram(b.build());
+        chronik_storage::register_analyzer(&index);
+        let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
+        for (i, raw) in DOCS.iter().enumerate() {
+            let mut doc = tantivy::TantivyDocument::default();
+            doc.add_text(value, raw);
+            doc.add_i64(offset, i as i64);
+            if let (Some(json), Some(obj)) =
+                (json, chronik_storage::json_index::json_object(str::as_bytes(raw)))
+            {
+                doc.add_object(json, obj.into_iter().map(|(k, v)| (k, v.into())).collect());
+            }
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        index
+    }
+
+    fn build(index: &tantivy::Index, dsl: serde_json::Value) -> Result<Box<dyn TantivyQuery>> {
+        let dsl: QueryDsl = serde_json::from_value(dsl).unwrap();
+        build_tantivy_query(&dsl, &index.schema(), Some(index))
+    }
+
+    fn hits(index: &tantivy::Index, dsl: serde_json::Value) -> Vec<i64> {
+        let query = build(index, dsl).unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let offset = index.schema().get_field("offset").unwrap();
+        let mut out: Vec<i64> = searcher
+            .search(&*query, &TopDocs::with_limit(100).order_by_score())
+            .unwrap()
+            .into_iter()
+            .map(|(_, addr)| {
+                let doc: tantivy::TantivyDocument = searcher.doc(addr).unwrap();
+                doc.get_first(offset).and_then(|v| v.as_i64()).unwrap()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn required_counts_follow_elasticsearch() {
+        assert_eq!(Required::Any.of(4), 1);
+        assert_eq!(Required::All.of(4), 4);
+        assert_eq!(Required::Count(2).of(4), 2);
+        assert_eq!(Required::Count(-1).of(4), 3);
+        assert_eq!(Required::Count(9).of(4), 4);
+        assert_eq!(Required::Count(0).of(4), 1);
+        assert_eq!(Required::Percent(75).of(4), 3);
+        assert_eq!(Required::Percent(50).of(3), 1);
+        assert_eq!(Required::Percent(-25).of(4), 3);
+        assert_eq!(Required::parse_minimum(&json!("75%")).unwrap(), Required::Percent(75));
+        assert_eq!(Required::parse_minimum(&json!("-1")).unwrap(), Required::Count(-1));
+        assert_eq!(Required::parse_minimum(&json!(2)).unwrap(), Required::Count(2));
+        assert!(Required::parse_minimum(&json!("3<90%")).is_err());
+    }
+
+    /// Up to v2.22.2 `operator` and `minimum_should_match` were ignored: an
+    /// AND match counted documents holding any one word.
+    #[test]
+    fn match_operator_and_minimum_should_match_are_honoured() {
+        let idx = index(false);
+        let body = |q: serde_json::Value| hits(&idx, json!({"match": {"Body": q}}));
+        assert_eq!(body(json!({"query": "failed order", "operator": "and"})), vec![0, 1, 3]);
+        assert_eq!(body(json!({"query": "failed order", "operator": "AND"})), vec![0, 1, 3]);
+        assert_eq!(body(json!({"query": "failed charge", "operator": "or"})), vec![0, 1, 2, 3]);
+        assert_eq!(body(json!("failed charge")), vec![0, 1, 2, 3]);
+        assert_eq!(body(json!({"query": "charge connection zzz cache", "minimum_should_match": 2})), vec![2]);
+        assert_eq!(body(json!({"query": "charge card failed order", "minimum_should_match": "75%"})), vec![2]);
+        assert_eq!(body(json!({"query": "refused order cache", "minimum_should_match": "-1"})), Vec::<i64>::new());
+        assert_eq!(body(json!({"query": "failed order cache", "minimum_should_match": "-1"})), vec![0, 1, 2, 3]);
+        // On the whole record's text too.
+        assert_eq!(hits(&idx, json!({"match": {"value": {"query": "place order", "operator": "and"}}})), vec![0, 3, 5]);
+        assert!(build(&idx, json!({"match": {"Body": {"query": "x", "operator": "xor"}}})).is_err());
+        // An AND match on the whole record does not take the hot index's any-word path.
+        let q: QueryDsl = serde_json::from_value(json!({"match": {"value": {"query": "a b", "operator": "and"}}})).unwrap();
+        assert_eq!(extract_simple_query_text(&q), None);
+        let q: QueryDsl = serde_json::from_value(json!({"match": {"value": {"query": "a b", "operator": "or"}}})).unwrap();
+        assert_eq!(extract_simple_query_text(&q), Some("a b".to_string()));
+    }
+
+    #[test]
+    fn match_phrase_needs_the_words_in_order() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "failed to place order"}})), vec![0]);
+        // "place the order": the stop word leaves a gap, so it is a phrase only with slop.
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "place order"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": {"query": "place order", "slop": 1}}})), vec![0, 3]);
+        let near = hits(&idx, json!({"match_phrase": {"Body": {"query": "failed order", "slop": 2}}}));
+        assert!(near.contains(&0) && near.contains(&1) && !near.contains(&2), "{near:?}");
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "order"}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"value": "failed to place order"}})), vec![0, 5]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"ServiceName": "failed order"}})), Vec::<i64>::new());
+        assert!(build(&idx, json!({"match_phrase": {"Body": {"query": "a b", "slop": -1}}})).is_err());
+        // Inside a bool, as SearchBench's Q14/Q15 use it.
+        let q = json!({"bool": {"must": [{"match_phrase": {"Body": "failed to place order"}}, {"match": {"Body": "charge"}}]}});
+        assert_eq!(hits(&idx, q), Vec::<i64>::new());
+        let q = json!({"bool": {"should": [{"match_phrase": {"Body": "failed to place order"}}, {"match": {"Body": "charge"}}], "minimum_should_match": 1}});
+        assert_eq!(hits(&idx, q), vec![0, 2]);
+    }
+
+    /// A `term` on an analyzed JSON string holds every token: `frontend`
+    /// also finds `frontend-proxy` and `Frontend`. `x.keyword` is exact.
+    #[test]
+    fn keyword_values_are_exact() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName": "frontend"}})), vec![0, 1, 4]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "frontend"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": {"value": "frontend"}}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "Frontend"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "frontend-proxy"}})), vec![1]);
+        assert_eq!(hits(&idx, json!({"match": {"ServiceName.keyword": "frontend"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "front"}})), Vec::<i64>::new());
+        // As a bool filter beside a text clause (SearchBench Q31/Q66).
+        let q = json!({"bool": {"must": [{"match": {"Body": "failed"}}], "filter": [{"term": {"ServiceName.keyword": "frontend"}}]}});
+        assert_eq!(hits(&idx, q), vec![0]);
+    }
+
+    #[test]
+    fn prefix_wildcard_and_regexp_match_indexed_terms() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "charg"}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": {"value": "charg"}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "CHARG"}})), Vec::<i64>::new());
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": {"value": "CHARG", "case_insensitive": true}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"ServiceName": "front"}})), vec![0, 1, 4]);
+        assert_eq!(hits(&idx, json!({"wildcard": {"Body": "*nnec*"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"wildcard": {"Body": {"wildcard": "c?nnect*"}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": "ord.*"}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": "c.ch"}})), vec![2]); // "cache" indexes as `cach`
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": {"value": "C.CH", "case_insensitive": true}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"value": "charg"}})), vec![2]);
+        assert!(build(&idx, json!({"regexp": {"Body": "(unclosed"}})).is_err());
+        assert!(build(&idx, json!({"prefix": {"offset": "1"}})).is_err());
+    }
+
+    /// Archives from before field-level indexing answer phrase and pattern
+    /// queries from the whole record's text, as they do `match`.
+    #[test]
+    fn legacy_indexes_answer_from_full_text() {
+        let idx = index(true);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "failed to place order"}})), vec![0, 5]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "charg"}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"match": {"Body": {"query": "failed order", "operator": "and"}}})), vec![0, 1, 3, 5]);
     }
 }
 
