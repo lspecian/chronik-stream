@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Bytes on disk: WAL, raw segments, search archives and metadata.
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+du -sb "$CHRONIK_DATA_DIR" | cut -f1

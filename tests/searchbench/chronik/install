@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Check the binaries and wipe the data directory (a fresh load follows).
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+[[ -x "$CHRONIK_BIN" ]] || { echo "not executable: $CHRONIK_BIN" >&2; exit 1; }
+command -v "$SEARCHBENCH_LOADER" >/dev/null || [[ -x "$SEARCHBENCH_LOADER" ]] \
+  || { echo "loader not found: $SEARCHBENCH_LOADER" >&2; exit 1; }
+[[ -x "$KAFKA_HOME/bin/kafka-topics.sh" ]] || { echo "no kafka-topics.sh under $KAFKA_HOME" >&2; exit 1; }
+./stop
+rm -rf -- "${CHRONIK_DATA_DIR:?}" "${RUN_DIR:?}"
+mkdir -p "$CHRONIK_DATA_DIR" "$RUN_DIR"

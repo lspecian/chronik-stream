@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Start a single Chronik node in the background (idempotent).
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+mkdir -p "$CHRONIK_DATA_DIR" "$RUN_DIR"
+if [[ -f "$RUN_DIR/pid" ]] && kill -0 "$(cat "$RUN_DIR/pid")" 2>/dev/null; then exit 0; fi
+CHRONIK_ADVERTISED_ADDR=localhost \
+CHRONIK_KAFKA_PORT="$CHRONIK_KAFKA_PORT" \
+CHRONIK_UNIFIED_API_PORT="$CHRONIK_API_PORT" \
+RUST_LOG="${RUST_LOG:-info,tantivy=warn}" \
+  nohup "$CHRONIK_BIN" start --data-dir "$CHRONIK_DATA_DIR" >>"$RUN_DIR/chronik.log" 2>&1 &
+echo $! >"$RUN_DIR/pid"

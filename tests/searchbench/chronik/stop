@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stop the node (SIGTERM, then SIGKILL after 120 s). Idempotent.
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+[[ -f "$RUN_DIR/pid" ]] || exit 0
+pid=$(cat "$RUN_DIR/pid")
+if kill -0 "$pid" 2>/dev/null; then
+  kill "$pid"
+  for _ in $(seq 1 240); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+fi
+rm -f "$RUN_DIR/pid"

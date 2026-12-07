@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Create the topic, produce part_*.parquet into it, and wait until every row
+# is searchable. Smoke scales load the first N rows of the files.
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+: "${SEARCHBENCH_DATASET:=otel_logs_1b}"
+: "${SEARCHBENCH_DATA_DIR:?SEARCHBENCH_DATA_DIR must be set to a directory containing part_*.parquet}"
+if [[ "${SEARCHBENCH_SKIP_LOAD:-no}" == "yes" ]]; then echo "[load] skipped"; exit 0; fi
+
+case "$SEARCHBENCH_DATASET" in
+  otel_logs_100k) limit=(--limit 100000) ;;
+  otel_logs_1m)   limit=(--limit 1000000) ;;
+  otel_logs_10m)  limit=(--limit 10000000) ;;
+  otel_logs_100m) limit=(--limit 100000000) ;;
+  *)              limit=() ;;
+esac
+shopt -s nullglob; files=( "$SEARCHBENCH_DATA_DIR"/part_*.parquet ); shopt -u nullglob
+(( ${#files[@]} )) || { echo "no part_*.parquet in $SEARCHBENCH_DATA_DIR" >&2; exit 1; }
+
+K="$KAFKA_HOME/bin"
+"$K/kafka-topics.sh" --bootstrap-server "$BOOTSTRAP" --create --if-not-exists \
+  --topic "$CHRONIK_TOPIC" --partitions "$CHRONIK_PARTITIONS" --replication-factor 1
+# kafka-topics.sh refuses config names Kafka does not define; kafka-configs.sh passes them.
+# retention.ms=-1: the corpus is stamped 2025-09, older than the 7-day default.
+"$K/kafka-configs.sh" --bootstrap-server "$BOOTSTRAP" --alter --entity-type topics \
+  --entity-name "$CHRONIK_TOPIC" --add-config 'searchable=true,retention.ms=-1'
+
+log=$(mktemp); trap 'rm -f "$log"' EXIT
+"$SEARCHBENCH_LOADER" --bootstrap "$BOOTSTRAP" --topic "$CHRONIK_TOPIC" \
+  --threads "${SEARCHBENCH_LOAD_THREADS:-8}" "${limit[@]}" "${files[@]}" 2>&1 | tee "$log"
+rows=$(sed -n 's/^done: \([0-9]*\) acked.*/\1/p' "$log")
+[[ -n "$rows" ]] || { echo "[load] loader reported no row count" >&2; exit 1; }
+echo "$rows" >"$RUN_DIR/loaded"
+
+# Searchable = a match_all counts every row, and the coverage check (every
+# minute) finds no offset that neither an archive nor the hot index holds.
+# Records not archived yet stay in the hot index, as in normal operation.
+echo "[load] waiting until $rows rows are searchable"
+until ./check 2>/dev/null; do sleep 5; done
+./wait-covered
+echo "[load] $CHRONIK_TOPIC: $rows rows searchable"

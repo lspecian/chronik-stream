@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Wait until the node's coverage check reports no unsearchable offsets twice in
+# a row (it runs every CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS, default 60).
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+: "${CHRONIK_METRICS_PORT:=13092}"
+ok=0
+while (( ok < 2 )); do
+  sleep 60
+  v=$(curl -fsS -m 10 "http://127.0.0.1:${CHRONIK_METRICS_PORT}/metrics" \
+      | awk '/^chronik_search_unsearchable_offsets/ {s += $2} END {print s + 0}')
+  if [[ "$v" == 0 ]]; then ok=$((ok + 1)); else ok=0; echo "[load] $v offsets not yet searchable"; fi
+done

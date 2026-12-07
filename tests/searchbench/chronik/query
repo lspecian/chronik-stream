@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# One Elasticsearch-DSL query on stdin -> rows on stdout; last stderr line =
+# curl %{time_total} (client round trip, as the elastic and opensearch adapters).
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+q=$(cat)
+case "$q" in
+  {*) ;;
+  *) echo "only Elasticsearch DSL is supported (this is ES|QL)" >&2; exit 1 ;;
+esac
+filter='if (.aggregations != null) then
+          (.aggregations | to_entries[] | .value.buckets[]? | {key: (.key_as_string // .key), doc_count})
+        elif ((.hits.hits | length) > 0) then
+          .hits.hits[]._source
+        else
+          .hits.total.value
+        end'
+resp=$(curl -fsS -w '\n%{time_total}' -X POST "$API/$CHRONIK_TOPIC/_search" \
+  -H 'Content-Type: application/json' --data-binary "$q")
+rt=$(printf '%s\n' "$resp" | tail -n1)
+body=$(printf '%s\n' "$resp" | sed '$d')
+jq -c "$filter" <<<"$body"
+printf 'SEARCHBENCH_ROWS=%s\n' "$(jq -c "$filter" <<<"$body" | wc -l)" >&2
+printf '%s\n' "$rt" >&2
