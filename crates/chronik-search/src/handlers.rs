@@ -1016,7 +1016,9 @@ fn required_time_window(query: Option<&QueryDsl>) -> (i64, i64) {
                     if !matches!(field.as_str(), "timestamp" | "_ts" | "_timestamp") {
                         continue;
                     }
-                    let n = |v: &Option<serde_json::Value>| v.as_ref().and_then(|v| v.as_i64());
+                    let n = |v: &Option<serde_json::Value>| {
+                        v.as_ref().and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_es_date_millis)))
+                    };
                     if let Some(v) = n(&c.gte) {
                         *lo = (*lo).max(v);
                     }
@@ -2089,6 +2091,39 @@ fn terms_query(terms: Vec<Term>, occur: Occur) -> Box<dyn TantivyQuery> {
     }
 }
 
+/// Epoch milliseconds of a date as Elasticsearch's default date format takes
+/// it: RFC 3339 (`2025-09-23T06:00:00Z`, `...+02:00`, fractions), the same
+/// without a zone (UTC), with a space for the `T`, or a bare `2025-09-23`.
+fn parse_es_date_millis(s: &str) -> Option<i64> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, format) {
+            return Some(dt.and_utc().timestamp_millis());
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp_millis())
+}
+
+fn range_clause_bounds(clause: &crate::api::RangeClause) -> impl Iterator<Item = &serde_json::Value> {
+    [&clause.gte, &clause.gt, &clause.lte, &clause.lt].into_iter().flatten()
+}
+
+/// A bound of the range is a date string.
+fn range_has_date_bound(clause: &crate::api::RangeClause) -> bool {
+    range_clause_bounds(clause).any(|v| v.as_str().is_some_and(|s| parse_es_date_millis(s).is_some()))
+}
+
+/// Every bound of the range is a date string.
+fn range_all_date_strings(clause: &crate::api::RangeClause) -> bool {
+    range_clause_bounds(clause).all(|v| v.as_str().is_some_and(|s| parse_es_date_millis(s).is_some()))
+}
+
 /// Lower and upper bounds of a range clause, built by `make` from each bound
 /// value. `gt`/`lt` are exclusive, `gte`/`lte` inclusive; a missing side is
 /// unbounded.
@@ -2734,13 +2769,52 @@ pub(crate) fn build_tantivy_query(
                             path
                         )));
                     }
+                    let string_term = |s: &str| {
+                        let mut term = Term::from_field_json_path(json, &path, true);
+                        term.append_type_and_str(s);
+                        term
+                    };
+                    // Dates, as Elasticsearch takes them for a date field: a
+                    // bound that is a date also matches the epoch
+                    // milliseconds it stands for (a timestamp held as a
+                    // number); when every bound is a date, the strings in
+                    // the range match too (a timestamp held as ISO text).
+                    if range_has_date_bound(range_clause) {
+                        let (lower, upper) = range_bounds(range_clause, |v| match v {
+                            serde_json::Value::Number(n) => json_number_term(json, &path, n),
+                            serde_json::Value::String(s) => match parse_es_date_millis(s) {
+                                Some(ms) => json_number_term(json, &path, &ms.into()),
+                                None => Err(Error::InvalidInput(format!(
+                                    "Range bound {s:?} mixes a date with a non-date"
+                                ))),
+                            },
+                            other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
+                        })?;
+                        let millis: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                        if !range_all_date_strings(range_clause) {
+                            return Ok(millis);
+                        }
+                        let (lower, upper) = range_bounds(range_clause, |v| {
+                            Ok(string_term(v.as_str().expect("checked: date strings")))
+                        })?;
+                        let text: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                        // An RFC 3339 string in the JSON is indexed as a typed date.
+                        let (lower, upper) = range_bounds(range_clause, |v| {
+                            let ms = parse_es_date_millis(v.as_str().expect("checked: date strings"))
+                                .expect("checked: dates");
+                            let mut term = Term::from_field_json_path(json, &path, true);
+                            term.append_type_and_fast_value(tantivy::DateTime::from_timestamp_millis(ms));
+                            Ok(term)
+                        })?;
+                        return Ok(Box::new(BooleanQuery::new(vec![
+                            (Occur::Should, millis),
+                            (Occur::Should, text),
+                            (Occur::Should, Box::new(RangeQuery::new(lower, upper))),
+                        ])));
+                    }
                     let (lower, upper) = range_bounds(range_clause, |v| match v {
                         serde_json::Value::Number(n) => json_number_term(json, &path, n),
-                        serde_json::Value::String(s) => {
-                            let mut term = Term::from_field_json_path(json, &path, true);
-                            term.append_type_and_str(s);
-                            Ok(term)
-                        }
+                        serde_json::Value::String(s) => Ok(string_term(s)),
                         other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
                     })?;
                     return Ok(Box::new(RangeQuery::new(lower, upper)));
@@ -2783,8 +2857,9 @@ pub(crate) fn build_tantivy_query(
                 FieldType::Date(_) => {
                     let (lower, upper) = range_bounds(range_clause, |v| {
                         v.as_i64()
+                            .or_else(|| v.as_str().and_then(parse_es_date_millis))
                             .map(|ms| Term::from_field_date(field, tantivy::DateTime::from_timestamp_millis(ms)))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds".to_string()))
+                            .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds or a date".to_string()))
                     })?;
                     Ok(Box::new(RangeQuery::new(lower, upper)))
                 }
@@ -3516,6 +3591,10 @@ mod json_field_tests {
     /// An index shaped like the hot/archive schemas: whole value as text,
     /// offset, and (unless `legacy`) the JSON field.
     fn index(legacy: bool) -> tantivy::Index {
+        index_of(DOCS, legacy)
+    }
+
+    fn index_of(docs: &[&str], legacy: bool) -> tantivy::Index {
         let mut b = Schema::builder();
         let value = b.add_text_field("value", TEXT | STORED);
         let offset = b.add_i64_field("offset", INDEXED | STORED);
@@ -3528,7 +3607,7 @@ mod json_field_tests {
         let index = tantivy::Index::create_in_ram(b.build());
         chronik_storage::register_analyzer(&index);
         let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
-        for (i, raw) in DOCS.iter().enumerate() {
+        for (i, raw) in docs.iter().enumerate() {
             let mut doc = tantivy::TantivyDocument::default();
             doc.add_text(value, raw);
             doc.add_i64(offset, i as i64);
@@ -3563,6 +3642,42 @@ mod json_field_tests {
         out
     }
 
+    #[test]
+    fn date_bounds_match_epoch_millis_and_iso_text() {
+        use serde_json::json;
+        // 2025-09-23T00:00:00Z = 1758585600000.
+        let idx = index_of(
+            &[
+                r#"{"Timestamp":1758585599999,"At":"2025-09-22T23:59:59.999Z"}"#,
+                r#"{"Timestamp":1758585600000,"At":"2025-09-23T00:00:00Z"}"#,
+                r#"{"Timestamp":1758589200000,"At":"2025-09-23T01:00:00Z"}"#,
+                r#"{"Timestamp":1758607200000,"At":"2025-09-23T06:00:00Z"}"#,
+                r#"{"Timestamp":1758607200001,"At":"2025-09-23T06:00:00.001Z"}"#,
+            ],
+            false,
+        );
+        let window = |field: &str, gte: serde_json::Value, lte: serde_json::Value| {
+            hits(&idx, json!({"range": {field: {"gte": gte, "lte": lte}}}))
+        };
+        // Elasticsearch's default format (no zone = UTC), RFC 3339, and a bare date.
+        assert_eq!(window("Timestamp", json!("2025-09-23T00:00:00"), json!("2025-09-23T06:00:00")), vec![1, 2, 3]);
+        assert_eq!(window("Timestamp", json!("2025-09-23T02:00:00+02:00"), json!("2025-09-23T06:00:00Z")), vec![1, 2, 3]);
+        assert_eq!(window("Timestamp", json!("2025-09-23"), json!(1758589200000i64)), vec![1, 2]);
+        // Epoch milliseconds as before.
+        assert_eq!(window("Timestamp", json!(1758585600000i64), json!(1758607200000i64)), vec![1, 2, 3]);
+        // A timestamp held as ISO text matches the same window.
+        assert_eq!(window("At", json!("2025-09-23T00:00:00Z"), json!("2025-09-23T06:00:00Z")), vec![1, 2, 3]);
+        let exclusive = hits(&idx, json!({"range": {"Timestamp": {"gt": "2025-09-23T00:00:00", "lt": "2025-09-23T06:00:00"}}}));
+        assert_eq!(exclusive, vec![2]);
+        let mixed: QueryDsl = serde_json::from_value(json!({"range": {"Timestamp": {"gte": "2025-09-23", "lte": "soon"}}})).unwrap();
+        assert!(build_tantivy_query(&mixed, &idx.schema(), Some(&idx)).is_err());
+        assert_eq!(parse_es_date_millis("2025-09-23T00:00:00.5"), Some(1758585600500));
+        assert_eq!(parse_es_date_millis("2025-09-23 00:00:00"), Some(1758585600000));
+        assert_eq!(parse_es_date_millis("frontend"), None);
+        // The record-timestamp window used to skip archives reads dates too.
+        let q: QueryDsl = serde_json::from_value(json!({"range": {"timestamp": {"gte": "2025-09-23", "lt": "2025-09-23T00:00:01"}}})).unwrap();
+        assert_eq!(required_time_window(Some(&q)), (1758585600000, 1758585600999));
+    }
     #[test]
     fn match_on_a_json_field_honours_the_field() {
         let idx = index(false);
