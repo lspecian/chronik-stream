@@ -2402,7 +2402,8 @@ impl<'a> MatchOptions<'a> {
 ///
 /// The value's analyzed tokens narrow the documents through the inverted
 /// index; the JSON field's raw column decides exactness (a `term` on the
-/// analyzed field alone also matched `frontend-proxy` for `frontend`).
+/// analyzed field alone also matched `frontend-proxy` for `frontend`), where
+/// a segment holds another value with the same words (`keyword_query.rs`).
 fn keyword_query(
     schema: &tantivy::schema::Schema,
     index: Option<&tantivy::Index>,
@@ -2431,18 +2432,36 @@ fn keyword_query(
         std::ops::Bound::Included(exact.clone()),
         std::ops::Bound::Included(exact),
     ));
-    let tokens = with_query_index(schema, index, |idx| json_text_terms(idx, json, &path, s))?;
-    if tokens.is_empty() {
+    let (words, analyzer) = with_query_index(schema, index, |idx| {
+        let analyzer = idx
+            .tokenizer_for_field(json)
+            .map_err(|e| Error::Internal(format!("tokenizer for field: {}", e)))?;
+        Ok((analyzed_tokens(idx, json, s)?, analyzer))
+    })?;
+    if words.is_empty() {
         return Ok(Some(exact));
     }
-    let mut clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = tokens
-        .into_iter()
-        .map(|t| {
-            (Occur::Must, Box::new(TermQuery::new(t, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>)
+    let by_words: Vec<(Occur, Box<dyn TantivyQuery>)> = words
+        .iter()
+        .map(|word| {
+            let mut term = Term::from_field_json_path(json, &path, true);
+            term.append_type_and_str(word);
+            (Occur::Must, Box::new(TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>)
         })
         .collect();
-    clauses.push((Occur::Must, exact));
-    Ok(Some(Box::new(tantivy::query::ConstScoreQuery::new(Box::new(BooleanQuery::new(clauses)), 1.0))))
+    let mut checked: Vec<(Occur, Box<dyn TantivyQuery>)> = by_words.iter().map(|(o, q)| (*o, q.box_clone())).collect();
+    checked.push((Occur::Must, exact));
+    let column = format!("{}.{}", schema.get_field_name(json), path);
+    let query = crate::keyword_query::KeywordQuery::new(
+        column,
+        s.clone(),
+        words,
+        analyzer,
+        // One word alone: a term query counts from its document frequency.
+        if by_words.len() == 1 { by_words.into_iter().next().unwrap().1 } else { Box::new(BooleanQuery::new(by_words)) },
+        Box::new(BooleanQuery::new(checked)),
+    );
+    Ok(Some(Box::new(tantivy::query::ConstScoreQuery::new(Box::new(query), 1.0))))
 }
 
 /// Analyzed tokens of `text` with their positions (stop words leave gaps).
@@ -4283,5 +4302,76 @@ mod legacy_index_tests {
         }
         assert_eq!(paged, alone);
         assert_eq!(alone, all, "and in the same order as with the archives");
+    }
+}
+
+/// `x.keyword` decides per archive from the column's distinct values whether
+/// the words alone answer, and answers exactly what checking every candidate
+/// against the column did.
+#[cfg(test)]
+mod keyword_plan_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Archive services: 0 frontend+cart (words alone), 1 frontend and
+    /// frontend-proxy (checked), 2 cart only (nothing), 3 frontend and
+    /// Frontend (same words: checked), 4 frontend-proxy only (nothing).
+    fn service(o: i64) -> &'static str {
+        let mixes: [&[&str]; 5] = [
+            &["frontend", "cart"],
+            &["frontend", "frontend-proxy"],
+            &["cart"],
+            &["frontend", "Frontend"],
+            &["frontend-proxy"],
+        ];
+        let mix = mixes[(o / 500) as usize];
+        mix[o as usize % mix.len()]
+    }
+
+    #[test]
+    fn keyword_matches_plan_per_archive_and_answer_as_the_column_check() {
+        let (_dir, readers) = crate::test_archives::archives(5, 500, |o| {
+            serde_json::json!({"ServiceName": service(o), "Body": if o % 3 == 0 { "failed order" } else { "ok" }})
+        });
+        for (s, reader) in readers.iter().enumerate() {
+            let searcher = reader.searcher();
+            let schema = searcher.schema().clone();
+            let json = schema.get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+            for value in ["frontend", "Frontend", "frontend-proxy", "cart", "front"] {
+                let q = keyword_query(&schema, Some(reader.index()), "ServiceName.keyword", &serde_json::json!(value))
+                    .unwrap()
+                    .unwrap();
+                let expected: HashSet<i64> = (s as i64 * 500..(s as i64 + 1) * 500).filter(|&o| service(o) == value).collect();
+                let offsets = |q: &dyn TantivyQuery| -> HashSet<i64> {
+                    let offset = schema.get_field("_offset").unwrap();
+                    searcher
+                        .search(q, &tantivy::collector::DocSetCollector)
+                        .unwrap()
+                        .into_iter()
+                        .map(|a| {
+                            let d: tantivy::TantivyDocument = searcher.doc(a).unwrap();
+                            tantivy::schema::Value::as_i64(&d.get_first(offset).unwrap()).unwrap()
+                        })
+                        .collect()
+                };
+                crate::keyword_query::tests::PLANS.with(|p| p.borrow_mut().clear());
+                assert_eq!(offsets(q.as_ref()), expected, "archive {s}, {value}");
+                if value == "frontend" {
+                    let want = ["Words", "Checked", "Nothing", "Checked", "Nothing"][s];
+                    let plans = crate::keyword_query::tests::PLANS.with(|p| p.borrow().clone());
+                    assert!(!plans.is_empty() && plans.iter().all(|p| p == want), "archive {s}: {plans:?}, want {want}");
+                }
+                assert_eq!(q.count(&searcher).unwrap(), expected.len(), "archive {s}, {value}");
+                // Beside a text clause, as SearchBench's Q31.
+                let mut failed = Term::from_field_json_path(json, "Body", true);
+                failed.append_type_and_str("fail");
+                let both = BooleanQuery::new(vec![
+                    (Occur::Must, Box::new(TermQuery::new(failed, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>),
+                    (Occur::Must, q),
+                ]);
+                let expected_both: HashSet<i64> = expected.iter().copied().filter(|o| o % 3 == 0).collect();
+                assert_eq!(offsets(&both), expected_both, "archive {s}, failed and {value}");
+            }
+        }
     }
 }

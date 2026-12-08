@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod handlers;
+pub mod keyword_query;
 pub mod aggregations;
 pub mod cache;
 pub mod client;

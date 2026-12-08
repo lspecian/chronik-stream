@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Exact keyword matches check the column only where it can matter.** A
+  `term` on `x.keyword` found the documents holding the value's words and
+  then looked up each one's value in the column, half the CPU of a query
+  like `failed` and service `frontend` (10.8M of 100M records), although
+  almost no candidate failed it. Each index segment now reads the column's
+  distinct values first: when the value is absent nothing matches, when no
+  other value holds all its words (`frontend-proxy` does for `frontend`)
+  the words alone answer, and only otherwise is each candidate checked.
+  SearchBench 100M, cold, same answers: that query 244 → 94 ms, with a
+  severity aggregation 283 → 122 ms.
 - **Sorted searches stop once nothing later can place.** A search sorted by
   a numeric field read every match to keep its page: `error` sorted by
   `Timestamp` read 8.8M records for 100. Each archive now carries, per block
