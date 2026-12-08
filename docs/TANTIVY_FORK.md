@@ -35,12 +35,13 @@ upstream releases it.
 | Patch | Upstream | What it fixes |
 |---|---|---|
 | Block-WAND bounds without fieldnorms (15 commits, cherry-picked) | issue #3230, PR #3236 (open) | Fields without fieldnorms, JSON fields among them, store zero block maxima; Block-WAND then skipped blocks holding real hits (a 50K-document repro visited 8 of 5,000 matches). Missing bounds are now worked out at query time, so existing archives are fixed without a reindex. Also fixes a panic in conjunctions on JSON numeric postings. |
+| Exact phrases pruned from skip entries (2 commits, Chronik's own) | none yet | `PhraseWeight` had no `for_each_pruning`: a ranked phrase matched and scored every document even when none could beat the page. On fields without norms (the JSON field) a phrase's count is at most each term's frequency, which skip entries bound per block, so stretches that cannot place are passed without decoding. SearchBench top-100 `match_phrase` over 100M records: 84 → 11 ms. Query-time only. |
 
-Chronik relies on it in `RankCollector::collect_segment`
+Chronik relies on both in `RankCollector::collect_segment`
 (`crates/chronik-search/src/ranking.rs`), which prunes with
 `Weight::for_each_pruning`. `score_gated_ranking_matches_ranking_every_document`
 covers JSON-field queries and fails against upstream 0.27.0
-(`json_union limit=1`).
+(`json_union limit=1`). Its `json_phrase_*` and `filter_phrase` cases cover the phrase pruning; the fork's own test is `phrases_without_norms_pass_what_cannot_place`.
 
 Not carried: PR #3231 (conjunction pruning bounds, same author) rewrites the
 same bound code as #3236 in a different way; the two do not combine without

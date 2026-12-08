@@ -5721,7 +5721,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "ownedbytes"
 version = "0.9.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -7890,7 +7890,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -7944,7 +7944,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "bitpacking",
 ]
@@ -7952,7 +7952,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -7968,7 +7968,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -7991,7 +7991,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "fnv",
  "nom",
@@ -8003,7 +8003,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "futures-util",
  "itertools 0.14.0",
@@ -8016,7 +8016,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.27.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "murmurhash32",
  "tantivy-common",
@@ -8025,7 +8025,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.7.0"
-source = "git+https://github.com/lspecian/tantivy?rev=ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e#ec4f46ff1e1fc9898e4da7b00be1cfd938dfd21e"
+source = "git+https://github.com/lspecian/tantivy?rev=ab5fb767274c29a46e0dd00486dec888f8ee5094#ab5fb767274c29a46e0dd00486dec888f8ee5094"
 dependencies = [
  "serde",
 ]

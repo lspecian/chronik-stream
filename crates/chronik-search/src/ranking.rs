@@ -1071,7 +1071,20 @@ mod tests {
             // filtered; and a JSON match filtered by a term.
             let filter_json = crate::filtered_query::FilteredQuery::new(term(body, "alpha"), vec![parser.parse_query("j.level:error").unwrap()]);
             let filter_on_json = crate::filtered_query::FilteredQuery::new(parser.parse_query("j.msg:alpha").unwrap(), vec![term(tag, "red")]);
-            let queries: [(&str, &dyn Query); 11] = [
+            // Exact phrases on the JSON field, pruned from their terms' skip
+            // entries (Tantivy fork): counts 1-2 (`alpha alpha`), all one
+            // score (`alpha filler`), and filtered as SearchBench's Q79.
+            let json_phrase_counts = parser.parse_query("j.msg:\"alpha alpha\"").unwrap();
+            let json_phrase_ties = parser.parse_query("j.msg:\"alpha filler\"").unwrap();
+            let filter_phrase = crate::filtered_query::FilteredQuery::new(parser.parse_query("j.msg:\"alpha filler\"").unwrap(), vec![term(tag, "red")]);
+            for q in [&*json_phrase_counts, &*json_phrase_ties] {
+                let n = searcher.search(q, &tantivy::collector::Count).unwrap();
+                assert!(n > 1_000, "{q:?} matches {n}");
+            }
+            let queries: [(&str, &dyn Query); 14] = [
+                ("json_phrase_counts", &*json_phrase_counts),
+                ("json_phrase_ties", &*json_phrase_ties),
+                ("filter_phrase", &filter_phrase),
                 ("json_term", &*json_term),
                 ("json_union", &*json_union),
                 ("json_and", &*json_and),

@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Ranked phrase searches stop once nothing later can place.** A
+  `match_phrase` ranked by score matched and scored every document holding
+  the phrase, even when every match scored the same and the page was full
+  after the first hundred: Tantivy gives phrases no way to skip. The
+  Tantivy fork now bounds a phrase's score per stretch of documents from
+  its words' skip entries (a phrase occurs at most as often as each of its
+  words, and the JSON field has no length norms), so stretches that cannot
+  place are passed without being read. SearchBench 100M, same hits: top
+  100 for `place order` 86 → 4 ms, `failed to place order` 84 → 11 ms,
+  with a time filter 75 → 16 ms. Phrases with `slop` read as before.
 - **Exact keyword matches check the column only where it can matter.** A
   `term` on `x.keyword` found the documents holding the value's words and
   then looked up each one's value in the column, half the CPU of a query
