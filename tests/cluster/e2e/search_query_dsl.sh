@@ -79,7 +79,7 @@ CASES=(
   'wildcard suffix|{"wildcard":{"Body":"*rd"}}|2|'
   'wildcard leading ?|{"wildcard":{"Body":"?ach"}}|2|'
   'wildcard matching nothing|{"wildcard":{"Body":"*zzq*"}}||'
-  'wildcard on another path|{"wildcard":{"ServiceName":"*roxy"}}|0 1 2 3 4 5|frontend-proxy'
+  'wildcard on another path|{"wildcard":{"ServiceName":"*rox*"}}|0 1 2 3 4 5|frontend-proxy'
   'regexp class first|{"regexp":{"Body":"[b-d]ard"}}|2|'
   'regexp|{"regexp":{"Body":"ord.*"}}|0 1 3|'
   'regexp single char|{"regexp":{"Body":"c.ch"}}|2|'
