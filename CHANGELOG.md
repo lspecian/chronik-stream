@@ -52,6 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bool filters cost only what they can exclude.** A filter matching every
+  document of an archive (a time range holding all of it) is left out
+  there, one matching nothing skips the archive, and a count with nothing
+  left to restrict reads the scoring clause's document count; up to v2.22.2
+  every filter was intersected, so `error` within such a window visited all
+  8.9M `error` records. A bool of filters alone stops reading an archive as
+  soon as the page needs nothing more from it (archives keep the newest
+  first), instead of reading every match. SearchBench 100M: `error` + time
+  range, count, 190 -> 7 ms; a `term` + range filter, top 100, 344 -> 18 ms.
 - **Archive indexing is ~5x faster.** 20M log records into 16 partitions
   (one node, 32 cores, NVMe) were all searchable 96 s after the load
   began, 46 s after the last was produced; it was 529 s and 478 s. The

@@ -2899,6 +2899,11 @@ pub(crate) fn build_tantivy_query(
             if filters.is_empty() {
                 return Ok(Box::new(BooleanQuery::new(clauses)));
             }
+            if clauses.is_empty() {
+                // Filters alone: every hit scores 0, collected newest first
+                // and stopped once the page is full (crate::filtered_query).
+                return Ok(Box::new(crate::filtered_query::FilteredQuery::filters_only(filters)));
+            }
             if bool_query.must.is_empty() {
                 // Without `must`, `should` clauses only score (Elasticsearch's
                 // minimum_should_match is 0 beside a filter), and a filter
