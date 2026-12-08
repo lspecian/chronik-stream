@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Concurrent saves of the archive catalogue no longer fail.** Every save
+  wrote one temporary file and renamed it; two at once (the indexer and a
+  merge) collided, the second failing with "Failed to rename index file"
+  after its change was made in memory, and the file could keep the older
+  state: after a restart the catalogue could name archives a merge had
+  replaced, which the orphan sweep then deleted. Saves are serialized and
+  each writes the state it snapshots under the lock.
 - **LZ4 batches from librdkafka clients are accepted.** Kafka carries LZ4
   in the LZ4 frame format; Chronik read it as the size-prefixed block
   format, so every LZ4 batch from librdkafka (confluent-kafka, kcat,
@@ -64,6 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     others wait for the next run.
   - English stemming remembers each thread's recent words (same terms as
     before; stemming was ~12% of the CPU on log data).
+- **Archives of mixed sizes merge.** A merge run had to be of one fixed size
+  tier (factors of 4 from 16 MB); a burst archives a partition in pieces of
+  whatever size its seals cut, which straddle tiers, so 96 archives of
+  36–452 MB (100M records, 16 partitions) never merged and aggregations
+  over them took up to twice as long. A run is now at least 4 contiguous
+  archives under the target, none more than half the result (a merged byte
+  lands in an archive at least twice as large, so rewriting stays
+  logarithmic). A pass also runs 30 s after an indexing run created
+  archives, not only every 15 minutes, and partitions merge concurrently
+  (`CHRONIK_ARCHIVE_MERGE_CONCURRENCY`, default a quarter of the cores).
 
 ## [2.22.2] - 2026-12-06
 

@@ -972,6 +972,9 @@ impl WalIndexer {
                                 "WAL indexing run complete"
                             );
                         }
+                        if stats.indexes_created > 0 {
+                            crate::archive_merge::archives_added();
+                        }
                         *last_stats.write().await = stats;
                     }
                     Err(e) => {

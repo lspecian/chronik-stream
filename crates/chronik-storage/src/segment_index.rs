@@ -190,6 +190,16 @@ pub struct SegmentIndex {
     /// read). Until then the index answers as if no archive existed, which
     /// readers that act on "not archived" must not mistake for the truth.
     loaded: tokio::sync::watch::Sender<bool>,
+
+    /// Held from taking the snapshot to renaming it into place, one per file.
+    /// Saves shared one temporary file: two at once (the indexer and a merge,
+    /// or two merges) wrote it in turn and the second rename found it gone
+    /// ("Failed to rename index file") after its change was already made in
+    /// memory, and the file on disk could keep the older of the two states.
+    /// Taking the snapshot under the lock makes the last file written the
+    /// newest state.
+    save_lock: tokio::sync::Mutex<()>,
+    parquet_save_lock: tokio::sync::Mutex<()>,
 }
 
 impl SegmentIndex {
@@ -202,6 +212,8 @@ impl SegmentIndex {
             parquet_persistence_path: None,
             auto_save: false,
             loaded: tokio::sync::watch::Sender::new(true),
+            save_lock: tokio::sync::Mutex::new(()),
+            parquet_save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -221,6 +233,8 @@ impl SegmentIndex {
             parquet_persistence_path: Some(parquet_path),
             auto_save,
             loaded: tokio::sync::watch::Sender::new(false),
+            save_lock: tokio::sync::Mutex::new(()),
+            parquet_save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -237,6 +251,8 @@ impl SegmentIndex {
             parquet_persistence_path: Some(parquet_path),
             auto_save,
             loaded: tokio::sync::watch::Sender::new(false),
+            save_lock: tokio::sync::Mutex::new(()),
+            parquet_save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -875,6 +891,7 @@ impl SegmentIndex {
     /// Save the Tantivy index to disk (JSON format)
     pub async fn save(&self) -> Result<()> {
         if let Some(ref path) = self.persistence_path {
+            let _saving = self.save_lock.lock().await;
             let segments = self.segments.read().await;
 
             // Convert to serializable format
@@ -884,6 +901,8 @@ impl SegmentIndex {
                     (tp.key(), segs.values().cloned().collect())
                 })
                 .collect();
+            // Writers wait for the snapshot only, not for the file.
+            drop(segments);
 
             let json = serde_json::to_string_pretty(&serializable)
                 .map_err(|e| Error::Internal(format!("Failed to serialize index: {}", e)))?;
@@ -913,6 +932,7 @@ impl SegmentIndex {
     /// Save the Parquet index to disk (JSON format)
     pub async fn save_parquet_index(&self) -> Result<()> {
         if let Some(ref path) = self.parquet_persistence_path {
+            let _saving = self.parquet_save_lock.lock().await;
             let segments = self.parquet_segments.read().await;
 
             // Convert to serializable format
@@ -922,6 +942,8 @@ impl SegmentIndex {
                     (tp.key(), segs.values().cloned().collect())
                 })
                 .collect();
+            // Writers wait for the snapshot only, not for the file.
+            drop(segments);
 
             let json = serde_json::to_string_pretty(&serializable)
                 .map_err(|e| Error::Internal(format!("Failed to serialize Parquet index: {}", e)))?;
@@ -1235,6 +1257,28 @@ mod tests {
 
         let all_segs = index.get_all_segments().await.unwrap();
         assert_eq!(all_segs.len(), 0);
+    }
+
+    /// Saves at once (the indexer and parallel merges) all succeed, and the
+    /// file holds every change: they shared one temporary file, and the
+    /// second rename failed after its change was made in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_saves_all_succeed_and_persist_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment_index.json");
+        let index = Arc::new(SegmentIndex::with_persistence(path.clone(), true));
+        let tasks: Vec<_> = (0..64)
+            .map(|p| {
+                let index = index.clone();
+                tokio::spawn(async move { index.add_segment(create_test_segment("t", p, 0, 9)).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().expect("every save succeeds");
+        }
+        let reloaded = SegmentIndex::with_persistence(path, false);
+        reloaded.load().await.unwrap();
+        assert_eq!(reloaded.get_all_segments().await.unwrap().len(), 64);
     }
 
     #[tokio::test]

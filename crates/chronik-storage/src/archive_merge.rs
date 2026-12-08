@@ -1,20 +1,20 @@
-//! Merge runs of archived index segments into larger ones, by size tier.
+//! Merge runs of archived index segments into larger ones.
 //!
 //! The WalIndexer archives each sealed WAL segment separately, so archives
 //! pile up: small ones from topics written in bursts (thunderbird's nodes held
 //! 6,000–13,000, median 26–263 KB) and, on busy partitions, one ~50 MB archive
 //! per 250 MB segment — six per million small records, without end. Every one
 //! is a separate index to open, filter and search. This merges, per partition,
-//! runs of consecutive archives of the same size tier into one, with Tantivy's
+//! runs of consecutive archives into one, with Tantivy's
 //! own segment merge (no re-tokenizing; stored documents copied as they are).
 //!
-//! Tiers (see [`tier`]) grow by `min_run`: archives under `tier_base_bytes`
-//! are tier 0, then each tier spans a factor of `min_run`. Merging `min_run`
-//! archives of one tier yields one of the next, so a record is rewritten about
-//! once per tier (log of the archive size), and a partition holds at most a
-//! few archives per tier: their number grows with the logarithm of its data,
-//! up to archives of `target_bytes`. (Merging any small archive into a growing
-//! neighbour instead rewrites that neighbour on every pass.)
+//! A run (see [`mergeable`]) is at least `min_run` archives, under
+//! `target_bytes` together, none more than half the result: every byte merged
+//! lands in an archive at least twice as large, so a record is rewritten a
+//! logarithmic number of times, and a partition's archive count grows with the
+//! logarithm of its data, up to archives of `target_bytes`. (Merging any small
+//! archive into a growing neighbour instead rewrites that neighbour on every
+//! pass; the half rule forbids it.)
 //!
 //! Safety:
 //! - Only archives whose offset ranges are contiguous are merged: a merged
@@ -35,6 +35,7 @@ use crate::segment_index::{SegmentIndex, SegmentMetadata};
 use crate::tantivy_segment::{SegmentMetadata as ArchiveMetadata, TantivySegmentReader, TantivySegmentWriter};
 use crate::term_filter::{term_filter_key, TermFilter};
 use chronik_common::{Error, Result};
+use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -44,16 +45,19 @@ use tracing::{debug, info, warn};
 pub struct MergePolicy {
     /// A merged archive is kept under this size (`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES`).
     pub target_bytes: u64,
-    /// Fewest archives worth merging in one run, and the factor between size
-    /// tiers.
+    /// Fewest archives worth merging in one run.
     pub min_run: usize,
-    /// Archives under this size are all tier 0 (`CHRONIK_ARCHIVE_MERGE_TIER_BASE_BYTES`).
+    /// Archives under this size count as this size when a run is weighed
+    /// (`CHRONIK_ARCHIVE_MERGE_TIER_BASE_BYTES`), so small ones always merge.
     pub tier_base_bytes: u64,
     /// Unreferenced archive files older than this are swept (crash leftovers;
     /// `CHRONIK_ARCHIVE_ORPHAN_AGE_SECS`).
     pub orphan_age: Duration,
     /// How long merged-away archives stay readable before deletion.
     pub grace: Duration,
+    /// Partitions merged at once (`CHRONIK_ARCHIVE_MERGE_CONCURRENCY`; default a
+    /// quarter of the cores, 1 to 8).
+    pub concurrency: usize,
 }
 
 impl Default for MergePolicy {
@@ -66,6 +70,7 @@ impl Default for MergePolicy {
             tier_base_bytes: 16 * 1024 * 1024,
             orphan_age: Duration::from_secs(3600),
             grace: Duration::from_secs(60),
+            concurrency: (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) / 4).clamp(1, 8),
         }
     }
 }
@@ -105,55 +110,72 @@ fn run_key(run: &[SegmentMetadata]) -> String {
     run.iter().map(|s| s.segment_id.as_str()).collect::<Vec<_>>().join("|")
 }
 
-/// The size tier of an archive of `size` bytes: 0 under `tier_base_bytes`,
-/// then one more per factor of `min_run`.
-pub fn tier(size: u64, policy: &MergePolicy) -> u32 {
-    let base = policy.tier_base_bytes.max(1);
-    if size < base {
-        return 0;
-    }
-    let factor = policy.min_run.max(2) as u64;
-    let mut t = 1;
-    let mut bound = base.saturating_mul(factor);
-    while size >= bound && bound < u64::MAX {
-        t += 1;
-        bound = bound.saturating_mul(factor);
-    }
-    t
+/// An archive's size as the skew rule sees it: archives under
+/// `tier_base_bytes` all count as that size, so small ones always merge.
+fn weight(size: u64, policy: &MergePolicy) -> u64 {
+    size.max(policy.tier_base_bytes.max(1))
 }
 
-/// The runs worth merging among a partition's archives: consecutive,
-/// contiguous, of one size tier, together under the target, at least
-/// `min_run` long.
+/// Whether `run` may become one archive: at least `min_run` archives, under
+/// the target together, and none more than half the result. The last rule
+/// bounds rewriting: every byte merged lands in an archive at least twice the
+/// size of the one it left, so a record is rewritten at most log2(target /
+/// smallest archive) times, and archives of one size still merge `min_run` at
+/// a time (each byte rewritten about once per factor of `min_run`).
+fn mergeable(run: &[SegmentMetadata], policy: &MergePolicy) -> bool {
+    if run.len() < policy.min_run.max(2) {
+        return false;
+    }
+    let bytes: u64 = run.iter().map(|s| s.size_bytes).sum();
+    let total: u64 = run.iter().map(|s| weight(s.size_bytes, policy)).sum();
+    let largest = run.iter().map(|s| weight(s.size_bytes, policy)).max().unwrap_or(0);
+    bytes <= policy.target_bytes && largest.saturating_mul(2) <= total
+}
+
+/// The runs worth merging among a partition's archives: consecutive and
+/// contiguous, [`mergeable`], the longest from the left first.
+///
+/// Up to v2.22.2 a run had to be of one fixed size tier (each spanning a
+/// factor of `min_run` from `tier_base_bytes`). A burst archives one partition
+/// in pieces of whatever size its seals happened to cut, and those straddle
+/// tier boundaries: 96 archives of 36–452 MB (100M records, 16 partitions)
+/// never merged, and aggregations over them took twice as long as over one
+/// archive per partition.
 pub fn plan(mut archives: Vec<SegmentMetadata>, policy: &MergePolicy) -> Vec<Vec<SegmentMetadata>> {
     archives.sort_by_key(|s| s.min_offset);
     let mut runs = Vec::new();
-    let mut run: Vec<SegmentMetadata> = Vec::new();
-    let mut run_bytes = 0u64;
-    let mut run_tier = 0u32;
+    // Contiguous stretches; a gap ends one.
+    let mut stretches: Vec<Vec<SegmentMetadata>> = Vec::new();
     for s in archives {
-        let s_tier = tier(s.size_bytes, policy);
-        let continues = run.last().is_some_and(|last: &SegmentMetadata| s.min_offset == last.max_offset + 1)
-            && s_tier == run_tier
-            && run_bytes + s.size_bytes <= policy.target_bytes;
-        if !continues {
-            if run.len() >= policy.min_run {
-                runs.push(std::mem::take(&mut run));
+        match stretches.last_mut() {
+            Some(st) if st.last().is_some_and(|last| s.min_offset == last.max_offset + 1) => st.push(s),
+            _ => stretches.push(vec![s]),
+        }
+    }
+    for stretch in stretches {
+        let mut start = 0;
+        while start < stretch.len() {
+            // The longest mergeable window starting here. Windows only grow in
+            // bytes, so stop at the first that passes the target.
+            let mut best = None;
+            let mut bytes = 0u64;
+            for end in start..stretch.len() {
+                bytes += stretch[end].size_bytes;
+                if bytes > policy.target_bytes {
+                    break;
+                }
+                if mergeable(&stretch[start..=end], policy) {
+                    best = Some(end);
+                }
             }
-            run.clear();
-            run_bytes = 0;
-            run_tier = s_tier;
-            // An archive that could never join `min_run` of its kind under
-            // the target starts nothing.
-            if s.size_bytes.saturating_mul(policy.min_run as u64) > policy.target_bytes {
-                continue;
+            match best {
+                Some(end) => {
+                    runs.push(stretch[start..=end].to_vec());
+                    start = end + 1;
+                }
+                None => start += 1,
             }
         }
-        run_bytes += s.size_bytes;
-        run.push(s);
-    }
-    if run.len() >= policy.min_run {
-        runs.push(run);
     }
     runs
 }
@@ -358,38 +380,53 @@ pub async fn merge_all(
     for s in all {
         by_partition.entry((s.topic.clone(), s.partition)).or_default().push(s);
     }
-    for ((topic, partition), archives) in by_partition {
-        for run in plan(archives, policy) {
-            let key = run_key(&run);
-            if ineligible.contains(&key) {
-                continue;
+    // Partitions merge concurrently (their archives are disjoint), the runs
+    // of one partition in order. One at a time, a pass after a 100M-record
+    // load (16 partitions, ~800 MB merges) took ~9 minutes with the CPUs idle.
+    let concurrency = policy.concurrency.max(1);
+    let skip: &std::collections::HashSet<String> = ineligible;
+    let results: Vec<Vec<(String, (String, i32, i64, i64, usize), Result<RunOutcome>)>> =
+        futures::stream::iter(by_partition.into_iter().map(|((topic, partition), archives)| async move {
+            let mut done = Vec::new();
+            for run in plan(archives, policy) {
+                let key = run_key(&run);
+                if skip.contains(&key) {
+                    continue;
+                }
+                let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset, run.len());
+                let result = merge_run(store, index, &run, policy).await;
+                done.push((key, at, result));
             }
-            let (lo, hi) = (run[0].min_offset, run[run.len() - 1].max_offset);
-            match merge_run(store, index, &run, policy).await {
-                Ok(RunOutcome::Merged { merges, archives }) => {
-                    outcome.merges += merges;
-                    outcome.archives_merged += archives;
-                }
-                Ok(RunOutcome::Raced) => {
-                    outcome.raced += 1;
-                    info!(
-                        topic = %topic, partition, min_offset = lo, max_offset = hi,
-                        "archive merge given up: a source left the catalogue during the merge"
-                    );
-                }
-                Ok(RunOutcome::Ineligible) => {
-                    outcome.ineligible += 1;
-                    info!(
-                        topic = %topic, partition, min_offset = lo, max_offset = hi, archives = run.len(),
-                        "archives not merged: written in different index schemas and no stretch of one \
-                         schema is long enough; not retried until the partition's archives change"
-                    );
-                    ineligible.insert(key);
-                }
-                Err(e) => {
-                    outcome.failed += 1;
-                    warn!(topic = %topic, partition, min_offset = lo, max_offset = hi, "archive merge failed: {}", e);
-                }
+            done
+        }))
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+    for (key, (topic, partition, lo, hi, len), result) in results.into_iter().flatten() {
+        match result {
+            Ok(RunOutcome::Merged { merges, archives }) => {
+                outcome.merges += merges;
+                outcome.archives_merged += archives;
+            }
+            Ok(RunOutcome::Raced) => {
+                outcome.raced += 1;
+                info!(
+                    topic = %topic, partition, min_offset = lo, max_offset = hi,
+                    "archive merge given up: a source left the catalogue during the merge"
+                );
+            }
+            Ok(RunOutcome::Ineligible) => {
+                outcome.ineligible += 1;
+                info!(
+                    topic = %topic, partition, min_offset = lo, max_offset = hi, archives = len,
+                    "archives not merged: written in different index schemas and no stretch of one \
+                     schema is long enough; not retried until the partition's archives change"
+                );
+                ineligible.insert(key);
+            }
+            Err(e) => {
+                outcome.failed += 1;
+                warn!(topic = %topic, partition, min_offset = lo, max_offset = hi, "archive merge failed: {}", e);
             }
         }
     }
@@ -607,8 +644,23 @@ async fn open_source_unchecked(store: &Arc<dyn ObjectStore>, key: &str, scratch:
     .map_err(|e| Error::Internal(format!("open task: {e}")))?
 }
 
+/// Wakes the merge task early (see [`archives_added`]).
+static WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// How long the merge task waits after being woken, so the archives of one
+/// indexing burst are merged together rather than one pass per archive.
+const WAKE_DEBOUNCE: Duration = Duration::from_secs(30);
+
+/// The indexer created archives: run a merge pass soon (after
+/// [`WAKE_DEBOUNCE`]) instead of at the next interval. A burst otherwise left
+/// its archives unmerged for up to `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS`.
+pub fn archives_added() {
+    WAKE.notify_one();
+}
+
 /// Run merge passes in the background: first after `CHRONIK_ARCHIVE_MERGE_DELAY_SECS`
-/// (default 300), then every `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` (default 900).
+/// (default 300), then every `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` (default 900),
+/// or [`WAKE_DEBOUNCE`] after the indexer created archives, if sooner.
 /// `CHRONIK_ARCHIVE_MERGE=false` turns it off.
 pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
@@ -624,6 +676,9 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
         policy.tier_base_bytes = t;
     }
     policy.grace = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_GRACE_SECS", 60));
+    if let Some(n) = env("CHRONIK_ARCHIVE_MERGE_CONCURRENCY").and_then(|v| v.parse::<usize>().ok()) {
+        policy.concurrency = n.max(1);
+    }
     policy.orphan_age = Duration::from_secs(secs("CHRONIK_ARCHIVE_ORPHAN_AGE_SECS", 3600));
     let delay = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_DELAY_SECS", 300));
     let interval = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS", 900));
@@ -632,7 +687,10 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
         let mut ineligible = std::collections::HashSet::new();
         loop {
             merge_all(&store, &index, &policy, &mut ineligible).await;
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = WAKE.notified() => tokio::time::sleep(WAKE_DEBOUNCE).await,
+            }
         }
     });
 }
@@ -659,29 +717,44 @@ mod tests {
     }
 
     fn tiered(target: u64, min_run: usize, base: u64) -> MergePolicy {
-        MergePolicy { target_bytes: target, min_run, tier_base_bytes: base, orphan_age: Duration::ZERO, grace: Duration::ZERO }
+        MergePolicy { target_bytes: target, min_run, tier_base_bytes: base, orphan_age: Duration::ZERO, grace: Duration::ZERO, concurrency: 1 }
+    }
+
+    fn spans(runs: &[Vec<SegmentMetadata>]) -> Vec<(i64, i64)> {
+        runs.iter().map(|r| (r[0].min_offset, r.last().unwrap().max_offset)).collect()
     }
 
     #[test]
-    fn tiers_grow_by_the_run_length() {
-        let p = tiered(1 << 40, 4, 16);
-        let tiers: Vec<u32> = [0, 15, 16, 63, 64, 255, 256, 1023, 1024].iter().map(|s| tier(*s, &p)).collect();
-        assert_eq!(tiers, vec![0, 0, 1, 1, 2, 2, 3, 3, 4]);
-        assert_eq!(tier(u64::MAX, &p), tier(u64::MAX, &p)); // terminates
-    }
-
-    #[test]
-    fn plans_runs_of_one_tier_only() {
+    fn a_dominant_archive_is_not_rewritten_for_small_neighbours() {
         let p = tiered(10_000, 4, 16);
-        // Four tier-2 archives (64..255) then four tier-1 (16..63), contiguous.
-        let mut archives: Vec<_> = (0..4).map(|i| seg(i * 10, i * 10 + 9, 100)).collect();
-        archives.extend((4..8).map(|i| seg(i * 10, i * 10 + 9, 40)));
-        let spans: Vec<(i64, i64)> =
-            plan(archives, &p).iter().map(|r| (r[0].min_offset, r.last().unwrap().max_offset)).collect();
-        assert_eq!(spans, vec![(0, 39), (40, 79)]);
-        // Alternating tiers: nothing has three of a kind in a row.
+        // 1000 beside four of 40: merging would rewrite 1000 to absorb 160.
+        let mut archives = vec![seg(0, 9, 1000)];
+        archives.extend((1..5).map(|i| seg(i * 10, i * 10 + 9, 40)));
+        assert_eq!(spans(&plan(archives, &p)), vec![(10, 49)]);
+        // Mixed sizes, none dominant: one run (the old tiers merged nothing).
         let mixed: Vec<_> = (0..8).map(|i| seg(i * 10, i * 10 + 9, if i % 2 == 0 { 100 } else { 40 })).collect();
-        assert!(plan(mixed, &p).is_empty());
+        assert_eq!(spans(&plan(mixed, &p)), vec![(0, 79)]);
+    }
+
+    /// The archives a 100M-record SearchBench load left on one partition
+    /// (MB, in offset order): no run of four shared a tier, so they never
+    /// merged. The last four together are under 1 GB and none is half of it.
+    #[test]
+    fn burst_archives_of_mixed_sizes_merge() {
+        const MB: u64 = 1024 * 1024;
+        let sizes = [36, 174, 452, 120, 300, 80];
+        let archives: Vec<_> = sizes.iter().enumerate().map(|(i, s)| seg(i as i64 * 10, i as i64 * 10 + 9, s * MB)).collect();
+        let runs = plan(archives, &MergePolicy::default());
+        assert_eq!(spans(&runs), vec![(20, 59)]);
+        assert!(runs[0].iter().map(|s| s.size_bytes).sum::<u64>() <= MergePolicy::default().target_bytes);
+    }
+
+    #[test]
+    fn small_archives_count_as_the_tier_base() {
+        // Under the base everything weighs the same: 1 KB beside 10 MB merges.
+        let p = tiered(1 << 30, 4, 16 * 1024 * 1024);
+        let archives = vec![seg(0, 9, 1024), seg(10, 19, 10 << 20), seg(20, 29, 2048), seg(30, 39, 4096)];
+        assert_eq!(spans(&plan(archives, &p)), vec![(0, 39)]);
     }
 
     /// Steady ingest of ~46 MB archives (one per sealed 250 MB WAL segment),
@@ -921,7 +994,7 @@ mod tests {
     }
 
     fn policy() -> MergePolicy {
-        MergePolicy { target_bytes: 64 * 1024 * 1024, min_run: 3, tier_base_bytes: 16 * 1024 * 1024, orphan_age: Duration::from_secs(3600), grace: Duration::ZERO }
+        MergePolicy { target_bytes: 64 * 1024 * 1024, min_run: 3, tier_base_bytes: 16 * 1024 * 1024, orphan_age: Duration::from_secs(3600), grace: Duration::ZERO, concurrency: 2 }
     }
 
     #[tokio::test]
