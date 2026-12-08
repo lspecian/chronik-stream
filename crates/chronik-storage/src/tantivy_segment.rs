@@ -136,8 +136,16 @@ pub struct SegmentMetadata {
     pub compression: CompressionType,
 }
 
+/// Indexing threads of an archive writer (see `with_index`).
+const ARCHIVE_WRITER_THREADS: usize = 2;
+/// Memory budget of an archive writer, shared by its threads.
+const ARCHIVE_WRITER_HEAP_BYTES: usize = 256 * 1024 * 1024;
+/// More live writers than this is logged: builds (at most 16 at once), merges
+/// and reindexes together stay under it.
+const LIVE_WRITERS_WARN: usize = 24;
+
 /// Diagnostic: number of TantivySegmentWriter instances currently alive.
-/// Each holds a live Tantivy IndexWriter (50MB budget + ~9 threads), so a
+/// Each holds a live Tantivy IndexWriter (256 MB budget + 2 threads), so a
 /// sustained high count means segment-indexing jobs are piling up while each
 /// holds a writer — the memory profile that OOM-killed nodes at scale.
 pub static LIVE_SEGMENT_WRITERS: std::sync::atomic::AtomicUsize =
@@ -187,7 +195,7 @@ impl TantivySegmentWriter {
         base_offset: i64,
         settings: tantivy::IndexSettings,
     ) -> Result<Self> {
-        let dir = tempfile::tempdir()
+        let dir = crate::scratch::tempdir()
             .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
         let index_dir = dir.path().join("index");
         fs::create_dir_all(&index_dir)
@@ -221,14 +229,19 @@ impl TantivySegmentWriter {
     ) -> Result<Self> {
         let (_, schema_fields) = SchemaFields::build_schema();
         text_analysis::register_analyzer(&index);
-        // 50 MB: three indexing threads. Fewer, larger Tantivy segments per
-        // archive (more threads with a bigger budget, or merging) measured
-        // slower to query at 10M records, and no faster to build in parallel.
-        let writer = index.writer(50_000_000)
+        // Two indexing threads sharing 256 MB. Archive builds run many at once
+        // (one per sealed segment, `CHRONIK_ARCHIVE_BUILD_CONCURRENCY`), so a
+        // build needs few threads; what it needs is a heap large enough that
+        // each thread flushes a few large Tantivy segments instead of dozens of
+        // small ones that the merge threads then rewrite again and again. With
+        // three threads sharing 50 MB, merging took ~30% of indexing CPU; two
+        // threads on 400 MB built a 1.1M-record segment in 11.6 s instead of
+        // 17.7 s (median, 16 builds at once on 32 cores).
+        let writer = index.writer_with_num_threads(ARCHIVE_WRITER_THREADS, ARCHIVE_WRITER_HEAP_BYTES)
             .map_err(|e| Error::Internal(format!("Failed to create Tantivy writer: {}", e)))?;
         let live = LIVE_SEGMENT_WRITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if live > 8 {
-            tracing::warn!(live, "TantivySegmentWriter instances piling up (each = 50MB writer budget + ~9 threads)");
+        if live > LIVE_WRITERS_WARN {
+            tracing::warn!(live, "TantivySegmentWriter instances piling up (each = 256 MB writer budget + 2 indexing threads)");
         }
 
         let metadata = SegmentMetadata {
@@ -523,7 +536,7 @@ impl TantivySegmentWriter {
             }
 
             // Create temp directory for serialization
-            let temp_dir = tempfile::tempdir()
+            let temp_dir = crate::scratch::tempdir()
                 .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
 
             // Serialize to tar.gz (BLOCKING: 391ms fsync, but now won't block WAL)
@@ -629,7 +642,7 @@ impl TantivySegmentReader {
     /// Deserialize a segment from a tar.gz file
     pub fn from_tar_gz(tar_gz_path: &Path) -> Result<Self> {
         // Create temp directory for extraction
-        let temp_dir = tempfile::tempdir()
+        let temp_dir = crate::scratch::tempdir()
             .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
 
         // Open and decompress tar.gz
@@ -665,7 +678,7 @@ impl TantivySegmentReader {
     /// This is more efficient than from_tar_gz() when data is already in memory
     pub fn from_tar_gz_bytes(tar_gz_bytes: &[u8]) -> Result<Self> {
         // Create temp directory for extraction
-        let temp_dir = tempfile::tempdir()
+        let temp_dir = crate::scratch::tempdir()
             .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
 
         // Decompress tar.gz from memory

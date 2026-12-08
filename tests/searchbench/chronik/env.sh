@@ -7,6 +7,7 @@
 : "${CHRONIK_KAFKA_PORT:=9092}"
 : "${CHRONIK_API_PORT:=6092}"
 : "${CHRONIK_TOPIC:=otel_logs}"
+: "${CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS:=5}"  # wait-covered polls it; the server default is 60
 RUN_DIR="${CHRONIK_DATA_DIR%/}.run"            # pid, log and loaded-row count; outside the data dir
 BOOTSTRAP="localhost:${CHRONIK_KAFKA_PORT}"
 API="http://127.0.0.1:${CHRONIK_API_PORT}"

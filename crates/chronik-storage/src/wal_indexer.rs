@@ -189,6 +189,9 @@ const MAX_SEGMENT_ATTEMPTS: u32 = 6;
 /// backoff cannot park a recoverable segment for hours.
 const MAX_SKIP_PASSES: u32 = 32;
 
+/// Most archive builds run at once by default (see `archive_build_concurrency`).
+const MAX_ARCHIVE_BUILDS: usize = 16;
+
 /// How long to wait after `attempts` consecutive failures, in indexing passes:
 /// 1, 2, 4, 8 … capped. Doubling is what turns a hot loop into a trickle; the
 /// cap is what keeps a transient failure from being punished like a permanent
@@ -1041,204 +1044,14 @@ impl WalIndexer {
     ) -> Result<IndexingStats> {
         let start_time = std::time::Instant::now();
         let mut stats = IndexingStats::default();
-
-        // v2.2.16: Force-seal stale segments before checking for sealed segments
-        // This ensures low-volume topics get indexed even if they don't produce
-        // enough data to trigger size-based segment rotation.
-        if config.stale_segment_seal_secs > 0 {
-            let sealed_count = wal_manager.seal_stale_segments(config.stale_segment_seal_secs).await;
-            if sealed_count > 0 {
-                debug!("Sealed {} stale segments before indexing", sealed_count);
-            }
-        }
-        // Partitions under pressure: seal what they hold now (see request_indexing).
-        for (topic, partition) in take_indexing_requests() {
-            match wal_manager.group_commit_wal().seal_partition(&topic, partition).await {
-                Ok(_) => debug!(topic = %topic, partition, "Sealed a partition under indexing pressure"),
-                Err(e) => warn!(topic = %topic, partition, "Could not seal a partition under indexing pressure: {}", e),
-            }
-        }
-
-        // Get list of sealed segments from WAL manager (v1.3.47+: direct call)
-        let sealed_segments = wal_manager.get_sealed_segments_with_size();
-
-        if sealed_segments.is_empty() {
-            debug!("No sealed segments to index");
-            return Ok(stats);
-        }
-
-        // Filter out segments already being indexed, and those already indexed
-        // at this exact size — a sealed segment is immutable, so re-reading it
-        // would republish byte-identical output (issue #19).
-        let mut segments_to_index = Vec::new();
         let mut segment_sizes: HashMap<String, u64> = HashMap::new();
-        let mut already_done = 0usize;
-        {
-            let in_progress = indexing_in_progress.read().await;
-            let done = indexed_segments.read().await;
-            for (segment, size) in sealed_segments {
-                if in_progress.contains(&segment) {
-                    continue;
-                }
-                if done.get(&segment) == Some(&size) {
-                    already_done += 1;
-                    continue;
-                }
-                segment_sizes.insert(segment.clone(), size);
-                segments_to_index.push(segment);
-            }
-        }
 
-        // Hold back segments that are serving a backoff, and drop the ones that
-        // have exhausted their attempts (issue #57). Without this a segment that
-        // cannot be indexed is retried at full speed every pass forever, and the
-        // I/O that costs is enough to time out `acks=all` produce on the whole
-        // broker.
-        let (held_back, quarantined) = {
-            let mut failures = segment_failures.write().await;
-            let before = segments_to_index.len();
-            let mut quarantined = 0usize;
-
-            segments_to_index.retain(|segment| match failures.get_mut(segment) {
-                None => true,
-                Some(retry) if retry.attempts >= MAX_SEGMENT_ATTEMPTS => {
-                    quarantined += 1;
-                    false
-                }
-                Some(retry) if retry.skip_passes > 0 => {
-                    retry.skip_passes -= 1;
-                    false
-                }
-                Some(_) => true,
-            });
-
-            (before - segments_to_index.len() - quarantined, quarantined)
-        };
-
-        if held_back > 0 || quarantined > 0 {
-            warn!(
-                backing_off = held_back,
-                quarantined,
-                max_attempts = MAX_SEGMENT_ATTEMPTS,
-                "Some WAL segments were not indexed this pass (previous failures). Their WAL \
-                 copies are kept, so their records are still served and replicated; a restart \
-                 retries them."
-            );
-        }
-
-        if segments_to_index.is_empty() {
-            debug!(
-                already_indexed = already_done,
-                "No new sealed segments to index"
-            );
+        let first = Self::pick_segments(
+            config, wal_manager, metadata_store, indexing_in_progress, indexed_segments,
+            segment_failures, absent_topic_passes, &mut segment_sizes, config.max_segments_per_run, true,
+        ).await;
+        if first.is_empty() {
             return Ok(stats);
-        }
-
-        info!(
-            count = segments_to_index.len(),
-            already_indexed = already_done,
-            "Found sealed WAL segments to index"
-        );
-
-        // Oldest first within each partition, then limit the run. The WAL lists
-        // sealed segments in no particular order, so a backlog was indexed —
-        // and cut to `max_segments_per_run` — in arbitrary order, and the hot
-        // buffer's flushed offset (the contiguous run cold holds) jumped ahead
-        // of segments still waiting.
-        segments_to_index.sort_by_cached_key(|segment| segment_order_key(segment));
-        segments_to_index.truncate(config.max_segments_per_run);
-
-        if segments_to_index.is_empty() {
-            debug!("All sealed segments already being indexed");
-            return Ok(stats);
-        }
-
-        // Orphan reclamation: drop segments whose topic no longer exists in
-        // metadata. DeleteTopics removes the topic from metadata and (v2.7.4+)
-        // its WAL dir, but WAL recovery on restart re-registers any on-disk
-        // segments that predate the fix — so the indexer would grind deleted
-        // topics forever (this is what clogged the cluster after the
-        // LongMemEval eval churned ~9K tenants). When we see an orphaned topic,
-        // cleanup_topic() removes its whole WAL dir from disk (freeing storage)
-        // and we skip its segments. Per-topic existence is cached for the run.
-        {
-            let mut checked: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-            let mut orphan_topics: HashSet<String> = HashSet::new();
-            for segment_id in &segments_to_index {
-                let topic = segment_id.split(':').next().unwrap_or("").to_string();
-                if topic.is_empty() {
-                    continue;
-                }
-                let exists = match checked.get(&topic) {
-                    Some(&e) => e,
-                    None => {
-                        let e = metadata_store
-                            .get_topic(&topic)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        checked.insert(topic.clone(), e);
-                        e
-                    }
-                };
-                if !exists {
-                    orphan_topics.insert(topic);
-                }
-            }
-
-            // Absent once is not absent. Message-WAL recovery finishes before
-            // the metadata catalog is populated, so on a restarting node every
-            // live topic is briefly missing from the catalog — and deleting its
-            // WAL directory on that basis destroys live data. Require the topic
-            // to be missing on `ORPHAN_CONFIRM_PASSES` consecutive passes, which
-            // spans several indexing intervals; a genuinely deleted topic is
-            // still reclaimed, just not within milliseconds of a restart.
-            {
-                let mut passes = absent_topic_passes.write().await;
-                orphan_topics = Self::confirm_orphans(&mut passes, orphan_topics);
-            }
-
-            if !orphan_topics.is_empty() {
-                for t in &orphan_topics {
-                    warn!(topic = %t, passes = ORPHAN_CONFIRM_PASSES,
-                        "WalIndexer: topic absent from metadata on every recent pass (orphaned) — reclaiming WAL storage");
-                    wal_manager.cleanup_topic(t).await;
-                }
-                segments_to_index
-                    .retain(|s| !orphan_topics.contains(s.split(':').next().unwrap_or("")));
-
-                // Forget what we indexed for those topics. A topic recreated
-                // under the same name restarts at segment 0, and a stale
-                // `segment_id → size` entry that happened to match would make
-                // us skip the new topic's first segment entirely.
-                let mut done = indexed_segments.write().await;
-                done.retain(|segment_id, _| {
-                    !orphan_topics.contains(segment_id.split(':').next().unwrap_or(""))
-                });
-            }
-
-            // Absent but not yet confirmed: leave it for a later pass rather
-            // than archive it. Either the topic was just deleted — and its
-            // deletion purges the archive, which this pass would refill — or
-            // this node has not heard of it yet, and will index it with its
-            // real configuration once it has. Not a failure: no backoff.
-            segments_to_index.retain(|segment_id| {
-                let topic = segment_id.split(':').next().unwrap_or("");
-                checked.get(topic).copied().unwrap_or(true)
-            });
-        }
-        if segments_to_index.is_empty() {
-            debug!("All pending segments were orphaned (topics deleted) — reclaimed, nothing to index");
-            return Ok(stats);
-        }
-
-        // Mark segments as being indexed
-        {
-            let mut in_progress = indexing_in_progress.write().await;
-            for segment in &segments_to_index {
-                in_progress.insert(segment.clone());
-            }
         }
 
         // Process each segment, in order. With build concurrency above 1 the
@@ -1246,28 +1059,49 @@ impl WalIndexer {
         // own tasks while earlier ones are published, so a partition with a
         // backlog archives several segments' worth of CPU at once instead of
         // one segment at a time.
-        let window = Self::archive_build_concurrency(config);
-        let mut ahead: std::collections::VecDeque<tokio::task::JoinHandle<Option<PreparedSegment>>> =
+        //
+        // Segments sealed while the run goes on join it (up to
+        // `max_segments_per_run` in all) as soon as the queue has room. A run
+        // used to index only what was sealed when it began: under a burst the
+        // first partition to reach indexing pressure started a run alone, the
+        // others reached it a moment later and waited for that run to end —
+        // ~30 s of one build on an otherwise idle machine, per run.
+        let window = Self::archive_build_concurrency();
+        let mut picked: Vec<String> = first.clone();
+        let mut queue: std::collections::VecDeque<String> = first.into();
+        let mut ahead: std::collections::VecDeque<(String, Option<tokio::task::JoinHandle<Option<PreparedSegment>>>)> =
             std::collections::VecDeque::new();
-        let mut next_to_prepare = 0;
-        for (n, segment_id) in segments_to_index.iter().enumerate() {
-            if window > 1 {
-                while next_to_prepare < segments_to_index.len() && next_to_prepare < n + window {
-                    ahead.push_back(tokio::spawn(Self::prepare_segment(
-                        wal_manager.clone(),
-                        metadata_store.clone(),
-                        segments_to_index[next_to_prepare].clone(),
-                    )));
-                    next_to_prepare += 1;
+        let mut processed = 0usize;
+        loop {
+            while ahead.len() < window {
+                let Some(segment) = queue.pop_front() else { break };
+                let prepare = (window > 1).then(|| {
+                    tokio::spawn(Self::prepare_segment(wal_manager.clone(), metadata_store.clone(), segment.clone()))
+                });
+                ahead.push_back((segment, prepare));
+            }
+            if queue.is_empty() && picked.len() < config.max_segments_per_run {
+                let more = Self::pick_segments(
+                    config, wal_manager, metadata_store, indexing_in_progress, indexed_segments,
+                    segment_failures, absent_topic_passes, &mut segment_sizes,
+                    config.max_segments_per_run - picked.len(), false,
+                ).await;
+                if !more.is_empty() {
+                    picked.extend(more.iter().cloned());
+                    queue.extend(more);
+                    continue;
                 }
             }
-            let prepared = match ahead.pop_front() {
+            let Some((segment_id, prepare)) = ahead.pop_front() else { break };
+            let prepared = match prepare {
                 Some(handle) => handle.await.ok().flatten(),
                 None => None,
             };
-            if n > 0 && config.segment_pause_ms > 0 {
+            if processed > 0 && config.segment_pause_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(config.segment_pause_ms)).await;
             }
+            processed += 1;
+            let segment_id = &segment_id;
             let errors_before = stats.errors;
             match Self::index_segment(
                 config,
@@ -1315,13 +1149,241 @@ impl WalIndexer {
         // Remove from in-progress set
         {
             let mut in_progress = indexing_in_progress.write().await;
-            for segment in &segments_to_index {
+            for segment in &picked {
                 in_progress.remove(segment);
             }
         }
 
         stats.duration_ms = start_time.elapsed().as_millis() as u64;
         Ok(stats)
+    }
+
+    /// Sealed segments to index next, oldest first per partition, at most
+    /// `limit`, marked in progress; their sizes go into `segment_sizes`.
+    ///
+    /// `first_pick` is the pick that starts a run: it seals stale partitions
+    /// and counts a pass for the retry backoff and for orphan confirmation.
+    /// Later picks within the run (segments sealed since) only seal partitions
+    /// under pressure and leave both counters alone, so a long run does not
+    /// age a backoff or confirm an absent topic faster than passes do.
+    #[allow(clippy::too_many_arguments)] // the indexer's state, as for the run itself
+    async fn pick_segments(
+        config: &WalIndexerConfig,
+        wal_manager: &Arc<WalManager>,
+        metadata_store: &Arc<dyn MetadataStore>,
+        indexing_in_progress: &Arc<RwLock<HashSet<String>>>,
+        indexed_segments: &Arc<RwLock<HashMap<String, u64>>>,
+        segment_failures: &Arc<RwLock<HashMap<String, SegmentRetry>>>,
+        absent_topic_passes: &Arc<RwLock<HashMap<String, u32>>>,
+        segment_sizes: &mut HashMap<String, u64>,
+        limit: usize,
+        first_pick: bool,
+    ) -> Vec<String> {
+        // v2.2.16: Force-seal stale segments before checking for sealed segments
+        // This ensures low-volume topics get indexed even if they don't produce
+        // enough data to trigger size-based segment rotation.
+        if first_pick && config.stale_segment_seal_secs > 0 {
+            let sealed_count = wal_manager.seal_stale_segments(config.stale_segment_seal_secs).await;
+            if sealed_count > 0 {
+                debug!("Sealed {} stale segments before indexing", sealed_count);
+            }
+        }
+        // Partitions under pressure: seal what they hold now (see request_indexing).
+        for (topic, partition) in take_indexing_requests() {
+            match wal_manager.group_commit_wal().seal_partition(&topic, partition).await {
+                Ok(_) => debug!(topic = %topic, partition, "Sealed a partition under indexing pressure"),
+                Err(e) => warn!(topic = %topic, partition, "Could not seal a partition under indexing pressure: {}", e),
+            }
+        }
+
+        // Get list of sealed segments from WAL manager (v1.3.47+: direct call)
+        let sealed_segments = wal_manager.get_sealed_segments_with_size();
+
+        if sealed_segments.is_empty() {
+            debug!("No sealed segments to index");
+            return Vec::new();
+        }
+
+        // Filter out segments already being indexed, and those already indexed
+        // at this exact size — a sealed segment is immutable, so re-reading it
+        // would republish byte-identical output (issue #19).
+        let mut segments_to_index = Vec::new();
+        let mut already_done = 0usize;
+        {
+            let in_progress = indexing_in_progress.read().await;
+            let done = indexed_segments.read().await;
+            for (segment, size) in sealed_segments {
+                if in_progress.contains(&segment) {
+                    continue;
+                }
+                if done.get(&segment) == Some(&size) {
+                    already_done += 1;
+                    continue;
+                }
+                segment_sizes.insert(segment.clone(), size);
+                segments_to_index.push(segment);
+            }
+        }
+
+        // Hold back segments that are serving a backoff, and drop the ones that
+        // have exhausted their attempts (issue #57). Without this a segment that
+        // cannot be indexed is retried at full speed every pass forever, and the
+        // I/O that costs is enough to time out `acks=all` produce on the whole
+        // broker.
+        let (held_back, quarantined) = {
+            let mut failures = segment_failures.write().await;
+            let before = segments_to_index.len();
+            let mut quarantined = 0usize;
+
+            segments_to_index.retain(|segment| match failures.get_mut(segment) {
+                None => true,
+                Some(retry) if retry.attempts >= MAX_SEGMENT_ATTEMPTS => {
+                    quarantined += 1;
+                    false
+                }
+                Some(retry) if retry.skip_passes > 0 => {
+                    if first_pick {
+                        retry.skip_passes -= 1;
+                    }
+                    false
+                }
+                Some(_) => true,
+            });
+
+            (before - segments_to_index.len() - quarantined, quarantined)
+        };
+
+        if first_pick && (held_back > 0 || quarantined > 0) {
+            warn!(
+                backing_off = held_back,
+                quarantined,
+                max_attempts = MAX_SEGMENT_ATTEMPTS,
+                "Some WAL segments were not indexed this pass (previous failures). Their WAL \
+                 copies are kept, so their records are still served and replicated; a restart \
+                 retries them."
+            );
+        }
+
+        if segments_to_index.is_empty() {
+            debug!(
+                already_indexed = already_done,
+                "No new sealed segments to index"
+            );
+            return Vec::new();
+        }
+
+        info!(
+            count = segments_to_index.len(),
+            already_indexed = already_done,
+            "Found sealed WAL segments to index"
+        );
+
+        // Oldest first within each partition, then limit the run. The WAL lists
+        // sealed segments in no particular order, so a backlog was indexed —
+        // and cut to `max_segments_per_run` — in arbitrary order, and the hot
+        // buffer's flushed offset (the contiguous run cold holds) jumped ahead
+        // of segments still waiting.
+        segments_to_index.sort_by_cached_key(|segment| segment_order_key(segment));
+        segments_to_index.truncate(limit);
+
+        if segments_to_index.is_empty() {
+            debug!("All sealed segments already being indexed");
+            return Vec::new();
+        }
+
+        // Orphan reclamation: drop segments whose topic no longer exists in
+        // metadata. DeleteTopics removes the topic from metadata and (v2.7.4+)
+        // its WAL dir, but WAL recovery on restart re-registers any on-disk
+        // segments that predate the fix — so the indexer would grind deleted
+        // topics forever (this is what clogged the cluster after the
+        // LongMemEval eval churned ~9K tenants). When we see an orphaned topic,
+        // cleanup_topic() removes its whole WAL dir from disk (freeing storage)
+        // and we skip its segments. Per-topic existence is cached for the run.
+        {
+            let mut checked: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+            let mut orphan_topics: HashSet<String> = HashSet::new();
+            for segment_id in &segments_to_index {
+                let topic = segment_id.split(':').next().unwrap_or("").to_string();
+                if topic.is_empty() {
+                    continue;
+                }
+                let exists = match checked.get(&topic) {
+                    Some(&e) => e,
+                    None => {
+                        let e = metadata_store
+                            .get_topic(&topic)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        checked.insert(topic.clone(), e);
+                        e
+                    }
+                };
+                if !exists {
+                    orphan_topics.insert(topic);
+                }
+            }
+
+            // Absent once is not absent. Message-WAL recovery finishes before
+            // the metadata catalog is populated, so on a restarting node every
+            // live topic is briefly missing from the catalog — and deleting its
+            // WAL directory on that basis destroys live data. Require the topic
+            // to be missing on `ORPHAN_CONFIRM_PASSES` consecutive passes, which
+            // spans several indexing intervals; a genuinely deleted topic is
+            // still reclaimed, just not within milliseconds of a restart.
+            if first_pick {
+                let mut passes = absent_topic_passes.write().await;
+                orphan_topics = Self::confirm_orphans(&mut passes, orphan_topics);
+            } else {
+                // Confirmation counts passes, not picks: excluded below, like
+                // any topic absent but not yet confirmed.
+                orphan_topics.clear();
+            }
+
+            if !orphan_topics.is_empty() {
+                for t in &orphan_topics {
+                    warn!(topic = %t, passes = ORPHAN_CONFIRM_PASSES,
+                        "WalIndexer: topic absent from metadata on every recent pass (orphaned) — reclaiming WAL storage");
+                    wal_manager.cleanup_topic(t).await;
+                }
+                segments_to_index
+                    .retain(|s| !orphan_topics.contains(s.split(':').next().unwrap_or("")));
+
+                // Forget what we indexed for those topics. A topic recreated
+                // under the same name restarts at segment 0, and a stale
+                // `segment_id → size` entry that happened to match would make
+                // us skip the new topic's first segment entirely.
+                let mut done = indexed_segments.write().await;
+                done.retain(|segment_id, _| {
+                    !orphan_topics.contains(segment_id.split(':').next().unwrap_or(""))
+                });
+            }
+
+            // Absent but not yet confirmed: leave it for a later pass rather
+            // than archive it. Either the topic was just deleted — and its
+            // deletion purges the archive, which this pass would refill — or
+            // this node has not heard of it yet, and will index it with its
+            // real configuration once it has. Not a failure: no backoff.
+            segments_to_index.retain(|segment_id| {
+                let topic = segment_id.split(':').next().unwrap_or("");
+                checked.get(topic).copied().unwrap_or(true)
+            });
+        }
+        if segments_to_index.is_empty() {
+            debug!("All pending segments were orphaned (topics deleted) — reclaimed, nothing to index");
+            return Vec::new();
+        }
+
+        // Mark segments as being indexed
+        {
+            let mut in_progress = indexing_in_progress.write().await;
+            for segment in &segments_to_index {
+                in_progress.insert(segment.clone());
+            }
+        }
+
+        segments_to_index
     }
 
     /// Note a failed pass for `segment_id` and set how long it waits.
@@ -1369,14 +1431,13 @@ impl WalIndexer {
         delete_after_index && errors_now == errors_at_start
     }
 
-    /// `(topic, partition)` of a WAL segment id `topic:partition:id`. Kafka topic
-    /// names cannot contain `:`, so splitting from the right is exact.
     /// How many sealed segments are prepared at once
-    /// (`CHRONIK_ARCHIVE_BUILD_CONCURRENCY`). Default: a quarter of the cores
-    /// the process may use, at most `max_concurrent_tasks` and at least 1;
-    /// each build is a Tantivy writer of up to 3 threads and 50 MB, plus the
-    /// segment's records in memory.
-    fn archive_build_concurrency(config: &WalIndexerConfig) -> usize {
+    /// (`CHRONIK_ARCHIVE_BUILD_CONCURRENCY`). Default: half the cores the
+    /// process may use, at most 16 and at least 1; each build is a Tantivy
+    /// writer of 2 threads and 256 MB, plus the segment's records in memory.
+    /// (Up to v2.22.2 a quarter of the cores and at most 4: on 32 cores a
+    /// backlog of 16 partitions archived with most cores idle.)
+    fn archive_build_concurrency() -> usize {
         if let Some(n) = std::env::var("CHRONIK_ARCHIVE_BUILD_CONCURRENCY")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1384,9 +1445,11 @@ impl WalIndexer {
             return n.max(1);
         }
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        (cores / 4).clamp(1, config.max_concurrent_tasks.max(1))
+        (cores / 2).clamp(1, MAX_ARCHIVE_BUILDS)
     }
 
+    /// `(topic, partition)` of a WAL segment id `topic:partition:id`. Kafka topic
+    /// names cannot contain `:`, so splitting from the right is exact.
     fn segment_partition(segment_id: &str) -> Option<(String, i32)> {
         let mut parts = segment_id.rsplitn(3, ':');
         let _id = parts.next()?;
@@ -2193,7 +2256,7 @@ impl WalIndexer {
             writer.write_batch(&canonical_record)?;
         }
 
-        let dir = tempfile::tempdir()
+        let dir = crate::scratch::tempdir()
             .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
         let (archive_path, metadata) = writer.commit_and_serialize(dir.path())?;
 

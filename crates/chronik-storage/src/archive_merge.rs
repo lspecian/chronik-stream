@@ -319,7 +319,7 @@ async fn convert_one(
 }
 
 async fn build_filter(store: &Arc<dyn ObjectStore>, key: &str) -> Result<()> {
-    let scratch = tempfile::tempdir().map_err(|e| Error::Internal(format!("{e}")))?;
+    let scratch = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("{e}")))?;
     let reader = open_source(store, key, scratch.path()).await?;
     let filter = tokio::task::spawn_blocking(move || TermFilter::build(reader.index()))
         .await
@@ -429,7 +429,7 @@ pub async fn merge_run(
     let key = merged_key(&first.object_store_path, first.min_offset, last.max_offset);
 
     // Open every source (kept alive until the merge is written).
-    let work = tempfile::tempdir().map_err(|e| Error::Internal(format!("merge temp dir: {e}")))?;
+    let work = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("merge temp dir: {e}")))?;
     let mut readers = Vec::with_capacity(run.len());
     for (i, s) in run.iter().enumerate() {
         readers.push(open_source(store, &s.object_store_path, &work.path().join(format!("src-{i}"))).await?);

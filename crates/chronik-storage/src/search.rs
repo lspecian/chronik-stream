@@ -119,7 +119,7 @@ impl SearchIndex {
     pub fn deserialize_from_bytes(data: &[u8]) -> Result<Self> {
         debug!("Deserializing search index from {} bytes", data.len());
         
-        let temp_dir = TempDir::new()?;
+        let temp_dir = crate::scratch::tempdir()?;
         let index_path = temp_dir.path();
         
         // Decompress and unpack
@@ -215,7 +215,7 @@ impl SearchIndex {
             let mut tar = Builder::new(encoder);
             
             // For in-memory indexes, we need to save to a temp directory first
-            let temp_dir = TempDir::new()?;
+            let temp_dir = crate::scratch::tempdir()?;
             let temp_path = temp_dir.path();
             
             // Clone the index to disk

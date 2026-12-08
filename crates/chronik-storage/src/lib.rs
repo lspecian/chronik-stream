@@ -22,6 +22,7 @@ pub mod tar_directory;
 pub mod archive_merge;
 pub mod reindex;
 pub mod archive_health;
+pub mod scratch;
 // v2.2.7 Phase 5: Deleted metadata_wal_adapter.rs (old WAL adapter, replaced by Raft)
 
 pub use canonical_record::{

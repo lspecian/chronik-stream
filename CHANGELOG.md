@@ -43,6 +43,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indexed as `connect`); `case_insensitive` is accepted. Test:
   `tests/cluster/e2e/search_query_dsl.sh`.
 
+### Changed
+
+- **Archive indexing is ~5x faster.** 20M log records into 16 partitions
+  (one node, 32 cores, NVMe) were all searchable 96 s after the load
+  began, 46 s after the last was produced; it was 529 s and 478 s. The
+  SearchBench 100M load (produce until every row is searchable) went from
+  2,889 s to 382 s, the same query results.
+  - Archives were built, merged and unpacked in the system temporary
+    directory, usually not the data disk: on a host with its data on NVMe
+    and its root on a spinning disk every build wrote there, and the CPUs
+    sat in iowait. Temporary files now go to `{data_dir}/tmp`
+    (`CHRONIK_SCRATCH_DIR`), emptied at boot.
+  - `CHRONIK_ARCHIVE_BUILD_CONCURRENCY` defaults to half the cores, at
+    most 16 (was a quarter, at most 4).
+  - Each archive writer has 2 threads sharing 256 MB (was 3 sharing
+    50 MB, whose many small segments made merging ~30% of the CPU).
+  - Segments sealed while an indexing run goes on join it: a burst's first
+    partition to reach indexing pressure no longer runs alone while the
+    others wait for the next run.
+  - English stemming remembers each thread's recent words (same terms as
+    before; stemming was ~12% of the CPU on log data).
+
 ## [2.22.2] - 2026-12-06
 
 ### Fixed

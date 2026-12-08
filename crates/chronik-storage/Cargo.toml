@@ -22,6 +22,8 @@ fastrand = "2.0"
 
 # Search
 tantivy = { workspace = true }
+# The stemmer Tantivy uses (same version), behind a cache (text_analysis).
+frostem = "1.20260821.8"
 
 # Serialization
 serde = { workspace = true }

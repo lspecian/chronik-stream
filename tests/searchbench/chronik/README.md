@@ -40,6 +40,7 @@ smoke scale's row count instead.
 | `CHRONIK_PARTITIONS` | `16` | topic partitions |
 | `SEARCHBENCH_LOAD_THREADS` | `8` | loader reader threads |
 | `CHRONIK_KAFKA_PORT` / `CHRONIK_API_PORT` / `CHRONIK_METRICS_PORT` | `9092` / `6092` / `13092` | |
+| `CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS` | `5` | how often the node checks every offset is searchable; `load` waits for two clean checks (server default 60) |
 
 ## What it does
 

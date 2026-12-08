@@ -420,7 +420,7 @@ impl ObjectStore for LocalBackend {
     #[instrument(skip(self))]
     async fn start_multipart_upload(&self, key: &str) -> ObjectStoreResult<MultipartUpload> {
         // For local storage, we'll simulate multipart uploads by creating a temporary directory
-        let temp_dir = std::env::temp_dir().join(format!("multipart_{}", uuid::Uuid::new_v4()));
+        let temp_dir = crate::scratch::root().join(format!("multipart_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir)
             .await
             .map_err(|e| ObjectStoreError::MultipartUploadError {

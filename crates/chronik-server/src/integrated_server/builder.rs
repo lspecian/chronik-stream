@@ -160,6 +160,11 @@ impl IntegratedKafkaServerBuilder {
             .context("Failed to create segments directory")?;
         debug!("Created segments directory: {}", segments_dir.display());
 
+        // Archive builds, merges and unpacks write their temporary files on
+        // the data disk, not the system /tmp (see chronik_storage::scratch).
+        chronik_storage::scratch::init(chronik_storage::scratch::dir_for(&data_dir))
+            .context("Failed to prepare the scratch directory")?;
+
         self.data_dir = Some(data_dir);
         self.segments_dir = Some(segments_dir);
 
