@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Sorted searches stop once nothing later can place.** A search sorted by
+  a numeric field read every match to keep its page: `error` sorted by
+  `Timestamp` read 8.8M records for 100. Each archive now carries, per block
+  of 1,024 documents, every numeric column's lowest and highest value
+  (`<segment>.bounds`, `column_bounds.rs`), so once a page is held the first
+  block that cannot beat it ends the archive; in newest-first archives a
+  timestamp sort reads a block or two. Archives written before (and the hot
+  index) bound the column with one pass over it. 100M log records
+  (SearchBench, dell-2), the eight sorted queries: hot 128–957 ms → 20–60
+  ms, cold after a restart 137–978 ms → 50–92 ms, same hits.
 - **Leading wildcards no longer walk the whole term dictionary.** A pattern
   with no fixed start on a JSON path (`*tion`, `*nnec*`) decoded every term
   at the path from Tantivy's dictionary, ~0.5 s per archive whose log bodies

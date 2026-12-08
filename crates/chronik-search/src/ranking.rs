@@ -250,12 +250,16 @@ fn rank_column_cache() -> &'static RankColumnCache {
     CACHE.get_or_init(Default::default)
 }
 
-/// Drops the cached rank columns of these segments (their archive was closed).
+/// Drops the cached rank columns and sort bounds of these segments (their
+/// archive was closed).
 pub(crate) fn forget_segments(ids: impl IntoIterator<Item = tantivy::index::SegmentId>) {
+    let ids: Vec<_> = ids.into_iter().collect();
     let mut guard = rank_column_cache().lock().unwrap();
-    for id in ids {
-        guard.0.remove(&id);
+    for id in &ids {
+        guard.0.remove(id);
     }
+    drop(guard);
+    crate::sort::forget_segments(&ids);
 }
 
 /// A segment's rank columns, opened once. Opening a column looks its name up

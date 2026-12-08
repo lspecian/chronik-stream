@@ -1,0 +1,54 @@
+//! Test helper: real archives, written by the indexer's writer, packed and
+//! opened in place as searches open them.
+
+use chronik_storage::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
+use chronik_storage::TantivySegmentReader;
+
+/// `segments` archives of `per` records each, record `o` (its offset) holding
+/// the JSON value `value(o)` and the record timestamp `1_700_000_000_000 + o`.
+pub(crate) fn archives(
+    segments: i64,
+    per: i64,
+    value: impl Fn(i64) -> serde_json::Value,
+) -> (tempfile::TempDir, Vec<TantivySegmentReader>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut readers = Vec::new();
+    for s in 0..segments {
+        let base = s * per;
+        let records = (base..base + per)
+            .map(|o| CanonicalRecordEntry {
+                offset: o,
+                timestamp: 1_700_000_000_000 + o,
+                key: None,
+                value: Some(value(o).to_string().into_bytes()),
+                headers: vec![],
+                attributes: 0,
+            })
+            .collect();
+        let batch = CanonicalRecord {
+            base_offset: base,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            is_transactional: false,
+            is_control: false,
+            compression: CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: 1_700_000_000_000 + base,
+            max_timestamp: 1_700_000_000_000 + base + per - 1,
+            records,
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        };
+        let mut w = chronik_storage::TantivySegmentWriter::new("t".into(), 0, base).unwrap();
+        w.write_batch(&batch).unwrap();
+        let out = dir.path().join(format!("out-{s}"));
+        let (tar, _) = w.commit_and_serialize(&out).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar).unwrap().unwrap();
+        reader.verify().unwrap();
+        readers.push(reader);
+    }
+    (dir, readers)
+}

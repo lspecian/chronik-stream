@@ -420,11 +420,11 @@ impl TantivySegmentWriter {
     /// Any other error is returned immediately: retrying a full disk or a
     /// permission problem just burns I/O on the indexer's thread.
     pub(crate) fn write_archive(output_path: &Path, index_dir: &Path, metadata_path: &Path) -> Result<()> {
-        // The segments' pattern term lists, packed with the index so leading
-        // wildcards need not walk the term dictionary (crate::pattern_terms).
-        // Optional: an archive without them is searched as before.
-        if let Err(e) = crate::pattern_terms::write_for_index(index_dir, crate::json_index::JSON_FIELD) {
-            tracing::warn!("could not write pattern term lists for {}: {}", index_dir.display(), e);
+        // The segments' pattern term lists and column bounds, packed with the
+        // index (crate::segment_files). Optional: an archive without them is
+        // searched as before.
+        if let Err(e) = crate::segment_files::write_for_index(index_dir) {
+            tracing::warn!("could not write the segment files for {}: {}", index_dir.display(), e);
         }
 
         let mut last: Option<std::io::Error> = None;
@@ -629,13 +629,13 @@ impl TantivySegmentReader {
             .validate_checksum()
             .map_err(|e| Error::Internal(format!("checking the archive: {e}")))?;
         let mut files: Vec<String> = damaged.iter().map(|p| p.display().to_string()).collect();
-        // The pattern term lists are not segment files, so Tantivy's check
-        // above passes them by; they carry its footer and checksum all the same.
+        // Chronik's own segment files (crate::segment_files) are not Tantivy's,
+        // so its check above passes them by; they carry its footer and checksum.
         let segments = self
             .index
             .searchable_segment_ids()
             .map_err(|e| Error::Internal(format!("checking the archive: {e}")))?;
-        files.extend(crate::pattern_terms::verify(self.index.directory(), segments));
+        files.extend(crate::segment_files::verify(self.index.directory(), segments));
         if files.is_empty() {
             return Ok(());
         }
@@ -963,7 +963,7 @@ mod tests {
         let segments = reader.index().searchable_segment_ids().unwrap();
         assert_eq!(lists.len(), segments.len());
         for segment in &segments {
-            assert!(crate::pattern_terms::read(reader.index().directory(), *segment).is_some());
+            assert!(crate::segment_files::read(reader.index().directory(), *segment, crate::pattern_terms::EXTENSION).is_some());
         }
 
         let (name, pos, len) = &lists[0];

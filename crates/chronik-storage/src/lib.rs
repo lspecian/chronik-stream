@@ -19,6 +19,8 @@ pub mod text_analysis;
 pub mod json_index;
 pub mod term_filter;
 pub mod pattern_terms;
+pub mod column_bounds;
+pub mod segment_files;
 pub mod tar_directory;
 pub mod archive_merge;
 pub mod reindex;

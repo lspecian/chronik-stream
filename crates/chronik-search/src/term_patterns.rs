@@ -277,7 +277,9 @@ impl PatternListWeight {
     /// The segment's matching documents from its list; `None` when it has no
     /// usable list.
     fn from_list(&self, reader: &SegmentReader) -> tantivy::Result<Option<BitSet>> {
-        let Some(bytes) = pattern_terms::read(&self.directory, reader.segment_id()) else { return Ok(None) };
+        let Some(bytes) = chronik_storage::segment_files::read(&self.directory, reader.segment_id(), pattern_terms::EXTENSION) else {
+            return Ok(None);
+        };
         let Ok(list) = PatternTerms::parse(bytes.as_slice()) else { return Ok(None) };
         let inverted = reader.inverted_index(self.field)?;
         let dict = inverted.terms();
@@ -491,58 +493,17 @@ mod tests {
         assert!(!has_fixed_start(""));
     }
 
-    /// Archives (packed and opened in place, as searches open them) whose
-    /// JSON `Body` holds many distinct terms.
+    /// Archives whose JSON `Body` holds many distinct terms.
     fn archives() -> (tempfile::TempDir, Vec<chronik_storage::TantivySegmentReader>) {
-        use chronik_storage::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
-        let dir = tempfile::tempdir().unwrap();
-        let mut readers = Vec::new();
-        for s in 0..3i64 {
-            let base = s * 3000;
-            let records = (base..base + 3000)
-                .map(|o| {
-                    let body = format!(
-                        "id{o:06}x connection{} refused tion{} {} reconnecting",
-                        o % 13,
-                        o % 5,
-                        ["alpha", "beta", "gamma", "delta"][o as usize % 4]
-                    );
-                    CanonicalRecordEntry {
-                        offset: o,
-                        timestamp: 1_700_000_000_000 + o,
-                        key: None,
-                        value: Some(serde_json::json!({"Body": body, "svc": format!("svc{}", o % 3)}).to_string().into_bytes()),
-                        headers: vec![],
-                        attributes: 0,
-                    }
-                })
-                .collect();
-            let batch = CanonicalRecord {
-                base_offset: base,
-                partition_leader_epoch: 0,
-                producer_id: -1,
-                producer_epoch: -1,
-                base_sequence: -1,
-                is_transactional: false,
-                is_control: false,
-                compression: CompressionType::None,
-                timestamp_type: TimestampType::CreateTime,
-                base_timestamp: 1_700_000_000_000 + base,
-                max_timestamp: 1_700_000_000_000 + base + 2999,
-                records,
-                compressed_records_wire_bytes: None,
-                original_v1_wire_format: None,
-                original_v2_wire_format: None,
-            };
-            let mut w = chronik_storage::TantivySegmentWriter::new("pt".into(), 0, base).unwrap();
-            w.write_batch(&batch).unwrap();
-            let out = dir.path().join(format!("out-{s}"));
-            let (tar, _) = w.commit_and_serialize(&out).unwrap();
-            let reader = chronik_storage::TantivySegmentReader::open_tar_file(&tar).unwrap().unwrap();
-            reader.verify().unwrap();
-            readers.push(reader);
-        }
-        (dir, readers)
+        crate::test_archives::archives(3, 3000, |o| {
+            let body = format!(
+                "id{o:06}x connection{} refused tion{} {} reconnecting",
+                o % 13,
+                o % 5,
+                ["alpha", "beta", "gamma", "delta"][o as usize % 4]
+            );
+            serde_json::json!({"Body": body, "svc": format!("svc{}", o % 3)})
+        })
     }
 
     fn docs(searcher: &tantivy::Searcher, q: &dyn Query) -> std::collections::HashSet<tantivy::DocAddress> {

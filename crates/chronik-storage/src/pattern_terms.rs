@@ -14,14 +14,14 @@
 //! are run through the automaton at all.
 //!
 //! One file per segment, `<segment id>.patterns`, written into the index
-//! directory before the archive is packed ([`write_for_index`]), so it travels
+//! directory before the archive is packed (`crate::segment_files`), so it travels
 //! inside the archive and opens with it. Terms are kept in term-dictionary
 //! order, grouped by path (one section per `path, end-of-path, string type`
 //! prefix), so a term's ordinal in the dictionary is its section's first
 //! ordinal plus its position: a match is looked up by ordinal, not by walking.
 //! The list is checked against the segment it describes (term count, document
 //! count) and, being written through Tantivy's directory, carries its file
-//! footer and checksum, checked with the archive's own ([`verify`]); an archive
+//! footer and checksum, checked with the archive's own (`segment_files::verify`); an archive
 //! without one, or with one that does not fit, is searched by walking the
 //! dictionary as before.
 //!
@@ -36,15 +36,11 @@
 //! bytes. Block `i` starts at term `64 * i`, so a substring hit is placed in
 //! its term by scanning at most one block.
 
-use std::path::Path;
-
 use chronik_common::{Error, Result};
-use std::io::Write as _;
+use tantivy::SegmentReader;
 
-use tantivy::directory::error::OpenReadError;
-use tantivy::directory::{Directory as _, ManagedDirectory, OwnedBytes, TerminatingWrite as _};
-use tantivy::index::SegmentId;
-use tantivy::{Index, SegmentReader};
+/// The extension of a segment's pattern term list (`crate::segment_files`).
+pub const EXTENSION: &str = "patterns";
 
 const MAGIC: &[u8; 4] = b"CPT1";
 const HEADER_LEN: usize = 4 + 8 + 4 + 4;
@@ -55,38 +51,10 @@ const STRING_TYPE: u8 = b's';
 /// Ends the path in a JSON term.
 const END_OF_PATH: u8 = 0;
 
-/// The list's file name for a segment.
-pub fn file_name(segment: SegmentId) -> String {
-    format!("{}.patterns", segment.uuid_string())
-}
-
-/// Write a pattern term list for every segment of the index in `index_dir`
-/// (an index with no JSON field gets none).
-pub fn write_for_index(index_dir: &Path, json_field: &str) -> Result<()> {
-    let index = Index::open_in_dir(index_dir).map_err(|e| Error::Internal(format!("open {}: {e}", index_dir.display())))?;
-    let Ok(field) = index.schema().get_field(json_field) else { return Ok(()) };
-    let reader = index
-        .reader_builder()
-        .reload_policy(tantivy::ReloadPolicy::Manual)
-        .try_into()
-        .map_err(|e: tantivy::TantivyError| Error::Internal(format!("reader: {e}")))?;
-    let searcher = reader.searcher();
-    let directory = index.directory();
-    for segment in searcher.segment_readers() {
-        let bytes = build(segment, field)?;
-        let name = file_name(segment.segment_id());
-        let failed = |e: &dyn std::fmt::Display| Error::Internal(format!("write {name} in {}: {e}", index_dir.display()));
-        // A retried pack of the same index writes the list again.
-        let _ = directory.delete(Path::new(&name));
-        let mut file = directory.open_write(Path::new(&name)).map_err(|e| failed(&e))?;
-        file.write_all(&bytes).map_err(|e| failed(&e))?;
-        file.terminate().map_err(|e| failed(&e))?;
-    }
-    Ok(())
-}
-
-/// The list of one segment's string terms in `field`.
-pub fn build(segment: &SegmentReader, field: tantivy::schema::Field) -> Result<Vec<u8>> {
+/// The list of one segment's string terms in `field`, and the paths of the
+/// field holding numbers (for [`crate::column_bounds`], found on the same walk
+/// of the dictionary).
+pub fn build(segment: &SegmentReader, field: tantivy::schema::Field) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let inverted = segment.inverted_index(field).map_err(|e| Error::Internal(format!("{e}")))?;
     let dict = inverted.terms();
     let mut out = Vec::with_capacity(HEADER_LEN);
@@ -99,8 +67,14 @@ pub fn build(segment: &SegmentReader, field: tantivy::schema::Field) -> Result<V
     let mut current: Option<SectionBuilder> = None;
     let mut stream = dict.stream().map_err(|e| Error::Internal(format!("{e}")))?;
     let mut ord = 0u64;
+    let mut number_paths: Vec<Vec<u8>> = Vec::new();
     while stream.advance() {
         let key = stream.key();
+        if let Some(path) = number_path(key) {
+            if number_paths.last().map(Vec::as_slice) != Some(path) {
+                number_paths.push(path.to_vec());
+            }
+        }
         if let Some(prefix_len) = string_prefix_len(key) {
             let (prefix, text) = key.split_at(prefix_len);
             if current.as_ref().map_or(true, |s| s.prefix != prefix) {
@@ -119,7 +93,16 @@ pub fn build(segment: &SegmentReader, field: tantivy::schema::Field) -> Result<V
         sections += 1;
     }
     out[16..20].copy_from_slice(&sections.to_le_bytes());
-    Ok(out)
+    number_paths.sort();
+    number_paths.dedup();
+    Ok((out, number_paths))
+}
+
+/// The path of a JSON term holding a number, date or boolean (type codes of
+/// Tantivy's JSON terms).
+fn number_path(key: &[u8]) -> Option<&[u8]> {
+    let end = key.iter().position(|&b| b == END_OF_PATH)?;
+    matches!(key.get(end + 1), Some(b'i' | b'u' | b'f' | b'd' | b'o')).then(|| &key[..end])
 }
 
 /// Length of the `path, end-of-path, string type` prefix of a JSON string term.
@@ -170,26 +153,6 @@ impl SectionBuilder {
             out.extend_from_slice(&b.to_le_bytes());
         }
     }
-}
-
-/// The lists of these segments that fail their checksum, by file name. A
-/// segment without a list has nothing to fail.
-pub fn verify(directory: &ManagedDirectory, segments: impl IntoIterator<Item = SegmentId>) -> Vec<String> {
-    let mut damaged = Vec::new();
-    for segment in segments {
-        let name = file_name(segment);
-        match directory.validate_checksum(Path::new(&name)) {
-            Ok(true) | Err(OpenReadError::FileDoesNotExist(_)) => {}
-            Ok(false) | Err(_) => damaged.push(name),
-        }
-    }
-    damaged
-}
-
-/// A segment's list, without its footer; `None` when it has none or it
-/// cannot be read.
-pub fn read(directory: &ManagedDirectory, segment: SegmentId) -> Option<OwnedBytes> {
-    directory.open_read(Path::new(&file_name(segment))).ok()?.read_bytes().ok()
 }
 
 /// A list as read from an archive.
@@ -357,7 +320,7 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use tantivy::schema::{Schema, TEXT};
-    use tantivy::{doc, IndexWriter, TantivyDocument, Term};
+    use tantivy::{doc, Index, IndexWriter, TantivyDocument, Term};
 
     fn json_index(bodies: &[&str]) -> (tempfile::TempDir, tantivy::schema::Field) {
         let dir = tempfile::tempdir().unwrap();
@@ -411,13 +374,13 @@ mod tests {
         let words: Vec<String> = (0..500).map(|i| format!("w{i:04}x connection{}", i % 7)).collect();
         let bodies: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
         let (dir, json) = json_index(&bodies);
-        write_for_index(dir.path(), "_json").unwrap();
+        crate::segment_files::write_for_index(dir.path()).unwrap();
         let index = Index::open_in_dir(dir.path()).unwrap();
         let searcher = index.reader().unwrap().searcher();
         assert_eq!(searcher.segment_readers().len(), 1);
         let seg = &searcher.segment_readers()[0];
-        assert!(verify(index.directory(), [seg.segment_id()]).is_empty());
-        let bytes = read(index.directory(), seg.segment_id()).unwrap();
+        assert!(crate::segment_files::verify(index.directory(), [seg.segment_id()]).is_empty());
+        let bytes = crate::segment_files::read(index.directory(), seg.segment_id(), EXTENSION).unwrap();
         let list = PatternTerms::parse(&bytes).unwrap();
         assert_eq!(list.dictionary_terms, seg.inverted_index(json).unwrap().terms().num_terms() as u64);
         assert_eq!(list.max_doc, seg.max_doc());
@@ -448,25 +411,25 @@ mod tests {
     #[test]
     fn a_damaged_list_is_refused_and_never_panics() {
         let (dir, _) = json_index(&["alpha beta", "gamma delta"]);
-        write_for_index(dir.path(), "_json").unwrap();
+        crate::segment_files::write_for_index(dir.path()).unwrap();
         let segment = Index::open_in_dir(dir.path()).unwrap().searchable_segment_ids().unwrap()[0];
-        let path = dir.path().join(file_name(segment));
+        let path = dir.path().join(crate::segment_files::file_name(segment, EXTENSION));
         let file = std::fs::read(&path).unwrap();
-        let verify_on_disk = || verify(Index::open_in_dir(dir.path()).unwrap().directory(), [segment]);
+        let verify_on_disk = || crate::segment_files::verify(Index::open_in_dir(dir.path()).unwrap().directory(), [segment]);
         assert!(verify_on_disk().is_empty());
         // Any damaged byte, the footer's included, fails the check.
         for i in 0..file.len() {
             let mut bad = file.clone();
             bad[i] ^= 0x5a;
             std::fs::write(&path, &bad).unwrap();
-            assert_eq!(verify_on_disk(), vec![file_name(segment)], "flip at {i} passed the checksum");
+            assert_eq!(verify_on_disk(), vec![crate::segment_files::file_name(segment, EXTENSION)], "flip at {i} passed the checksum");
         }
         std::fs::write(&path, &file).unwrap();
         assert!(verify_on_disk().is_empty());
 
         // Reading a damaged list (as a search would, if its checks had not
         // run) may fail but never panics.
-        let body = read(Index::open_in_dir(dir.path()).unwrap().directory(), segment).unwrap();
+        let body = crate::segment_files::read(Index::open_in_dir(dir.path()).unwrap().directory(), segment, EXTENSION).unwrap();
         let body = body.as_slice();
         let read_all = |bytes: &[u8]| {
             if let Ok(list) = PatternTerms::parse(bytes) {

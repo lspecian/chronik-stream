@@ -17,6 +17,8 @@ pub mod legacy_index;
 pub mod topic_aggs;
 pub mod result_cache;
 pub mod term_patterns;
+#[cfg(test)]
+mod test_archives;
 
 pub use api::SearchApi;
 
