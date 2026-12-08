@@ -41,6 +41,8 @@ snap = { workspace = true }
 
 # Checksum
 crc32fast = { workspace = true }
+# Substring search over pattern term lists (pattern_terms.rs)
+memchr = "2"
 libc = "0.2"
 crc32c = "0.6"  # For Kafka CRC-32C (Castagnoli)
 hex = "0.4"  # For debug hex dumps

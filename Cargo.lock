@@ -1877,6 +1877,7 @@ dependencies = [
  "hmac 0.12.1",
  "instant-distance",
  "libc",
+ "memchr",
  "memmap2",
  "opendal",
  "parking_lot 0.12.5",

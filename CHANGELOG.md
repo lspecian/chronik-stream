@@ -52,6 +52,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Leading wildcards no longer walk the whole term dictionary.** A pattern
+  with no fixed start on a JSON path (`*tion`, `*nnec*`) decoded every term
+  at the path from Tantivy's dictionary, ~0.5 s per archive whose log bodies
+  hold a million distinct terms, whether anything matched or not. Each
+  archive now carries its segments' string terms laid out flat
+  (`<segment>.patterns` inside the archive, with Tantivy's footer and
+  checksum, checked with the archive; `pattern_terms.rs`): terms holding the
+  pattern's longest literal are found by substring search, only they run the
+  automaton, and each match is looked up in the dictionary. 100M log records
+  (SearchBench, dell-2): `*tion` 3.8 s → 36 ms, `*nnec*` 3.5 s → 48 ms, same
+  counts; the lists add 2.9% to the archives. Archives written before this
+  (reindex rewrites them) and the hot index walk as before.
 - **Bool filters cost only what they can exclude.** A filter matching every
   document of an archive (a time range holding all of it) is left out
   there, one matching nothing skips the archive, and a count with nothing

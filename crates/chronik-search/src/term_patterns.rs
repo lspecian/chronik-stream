@@ -11,12 +11,24 @@
 //! shares one term dictionary, each term being `path, end-of-path, type, text`,
 //! so a pattern on a JSON path is run behind that fixed prefix
 //! ([`PrefixedAutomaton`]) over the dictionary range holding that path.
+//!
+//! A pattern with no fixed start (`*tion`) prunes nothing in the dictionary,
+//! so walking it decodes every term at the path. On an archive that carries
+//! pattern term lists (`chronik_storage::pattern_terms`) such a pattern on a
+//! JSON path is matched against the list instead ([`PatternListWeight`]):
+//! terms containing a literal the pattern requires are found by substring
+//! search, run through the automaton, and their postings looked up by ordinal.
+//! Same matches, a fraction of the time; without a list, or with one that does
+//! not fit the segment, the dictionary is walked as before.
 
 use std::sync::Arc;
 
-use tantivy::query::{AutomatonWeight, EnableScoring, Query, Weight};
-use tantivy::schema::Field;
-use tantivy::Term;
+use chronik_storage::pattern_terms::{self, PatternTerms};
+use tantivy::directory::ManagedDirectory;
+use tantivy::index::SegmentReader;
+use tantivy::query::{AutomatonWeight, BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::{BitSet, DocId, Score, TantivyError, Term};
 use tantivy_fst::{Automaton, Regex};
 
 use chronik_common::{Error, Result};
@@ -131,6 +143,10 @@ pub struct TermPatternQuery {
     /// For a JSON path: the term-dictionary bytes every string term at that
     /// path starts with.
     json_prefix: Option<Box<[u8]>>,
+    /// For a pattern on a JSON path with no fixed start: the longest literal
+    /// every match contains (possibly empty), to match it against an archive's
+    /// pattern term lists instead of walking the dictionary.
+    list_needle: Option<Box<[u8]>>,
 }
 
 impl TermPatternQuery {
@@ -142,7 +158,7 @@ impl TermPatternQuery {
 
     /// `pattern` against the terms of a schema field.
     pub fn on_field(field: Field, pattern: &str) -> Result<Self> {
-        Ok(Self { field, regex: Self::compile(pattern)?, json_prefix: None })
+        Ok(Self { field, regex: Self::compile(pattern)?, json_prefix: None, list_needle: None })
     }
 
     /// `pattern` against the string terms at `path` of a JSON field.
@@ -153,20 +169,195 @@ impl TermPatternQuery {
             field: json_field,
             regex: Self::compile(pattern)?,
             json_prefix: Some(term.serialized_value_bytes().into()),
+            list_needle: (!has_fixed_start(pattern)).then(|| required_literal(pattern).into_bytes().into()),
         })
     }
 }
 
+/// Whether the regex starts with a literal character, so the dictionary walk
+/// prunes from its first byte. Only a matter of speed: both ways of matching
+/// give the same terms.
+fn has_fixed_start(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    match chars.next() {
+        None => false,
+        Some('\\') => chars.next().is_some_and(|c| REGEX_META.contains(&c)),
+        Some(c) => !REGEX_META.contains(&c),
+    }
+}
+
+/// The longest run of literal characters every match of the regex contains,
+/// or `""` when none is known. Patterns with groups, alternatives, classes or
+/// counted repeats are not analyzed (`""`): the answer is a filter, so it may
+/// say less than it could but never more.
+fn required_literal(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (mut best, mut run) = (String::new(), String::new());
+    let flush = |run: &mut String, best: &mut String| {
+        if run.len() > best.len() {
+            *best = std::mem::take(run);
+        }
+        run.clear();
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        // One unit of the pattern: a literal character or something else.
+        let (literal, next) = match chars[i] {
+            '|' | '(' | ')' | '[' | ']' | '{' | '}' => return String::new(),
+            '\\' => match chars.get(i + 1) {
+                Some(&c) if REGEX_META.contains(&c) => (Some(c), i + 2),
+                _ => return String::new(), // a class escape (`\d`) or a dangling one
+            },
+            c if REGEX_META.contains(&c) => (None, i + 1),
+            c => (Some(c), i + 1),
+        };
+        match (chars.get(next), literal) {
+            // Optional: the run cannot continue through it.
+            (Some('*') | Some('?'), _) => {
+                flush(&mut run, &mut best);
+                i = next + 1;
+            }
+            // Repeated: present, but the run ends with it.
+            (Some('+'), Some(c)) => {
+                run.push(c);
+                flush(&mut run, &mut best);
+                i = next + 1;
+            }
+            (_, Some(c)) => {
+                run.push(c);
+                i = next;
+            }
+            (_, None) => {
+                flush(&mut run, &mut best);
+                i = next;
+            }
+        }
+    }
+    flush(&mut run, &mut best);
+    best
+}
+
 impl Query for TermPatternQuery {
-    fn weight(&self, _scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(match &self.json_prefix {
-            None => Box::new(AutomatonWeight::<Regex>::new(self.field, self.regex.clone())),
-            Some(prefix) => Box::new(AutomatonWeight::new_for_json_path(
-                self.field,
-                PrefixedAutomaton { prefix: prefix.clone(), inner: RegexRef(self.regex.clone()) },
-                prefix,
-            )),
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let Some(prefix) = &self.json_prefix else {
+            return Ok(Box::new(AutomatonWeight::<Regex>::new(self.field, self.regex.clone())));
+        };
+        let walk = AutomatonWeight::new_for_json_path(
+            self.field,
+            PrefixedAutomaton { prefix: prefix.clone(), inner: RegexRef(self.regex.clone()) },
+            prefix,
+        );
+        Ok(match (&self.list_needle, scoring.searcher()) {
+            (Some(needle), Some(searcher)) => Box::new(PatternListWeight {
+                field: self.field,
+                prefix: prefix.clone(),
+                needle: needle.clone(),
+                regex: self.regex.clone(),
+                directory: searcher.index().directory().clone(),
+                walk,
+            }),
+            _ => Box::new(walk),
         })
+    }
+}
+
+/// A pattern on a JSON path matched against each segment's pattern term list
+/// when it has one, by walking the term dictionary when not.
+struct PatternListWeight {
+    field: Field,
+    prefix: Box<[u8]>,
+    needle: Box<[u8]>,
+    regex: Arc<Regex>,
+    /// The index's files, where the segments' lists are.
+    directory: ManagedDirectory,
+    walk: AutomatonWeight<PrefixedAutomaton<RegexRef>>,
+}
+
+impl PatternListWeight {
+    /// The segment's matching documents from its list; `None` when it has no
+    /// usable list.
+    fn from_list(&self, reader: &SegmentReader) -> tantivy::Result<Option<BitSet>> {
+        let Some(bytes) = pattern_terms::read(&self.directory, reader.segment_id()) else { return Ok(None) };
+        let Ok(list) = PatternTerms::parse(bytes.as_slice()) else { return Ok(None) };
+        let inverted = reader.inverted_index(self.field)?;
+        let dict = inverted.terms();
+        if list.dictionary_terms != dict.num_terms() as u64 || list.max_doc != reader.max_doc() {
+            return Ok(None);
+        }
+        let mut docs = BitSet::with_max_value(reader.max_doc());
+        let section = match list.section(&self.prefix) {
+            Ok(Some(section)) => section,
+            Ok(None) => return Ok(Some(docs)), // no string term at this path
+            Err(_) => return Ok(None),
+        };
+        if section.first_ord + section.terms as u64 > list.dictionary_terms {
+            return Ok(None);
+        }
+        let mut matched: Vec<&[u8]> = Vec::new();
+        let scanned = section.for_each_containing(&self.needle, |_, text| {
+            if matches(&self.regex, text) {
+                matched.push(text);
+            }
+        });
+        if scanned.is_err() {
+            return Ok(None);
+        }
+        // Each match is looked up by its term (Tantivy's dictionary wrapper
+        // does not offer lookup by ordinal), which also proves the list agrees
+        // with the dictionary: a term it does not hold sends the segment back
+        // to the walk.
+        let mut term = self.prefix.to_vec();
+        for text in matched {
+            term.truncate(self.prefix.len());
+            term.extend_from_slice(text);
+            let Some(info) = dict.get(&term)? else { return Ok(None) };
+            let mut postings = inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
+            loop {
+                let block = postings.docs();
+                if block.is_empty() {
+                    break;
+                }
+                for &doc in block {
+                    docs.insert(doc);
+                }
+                postings.advance();
+            }
+        }
+        Ok(Some(docs))
+    }
+}
+
+/// Whether the regex matches the whole of `text`.
+fn matches(regex: &Regex, text: &[u8]) -> bool {
+    let mut state = regex.start();
+    for &b in text {
+        state = regex.accept(&state, b);
+        if !regex.can_match(&state) {
+            return false;
+        }
+    }
+    regex.is_match(&state)
+}
+
+impl Weight for PatternListWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        match self.from_list(reader)? {
+            Some(docs) => {
+                #[cfg(test)]
+                tests::LIST_SEGMENTS.with(|n| n.set(n.get() + 1));
+                Ok(Box::new(ConstScorer::new(BitSetDocSet::from(docs), boost)))
+            }
+            None => self.walk.scorer(reader, boost),
+        }
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let mut scorer = self.scorer(reader, 1.0)?;
+        if scorer.seek(doc) == doc {
+            Ok(Explanation::new("AutomatonScorer", 1.0))
+        } else {
+            Err(TantivyError::InvalidArgument("Document does not exist".to_string()))
+        }
     }
 }
 
@@ -268,5 +459,145 @@ mod tests {
         let (_, text, json) = index();
         assert!(TermPatternQuery::on_field(text, "(unclosed").is_err());
         assert!(TermPatternQuery::on_json_path(json, "Body", "[a-").is_err());
+    }
+
+    thread_local! {
+        /// Segments this thread matched from a pattern term list.
+        pub(super) static LIST_SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn required_literals_and_fixed_starts() {
+        for (pattern, want) in [
+            (".*tion", "tion"),
+            (".*nnec.*", "nnec"),
+            (&wildcard_regex("*a?bcd*ef"), "bcd"),
+            ("ab*cdef", "cdef"),   // `b` is optional
+            ("x+yz", "yz"),        // the run ends at a repeat: `x`, then `yz`
+            (r".*a\.b.*", "a.b"),
+            (".*(ab|cd).*", ""),
+            ("[a-z]+tion", ""),
+            (r"\d+tion", ""),
+            ("a{2}bc", ""),
+            (".*", ""),
+        ] {
+            assert_eq!(required_literal(pattern), want, "{pattern}");
+        }
+        assert!(has_fixed_start("conn.*"));
+        assert!(has_fixed_start(r"\.x.*"));
+        assert!(!has_fixed_start(".*tion"));
+        assert!(!has_fixed_start("[ab]c"));
+        assert!(!has_fixed_start(r"\d"));
+        assert!(!has_fixed_start(""));
+    }
+
+    /// Archives (packed and opened in place, as searches open them) whose
+    /// JSON `Body` holds many distinct terms.
+    fn archives() -> (tempfile::TempDir, Vec<chronik_storage::TantivySegmentReader>) {
+        use chronik_storage::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
+        let dir = tempfile::tempdir().unwrap();
+        let mut readers = Vec::new();
+        for s in 0..3i64 {
+            let base = s * 3000;
+            let records = (base..base + 3000)
+                .map(|o| {
+                    let body = format!(
+                        "id{o:06}x connection{} refused tion{} {} reconnecting",
+                        o % 13,
+                        o % 5,
+                        ["alpha", "beta", "gamma", "delta"][o as usize % 4]
+                    );
+                    CanonicalRecordEntry {
+                        offset: o,
+                        timestamp: 1_700_000_000_000 + o,
+                        key: None,
+                        value: Some(serde_json::json!({"Body": body, "svc": format!("svc{}", o % 3)}).to_string().into_bytes()),
+                        headers: vec![],
+                        attributes: 0,
+                    }
+                })
+                .collect();
+            let batch = CanonicalRecord {
+                base_offset: base,
+                partition_leader_epoch: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                is_transactional: false,
+                is_control: false,
+                compression: CompressionType::None,
+                timestamp_type: TimestampType::CreateTime,
+                base_timestamp: 1_700_000_000_000 + base,
+                max_timestamp: 1_700_000_000_000 + base + 2999,
+                records,
+                compressed_records_wire_bytes: None,
+                original_v1_wire_format: None,
+                original_v2_wire_format: None,
+            };
+            let mut w = chronik_storage::TantivySegmentWriter::new("pt".into(), 0, base).unwrap();
+            w.write_batch(&batch).unwrap();
+            let out = dir.path().join(format!("out-{s}"));
+            let (tar, _) = w.commit_and_serialize(&out).unwrap();
+            let reader = chronik_storage::TantivySegmentReader::open_tar_file(&tar).unwrap().unwrap();
+            reader.verify().unwrap();
+            readers.push(reader);
+        }
+        (dir, readers)
+    }
+
+    fn docs(searcher: &tantivy::Searcher, q: &dyn Query) -> std::collections::HashSet<tantivy::DocAddress> {
+        searcher.search(q, &tantivy::collector::DocSetCollector).unwrap()
+    }
+
+    #[test]
+    fn leading_wildcards_on_archives_use_their_lists_and_match_the_walk() {
+        let (_dir, readers) = archives();
+        for (s, reader) in readers.iter().enumerate() {
+            let searcher = reader.searcher();
+            let json = searcher.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+            for (path, pattern, listed) in [
+                ("Body", wildcard_regex("*tion"), true),
+                ("Body", wildcard_regex("*nnec*"), true),
+                ("Body", wildcard_regex("*0012*"), true),
+                ("Body", wildcard_regex("?onnect*"), true),
+                ("Body", wildcard_regex("*x"), true),
+                ("Body", wildcard_regex("*zzz*"), true),
+                ("Body", wildcard_regex("*"), true),
+                ("Body", ".*(alpha|delta)".to_string(), true),
+                ("Body", "[a-c].*".to_string(), true),
+                ("svc", wildcard_regex("*1"), true),
+                ("missing", wildcard_regex("*a*"), true),
+                // A fixed start walks the dictionary, which prunes.
+                ("Body", wildcard_regex("conn*"), false),
+            ] {
+                let query = TermPatternQuery::on_json_path(json, path, &pattern).unwrap();
+                let walk = TermPatternQuery { list_needle: None, ..query.clone() };
+                LIST_SEGMENTS.with(|n| n.set(0));
+                let got = docs(&searcher, &query);
+                let used = LIST_SEGMENTS.with(|n| n.get());
+                let want = docs(&searcher, &walk);
+                assert_eq!(got, want, "{path} {pattern}");
+                assert_eq!(used == searcher.segment_readers().len(), listed, "{path} {pattern}: {used} segments from lists");
+                assert_eq!(LIST_SEGMENTS.with(|n| n.get()), used, "the walk used a list");
+            }
+            // Sanity: the patterns found what they should.
+            let count = |pattern: &str| docs(&searcher, &TermPatternQuery::on_json_path(json, "Body", &wildcard_regex(pattern)).unwrap()).len();
+            assert_eq!(count("*nnec*"), 3000);
+            assert_eq!(count("*zzz*"), 0);
+            let base = s as i64 * 3000;
+            let ids = (base..base + 3000).filter(|o| format!("id{o:06}x").contains("0012")).count();
+            assert_eq!(count("*0012*"), ids);
+        }
+    }
+
+    #[test]
+    fn an_index_without_lists_is_walked() {
+        // The hot index (in memory, no list files) and archives written before
+        // lists existed take the walk, with the same answers.
+        let (index, _, json) = index();
+        let searcher = index.reader().unwrap().searcher();
+        LIST_SEGMENTS.with(|n| n.set(0));
+        assert_eq!(docs(&searcher, &TermPatternQuery::on_json_path(json, "Body", &wildcard_regex("*nnec*")).unwrap()).len(), 1);
+        assert_eq!(LIST_SEGMENTS.with(|n| n.get()), 0);
     }
 }

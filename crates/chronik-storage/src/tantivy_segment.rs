@@ -420,6 +420,13 @@ impl TantivySegmentWriter {
     /// Any other error is returned immediately: retrying a full disk or a
     /// permission problem just burns I/O on the indexer's thread.
     pub(crate) fn write_archive(output_path: &Path, index_dir: &Path, metadata_path: &Path) -> Result<()> {
+        // The segments' pattern term lists, packed with the index so leading
+        // wildcards need not walk the term dictionary (crate::pattern_terms).
+        // Optional: an archive without them is searched as before.
+        if let Err(e) = crate::pattern_terms::write_for_index(index_dir, crate::json_index::JSON_FIELD) {
+            tracing::warn!("could not write pattern term lists for {}: {}", index_dir.display(), e);
+        }
+
         let mut last: Option<std::io::Error> = None;
 
         for attempt in 1..=Self::TAR_ATTEMPTS {
@@ -621,10 +628,17 @@ impl TantivySegmentReader {
             .index
             .validate_checksum()
             .map_err(|e| Error::Internal(format!("checking the archive: {e}")))?;
-        if damaged.is_empty() {
+        let mut files: Vec<String> = damaged.iter().map(|p| p.display().to_string()).collect();
+        // The pattern term lists are not segment files, so Tantivy's check
+        // above passes them by; they carry its footer and checksum all the same.
+        let segments = self
+            .index
+            .searchable_segment_ids()
+            .map_err(|e| Error::Internal(format!("checking the archive: {e}")))?;
+        files.extend(crate::pattern_terms::verify(self.index.directory(), segments));
+        if files.is_empty() {
             return Ok(());
         }
-        let mut files: Vec<String> = damaged.iter().map(|p| p.display().to_string()).collect();
         files.sort();
         Err(Error::Storage(format!("archive files fail their checksum: {}", files.join(", "))))
     }
@@ -924,6 +938,39 @@ mod tests {
         damaged[pos + len / 2] ^= 0xff;
         let err = open(&damaged).verify().unwrap_err().to_string();
         assert!(err.contains("checksum"), "{err}");
+    }
+
+    #[test]
+    fn verify_catches_a_damaged_pattern_term_list() {
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&create_test_canonical_record(0, 50)).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let (path, _) = w.commit_and_serialize(out.path()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let open = |d: &[u8]| TantivySegmentReader::open_tar(crate::tar_directory::owned(bytes::Bytes::copy_from_slice(d))).unwrap();
+        open(&data).verify().unwrap();
+
+        // The archive carries a list per segment, readable in place.
+        let mut archive = tar::Archive::new(std::io::Cursor::new(data.clone()));
+        let lists: Vec<(String, usize, usize)> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.path().unwrap().display().to_string(), e.raw_file_position() as usize, e.size() as usize))
+            .filter(|(p, _, _)| p.ends_with(".patterns"))
+            .collect();
+        let reader = open(&data);
+        let segments = reader.index().searchable_segment_ids().unwrap();
+        assert_eq!(lists.len(), segments.len());
+        for segment in &segments {
+            assert!(crate::pattern_terms::read(reader.index().directory(), *segment).is_some());
+        }
+
+        let (name, pos, len) = &lists[0];
+        let mut damaged = data;
+        damaged[pos + len / 2] ^= 0xff;
+        let err = open(&damaged).verify().unwrap_err().to_string();
+        assert!(err.contains("checksum") && err.contains(name.trim_start_matches("index/")), "{err}");
     }
 
     pub(super) fn create_test_canonical_record(base_offset: i64, num_records: usize) -> CanonicalRecord {
