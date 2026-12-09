@@ -30,6 +30,12 @@ pub fn file_name(segment: SegmentId, extension: &str) -> String {
 /// Write every segment's files into the index in `index_dir`.
 pub fn write_for_index(index_dir: &Path) -> Result<()> {
     let index = Index::open_in_dir(index_dir).map_err(|e| Error::Internal(format!("open {}: {e}", index_dir.display())))?;
+    write_for(&index)
+}
+
+/// Write every segment's files into `index`, whose directory may be in
+/// memory (an archive built in RAM).
+pub fn write_for(index: &Index) -> Result<()> {
     let json = index.schema().get_field(crate::json_index::JSON_FIELD).ok();
     let reader = index
         .reader_builder()

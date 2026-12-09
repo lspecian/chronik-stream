@@ -2259,6 +2259,7 @@ impl WalIndexer {
         let mut min_timestamp = i64::MAX;
         let mut max_timestamp = i64::MIN;
         let mut record_count = 0;
+        let mut payload_bytes = 0u64;
 
         for record in &canonical_records {
             min_offset = min_offset.min(record.min_offset());
@@ -2266,13 +2267,21 @@ impl WalIndexer {
             min_timestamp = min_timestamp.min(record.min_timestamp());
             max_timestamp = max_timestamp.max(record.max_timestamp);
             record_count += record.records.len();
+            payload_bytes += record
+                .records
+                .iter()
+                .map(|r| (r.key.as_ref().map_or(0, Vec::len) + r.value.as_ref().map_or(0, Vec::len)) as u64)
+                .sum::<u64>();
         }
 
-        let mut writer = TantivySegmentWriter::new(tp.topic.clone(), tp.partition, base_offset)?;
+        // In memory when the build budget has room (only the tar reaches the
+        // disk); an archive comes out about the size of its records.
+        let mut writer = TantivySegmentWriter::for_archive(tp.topic.clone(), tp.partition, base_offset, payload_bytes)?;
         for canonical_record in canonical_records {
             writer.write_batch(&canonical_record)?;
         }
 
+        let in_memory = writer.in_memory();
         let dir = crate::scratch::tempdir()
             .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
         let (archive_path, metadata) = writer.commit_and_serialize(dir.path())?;
@@ -2281,6 +2290,7 @@ impl WalIndexer {
             topic = %tp.topic,
             partition = tp.partition,
             record_count = metadata.record_count,
+            in_memory,
             base_offset = metadata.base_offset,
             last_offset = metadata.last_offset,
             "Committed Tantivy index (record_count={})",

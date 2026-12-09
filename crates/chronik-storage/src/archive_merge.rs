@@ -540,19 +540,36 @@ pub async fn merge_run(
     let (size_bytes, filter) = {
         let indices: Vec<tantivy::Index> = readers.iter().map(|r| r.index().clone()).collect();
         let (out_dir, archive_path, meta) = (out_dir.clone(), archive_path.clone(), meta.clone());
+        // The merged index in memory when the build budget has room (it comes
+        // out about the size of its sources; only the tar reaches the disk),
+        // else in the scratch directory.
+        let sources: u64 = run.iter().map(|s| s.size_bytes).sum();
+        let reservation = crate::build_memory::reserve(sources + sources / 10);
         tokio::task::spawn_blocking(move || -> Result<(u64, Option<TermFilter>)> {
-            let index_dir = out_dir.join("index");
-            std::fs::create_dir_all(&index_dir).map_err(|e| Error::Internal(format!("{e}")))?;
-            let directory = tantivy::directory::MmapDirectory::open(&index_dir)
-                .map_err(|e| Error::Internal(format!("{e}")))?;
-            let merged = tantivy::indexer::merge_indices(&indices, directory)
-                .map_err(|e| Error::Internal(format!("merge: {e}")))?;
-            crate::text_analysis::register_analyzer(&merged);
-            let filter = TermFilter::build(&merged).ok();
-            let metadata_path = out_dir.join("metadata.json");
-            std::fs::write(&metadata_path, serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(format!("{e}")))?)
-                .map_err(|e| Error::Internal(format!("{e}")))?;
-            TantivySegmentWriter::write_archive(&archive_path, &index_dir, &metadata_path)?;
+            let metadata_json = serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(format!("{e}")))?;
+            let filter = if reservation.is_some() {
+                let raw = tantivy::directory::RamDirectory::create();
+                let merged = tantivy::indexer::merge_indices(&indices, raw.clone())
+                    .map_err(|e| Error::Internal(format!("merge: {e}")))?;
+                crate::text_analysis::register_analyzer(&merged);
+                let filter = TermFilter::build(&merged).ok();
+                TantivySegmentWriter::write_archive_from_index(&archive_path, &merged, &raw, &metadata_json)?;
+                filter
+            } else {
+                let index_dir = out_dir.join("index");
+                std::fs::create_dir_all(&index_dir).map_err(|e| Error::Internal(format!("{e}")))?;
+                let directory = tantivy::directory::MmapDirectory::open(&index_dir)
+                    .map_err(|e| Error::Internal(format!("{e}")))?;
+                let merged = tantivy::indexer::merge_indices(&indices, directory)
+                    .map_err(|e| Error::Internal(format!("merge: {e}")))?;
+                crate::text_analysis::register_analyzer(&merged);
+                let filter = TermFilter::build(&merged).ok();
+                let metadata_path = out_dir.join("metadata.json");
+                std::fs::write(&metadata_path, &metadata_json).map_err(|e| Error::Internal(format!("{e}")))?;
+                TantivySegmentWriter::write_archive(&archive_path, &index_dir, &metadata_path)?;
+                filter
+            };
+            drop(reservation);
             let size = std::fs::metadata(&archive_path).map_err(|e| Error::Internal(format!("{e}")))?.len();
             Ok((size, filter))
         })

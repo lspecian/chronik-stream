@@ -65,6 +65,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Archives are built in memory.** An archive build (indexer, merge,
+  reindex) kept its Tantivy index in the scratch directory on the data
+  disk: every index file was written, Tantivy's own segment merges rewrote
+  them, and the tar was written again from them, while the WAL and the
+  records waiting for their archive shared that disk. Builds now keep the
+  index in memory (Tantivy's `RamDirectory`) and only the finished tar is
+  written, then moved into a local store. They share one memory budget,
+  `CHRONIK_ARCHIVE_BUILD_MEMORY_BYTES` (default an eighth of the memory the
+  process may use, its cgroup's limit included); a build reserves about
+  twice its expected index and one that does not fit is built on disk as
+  before. A 100M-record load into one node (32 cores, NVMe): 109–112 GiB
+  written to the disk → 33–34 GiB, total build time 6,772 → 4,056 s, the
+  slowest build 183 → 76 s, every record searchable after 379–384 s
+  instead of 532–562 s; peak memory 51.1 → 52.5 GiB.
 - **Archives are moved into a local store, not copied.** Each archive was
   written three times: its index files, the tar of them, and a copy of the
   tar into the store (the indexer read the tar into memory first; a merge

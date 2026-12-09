@@ -176,12 +176,47 @@ pub struct TantivySegmentWriter {
     writer: IndexWriter,
     schema_fields: SchemaFields,
     metadata: SegmentMetadata,
-    /// The directory holding `index/` when built on disk (`new`).
-    dir: Option<tempfile::TempDir>,
+    /// Where the index is being built.
+    build: Build,
     _count_guard: WriterCountGuard,
 }
 
+/// Where a writer builds its index.
+enum Build {
+    /// In this scratch directory (`index/` inside).
+    Disk(tempfile::TempDir),
+    /// In memory, holding its share of the build budget when it took one
+    /// ([`crate::build_memory`]); only the finished tar reaches the disk.
+    Ram {
+        /// The index's directory, read raw (footers included) into the tar.
+        raw: tantivy::directory::RamDirectory,
+        reservation: Option<crate::build_memory::BuildReservation>,
+    },
+}
+
 impl TantivySegmentWriter {
+    /// A writer for an archive whose index is expected to take about
+    /// `expected_bytes`: built in memory when the build budget has room for
+    /// it ([`crate::build_memory`]; a build peaks at about twice its index),
+    /// on disk otherwise. Finish with `commit_and_serialize`.
+    pub fn for_archive(topic: String, partition: i32, base_offset: i64, expected_bytes: u64) -> Result<Self> {
+        match crate::build_memory::reserve(expected_bytes.saturating_mul(2)) {
+            Some(reservation) => {
+                let mut writer = Self::new_in_ram(topic, partition, base_offset)?;
+                if let Build::Ram { reservation: held, .. } = &mut writer.build {
+                    *held = Some(reservation);
+                }
+                Ok(writer)
+            }
+            None => Self::new(topic, partition, base_offset),
+        }
+    }
+
+    /// Whether the index is being built in memory.
+    pub fn in_memory(&self) -> bool {
+        matches!(self.build, Build::Ram { .. })
+    }
+
     /// A writer whose index is built on disk; finish with `commit_and_serialize`.
     pub fn new(topic: String, partition: i32, base_offset: i64) -> Result<Self> {
         Self::with_settings(topic, partition, base_offset, archive_settings())
@@ -206,23 +241,22 @@ impl TantivySegmentWriter {
             .settings(settings)
             .create_in_dir(&index_dir)
             .map_err(|e| Error::Internal(format!("Failed to create disk index: {}", e)))?;
-        Self::with_index(index, Some(dir), topic, partition, base_offset)
+        Self::with_index(index, Build::Disk(dir), topic, partition, base_offset)
     }
 
-    /// A writer whose index stays in memory; finish with `commit`.
+    /// A writer whose index stays in memory; finish with `commit` (the index
+    /// back) or `commit_and_serialize` (an archive).
     pub fn new_in_ram(topic: String, partition: i32, base_offset: i64) -> Result<Self> {
         let (schema, _) = SchemaFields::build_schema();
-        let index = Index::builder()
-            .schema(schema)
-            .settings(archive_settings())
-            .create_in_ram()
+        let raw = tantivy::directory::RamDirectory::create();
+        let index = Index::create(raw.clone(), schema, archive_settings())
             .map_err(|e| Error::Internal(format!("Failed to create RAM index: {}", e)))?;
-        Self::with_index(index, None, topic, partition, base_offset)
+        Self::with_index(index, Build::Ram { raw, reservation: None }, topic, partition, base_offset)
     }
 
     fn with_index(
         index: Index,
-        dir: Option<tempfile::TempDir>,
+        build: Build,
         topic: String,
         partition: i32,
         base_offset: i64,
@@ -254,7 +288,7 @@ impl TantivySegmentWriter {
             compression: CompressionType::None,
         };
 
-        Ok(Self { index, writer, schema_fields, metadata, dir, _count_guard: WriterCountGuard })
+        Ok(Self { index, writer, schema_fields, metadata, build, _count_guard: WriterCountGuard })
     }
 
     pub fn write_batch(&mut self, canonical: &CanonicalRecord) -> Result<()> {
@@ -311,7 +345,7 @@ impl TantivySegmentWriter {
 
     /// Commit an in-memory writer (`new_in_ram`) and hand back its index.
     pub fn commit(mut self) -> Result<(Index, SegmentMetadata)> {
-        if self.dir.is_some() {
+        if matches!(self.build, Build::Disk(_)) {
             // The temporary directory goes with the writer, so the index
             // returned would point at deleted files.
             return Err(Error::Internal(
@@ -325,16 +359,15 @@ impl TantivySegmentWriter {
         Ok((self.index, self.metadata))
     }
 
-    /// Commit the on-disk index and pack it, with its metadata, into
-    /// `<output_dir>/segment_<topic>_<partition>_<base>_<last>.tar`.
+    /// Commit the index and pack it, with its metadata, into
+    /// `<output_dir>/segment_<topic>_<partition>_<base>_<last>.tar`. An index
+    /// built in memory reaches the disk only as that tar.
     pub fn commit_and_serialize(mut self, output_dir: &Path) -> Result<(PathBuf, SegmentMetadata)> {
-        let temp_dir = self.dir.take().ok_or_else(|| {
-            Error::Internal("commit_and_serialize needs a writer built on disk (TantivySegmentWriter::new)".into())
-        })?;
-        let index_dir = temp_dir.path().join("index");
+        // Held until the tar is written (the reservation of an in-memory build).
+        let build = std::mem::replace(&mut self.build, Build::Ram { raw: Default::default(), reservation: None });
 
         self.writer.commit()
-            .map_err(|e| Error::Internal(format!("Failed to commit disk index: {}", e)))?;
+            .map_err(|e| Error::Internal(format!("Failed to commit the index: {}", e)))?;
 
         // Join Tantivy's background merge threads before anything reads the
         // directory.
@@ -372,14 +405,9 @@ impl TantivySegmentWriter {
             )));
         }
 
-        // Write metadata.json
-        let metadata_path = temp_dir.path().join("metadata.json");
         let metadata_json = serde_json::to_string_pretty(&self.metadata)
             .map_err(|e| Error::Internal(format!("Failed to serialize metadata: {}", e)))?;
-        fs::write(&metadata_path, metadata_json)
-            .map_err(|e| Error::Internal(format!("Failed to write metadata: {}", e)))?;
 
-        // Create tar.gz archive
         fs::create_dir_all(output_dir)
             .map_err(|e| Error::Internal(format!("Failed to create output dir: {}", e)))?;
 
@@ -387,7 +415,19 @@ impl TantivySegmentWriter {
             self.metadata.topic, self.metadata.partition, self.metadata.base_offset, self.metadata.last_offset);
         let output_path = output_dir.join(&segment_filename);
 
-        Self::write_archive(&output_path, &index_dir, &metadata_path)?;
+        // By reference: the scratch directory and the reservation stay until the
+        // term filter below has been built from the index.
+        match &build {
+            Build::Disk(temp_dir) => {
+                let metadata_path = temp_dir.path().join("metadata.json");
+                fs::write(&metadata_path, metadata_json)
+                    .map_err(|e| Error::Internal(format!("Failed to write metadata: {}", e)))?;
+                Self::write_archive(&output_path, &temp_dir.path().join("index"), &metadata_path)?;
+            }
+            Build::Ram { raw, .. } => {
+                Self::write_archive_from_index(&output_path, &self.index, raw, metadata_json.as_bytes())?;
+            }
+        }
 
         // The archive's term filter, beside it (`<archive>.terms`), so a search
         // can skip this archive without opening it. Optional: an archive
@@ -403,6 +443,82 @@ impl TantivySegmentWriter {
         }
 
         Ok((output_path, self.metadata))
+    }
+
+    /// Pack a committed index whose directory is in memory, with its metadata,
+    /// into `output_path`: the same archive [`Self::write_archive`] makes from
+    /// a directory on disk (`index/<file>` entries and `metadata.json`), and
+    /// the only bytes of the build that reach the disk.
+    ///
+    /// The files are the index's own: `meta.json`, `.managed.json` (Tantivy's
+    /// checksum check covers only the files it lists) and every file it
+    /// manages, which includes the segment files written here first
+    /// ([`crate::segment_files`]). Writers must be finished (merge threads
+    /// joined), so nothing changes under the listing.
+    pub(crate) fn write_archive_from_index(
+        output_path: &Path,
+        index: &Index,
+        raw: &tantivy::directory::RamDirectory,
+        metadata_json: &[u8],
+    ) -> Result<()> {
+        if let Err(e) = crate::segment_files::write_for(index) {
+            tracing::warn!("could not write the segment files for {}: {}", output_path.display(), e);
+        }
+        use tantivy::directory::Directory as _;
+        let failed = |e: &dyn std::fmt::Display| Error::Internal(format!("Failed to archive the index into {}: {}", output_path.display(), e));
+        let directory = index.directory();
+        let mut files: Vec<PathBuf> = directory.list_managed_files().into_iter().collect();
+        files.push(PathBuf::from("meta.json"));
+        files.push(PathBuf::from(".managed.json"));
+        files.sort();
+        files.dedup();
+
+        let mtime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let header = |size: u64, kind: tar::EntryType, mode: u32| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(size);
+            h.set_entry_type(kind);
+            h.set_mode(mode);
+            h.set_mtime(mtime);
+            h
+        };
+        let mut tar = tar::Builder::new(std::io::BufWriter::new(File::create(output_path).map_err(|e| failed(&e))?));
+        tar.append_data(&mut header(0, tar::EntryType::Directory, 0o755), "index/", std::io::empty())
+            .map_err(|e| failed(&e))?;
+        for file in &files {
+            // Raw, footers included (the index directory hands files out
+            // without them).
+            let bytes = match raw.open_read(file) {
+                Ok(slice) => slice.read_bytes().map_err(|e| failed(&e))?,
+                // Listed as managed but already deleted (merged away).
+                Err(tantivy::directory::error::OpenReadError::FileDoesNotExist(_)) => continue,
+                Err(e) => return Err(failed(&e)),
+            };
+            let data = bytes.as_slice();
+            tar.append_data(
+                &mut header(data.len() as u64, tar::EntryType::Regular, 0o644),
+                Path::new("index").join(file),
+                data,
+            )
+            .map_err(|e| failed(&e))?;
+        }
+        tar.append_data(
+            &mut header(metadata_json.len() as u64, tar::EntryType::Regular, 0o644),
+            "metadata.json",
+            metadata_json,
+        )
+        .map_err(|e| failed(&e))?;
+        // Finish the trailer and sync, surfacing any error (see try_write_archive).
+        let file = tar
+            .into_inner()
+            .map_err(|e| failed(&e))?
+            .into_inner()
+            .map_err(|e| failed(&e.into_error()))?;
+        file.sync_all().map_err(|e| failed(&e))?;
+        Ok(())
     }
 
     /// How many times the archive is rebuilt when a file vanishes under it.
@@ -971,6 +1087,69 @@ mod tests {
         damaged[pos + len / 2] ^= 0xff;
         let err = open(&damaged).verify().unwrap_err().to_string();
         assert!(err.contains("checksum") && err.contains(name.trim_start_matches("index/")), "{err}");
+    }
+
+    /// An archive built in memory is the archive built on disk: the same
+    /// files (by kind; segment names are random), the same answers, and its
+    /// checksums are checked (`.managed.json` travels with it), so damage is
+    /// caught as in a disk-built one.
+    #[test]
+    fn an_archive_built_in_memory_matches_one_built_on_disk() {
+        let out = tempfile::tempdir().unwrap();
+        let build = |mut w: TantivySegmentWriter, name: &str| {
+            for base in (0..5_000).step_by(500) {
+                w.write_batch(&create_test_canonical_record(base, 500)).unwrap();
+            }
+            let (path, meta) = w.commit_and_serialize(&out.path().join(name)).unwrap();
+            assert_eq!(meta.record_count, 5_000);
+            path
+        };
+        let in_memory = TantivySegmentWriter::new_in_ram("t".into(), 0, 0).unwrap();
+        assert!(in_memory.in_memory());
+        let ram = build(in_memory, "ram");
+        let disk = build(TantivySegmentWriter::new("t".into(), 0, 0).unwrap(), "disk");
+
+        let kinds = |path: &Path| {
+            let mut kinds: Vec<String> = tar::Archive::new(File::open(path).unwrap())
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+                .filter(|p| !p.ends_with(".lock"))
+                .map(|p| match p.rsplit_once('.') {
+                    Some((stem, ext)) if stem.len() > 30 => format!("<segment>.{ext}"), // uuid-named
+                    _ => p,
+                })
+                .collect();
+            kinds.sort();
+            kinds
+        };
+        assert_eq!(kinds(&ram), kinds(&disk));
+        for archive in [&ram, &disk] {
+            assert!(Path::new(&crate::term_filter::term_filter_key(&archive.to_string_lossy())).is_file(), "term filter beside {archive:?}");
+        }
+        assert!(kinds(&ram).iter().any(|k| k == "index/.managed.json"));
+        assert!(kinds(&ram).iter().any(|k| k == "<segment>.patterns"));
+        assert!(kinds(&ram).iter().any(|k| k == "<segment>.bounds"));
+
+        let (r, d) = (TantivySegmentReader::open_archive_file(&ram).unwrap(), TantivySegmentReader::open_archive_file(&disk).unwrap());
+        r.verify().unwrap();
+        assert_eq!(r.metadata().record_count, d.metadata().record_count);
+        assert_eq!(r.query_by_offset_range(0, 5_000).unwrap().len(), 5_000);
+        assert_eq!(r.index().settings(), d.index().settings(), "newest first, as archives are");
+
+        let data = std::fs::read(&ram).unwrap();
+        let (pos, len) = tar::Archive::new(std::io::Cursor::new(data.clone()))
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.path().unwrap().to_string_lossy().ends_with(".store"))
+            .map(|e| (e.raw_file_position() as usize, e.size() as usize))
+            .next()
+            .unwrap();
+        let mut damaged = data;
+        damaged[pos + len / 2] ^= 0xff;
+        let reader = TantivySegmentReader::open_tar(crate::tar_directory::owned(bytes::Bytes::from(damaged))).unwrap();
+        assert!(reader.verify().unwrap_err().to_string().contains("checksum"));
     }
 
     pub(super) fn create_test_canonical_record(base_offset: i64, num_records: usize) -> CanonicalRecord {
