@@ -52,6 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Term filters of local archives are read in place.** Each search loaded
+  every archive's term filter (`<archive>.terms`) into memory within the
+  256 MB budget; at 1 billion records (381 archives, 750 MB of filters) the
+  budget held a fraction of them and every search reloaded most of them
+  from disk. A filter on a local store is now mapped from its
+  file (checked against its CRC once) and costs no budget; remote stores
+  still load within `CHRONIK_SEARCH_TERM_FILTER_BYTES`. Mapped filters are
+  bounded by `CHRONIK_SEARCH_CACHE_OPEN_SEGMENTS`, those of deleted archives
+  dropped first.
 - **Ranked phrase searches stop once nothing later can place.** A
   `match_phrase` ranked by score matched and scored every document holding
   the phrase, even when every match scored the same and the page was full

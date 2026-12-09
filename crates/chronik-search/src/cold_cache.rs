@@ -44,6 +44,10 @@ pub struct ColdSegmentCache {
     root: PathBuf,
     budget_bytes: u64,
     max_open: usize,
+    /// Heap bytes for term filters copied into memory (remote stores).
+    filter_budget: usize,
+    /// Term filters read from disk or the store so far.
+    filter_loads: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
     filters: Mutex<Filters>,
 }
@@ -54,6 +58,8 @@ pub struct ColdSegmentCache {
 #[derive(Default)]
 struct Filters {
     entries: HashMap<String, (Option<Arc<TermFilter>>, u64)>,
+    /// The file each mapped filter was read from.
+    mapped_paths: HashMap<String, PathBuf>,
     bytes: usize,
     clock: u64,
 }
@@ -129,6 +135,8 @@ impl ColdSegmentCache {
             root,
             budget_bytes,
             max_open: max_open.max(1),
+            filter_budget: chronik_common::env::bytes("CHRONIK_SEARCH_TERM_FILTER_BYTES").unwrap_or(256 * 1024 * 1024) as usize,
+            filter_loads: Default::default(),
             state: Mutex::new(State::default()),
             filters: Mutex::new(Filters::default()),
         }
@@ -242,8 +250,10 @@ impl ColdSegmentCache {
     }
 
     /// The term filter of the archive at `object_key`, or `None` when it has
-    /// none (yet). Loaded from the store on first use and kept in memory,
-    /// within `CHRONIK_SEARCH_TERM_FILTER_BYTES` (default 256MB).
+    /// none (yet), loaded on first use and kept. A filter on local disk is
+    /// mapped and read in place (checked once), at most `max_open` of them;
+    /// one fetched from a remote store is copied into memory, within
+    /// `CHRONIK_SEARCH_TERM_FILTER_BYTES` (default 256MB).
     pub async fn term_filter(&self, store: &dyn ObjectStore, object_key: &str) -> Option<Arc<TermFilter>> {
         {
             let mut f = self.filters.lock().unwrap();
@@ -254,19 +264,27 @@ impl ColdSegmentCache {
                 return entry.0.clone();
             }
         }
-        let loaded = match store.get(&term_filter_key(object_key)).await {
-            Ok(bytes) => TermFilter::from_bytes(&bytes).map(Arc::new),
-            Err(_) => None,
+        self.filter_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let filter_key = term_filter_key(object_key);
+        let local = store.local_path(&filter_key);
+        let loaded = match local.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || TermFilter::from_file(&path).map(Arc::new))
+                .await
+                .unwrap_or(None),
+            None => match store.get(&filter_key).await {
+                Ok(bytes) => TermFilter::from_bytes(&bytes).map(Arc::new),
+                Err(_) => None,
+            },
         };
-        self.remember_filter(object_key, loaded.clone());
+        let mapped_from = local.filter(|_| loaded.as_ref().is_some_and(|t| t.is_mapped()));
+        self.remember_filter(object_key, loaded.clone(), mapped_from);
         loaded
     }
 
-    fn remember_filter(&self, object_key: &str, filter: Option<Arc<TermFilter>>) {
-        static BUDGET: OnceLock<usize> = OnceLock::new();
-        let budget = *BUDGET.get_or_init(|| {
-            chronik_common::env::bytes("CHRONIK_SEARCH_TERM_FILTER_BYTES").unwrap_or(256 * 1024 * 1024) as usize
-        });
+    /// Keep `filter` for `object_key`; `mapped_from` is the file a mapped
+    /// filter was read from.
+    fn remember_filter(&self, object_key: &str, filter: Option<Arc<TermFilter>>, mapped_from: Option<PathBuf>) {
+        let budget = self.filter_budget;
         let mut f = self.filters.lock().unwrap();
         f.clock += 1;
         let now = f.clock;
@@ -275,12 +293,20 @@ impl ColdSegmentCache {
             f.bytes = f.bytes.saturating_sub(old.map_or(0, |t| t.memory_bytes()));
         }
         f.bytes += size;
-        // Over budget: drop the least recently used (they reload on demand).
-        while f.bytes > budget && f.entries.len() > 1 {
+        match mapped_from {
+            Some(path) => f.mapped_paths.insert(object_key.to_string(), path),
+            None => f.mapped_paths.remove(object_key),
+        };
+        // Over budget: drop the least recently used copies in memory (they
+        // reload on demand). Mapped filters cost the heap nothing, so only
+        // their number is bounded, as open archives are: a mapping keeps a
+        // deleted (merged away) filter's disk space until it is dropped.
+        let mapped = |e: &(Option<Arc<TermFilter>>, u64)| e.0.as_ref().is_some_and(|t| t.is_mapped());
+        while f.bytes > budget {
             let Some(victim) = f
                 .entries
                 .iter()
-                .filter(|(k, _)| k.as_str() != object_key)
+                .filter(|(k, e)| k.as_str() != object_key && e.0.as_ref().is_some_and(|t| t.memory_bytes() > 0))
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| k.clone())
             else {
@@ -289,6 +315,49 @@ impl ColdSegmentCache {
             if let Some((old, _)) = f.entries.remove(&victim) {
                 f.bytes = f.bytes.saturating_sub(old.map_or(0, |t| t.memory_bytes()));
             }
+        }
+        if f.mapped_paths.len() > self.max_open {
+            // Those whose file is gone (archives merged away or deleted)
+            // first: live ones evicted in a fixed visiting order would all
+            // reload on the next search.
+            let gone: Vec<String> = f
+                .mapped_paths
+                .iter()
+                .filter(|(k, p)| k.as_str() != object_key && !p.exists())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in gone {
+                f.entries.remove(&k);
+                f.mapped_paths.remove(&k);
+            }
+        }
+        while f.mapped_paths.len() > self.max_open {
+            let Some(victim) = f
+                .entries
+                .iter()
+                .filter(|(k, e)| k.as_str() != object_key && mapped(e))
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            f.entries.remove(&victim);
+            f.mapped_paths.remove(&victim);
+        }
+        // Known-absent entries (archives without a filter) are a few bytes
+        // each; bound them so a long-running node does not keep one per
+        // archive it ever saw.
+        while f.entries.len() > 4 * self.max_open.max(1024) {
+            let Some(victim) = f
+                .entries
+                .iter()
+                .filter(|(k, e)| k.as_str() != object_key && e.0.is_none())
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            f.entries.remove(&victim);
         }
     }
 
@@ -319,7 +388,7 @@ impl ColdSegmentCache {
                     if let Err(e) = store.put(&key, bytes::Bytes::from(filter.to_bytes())).await {
                         debug!(object_key = %key, "could not store a term filter: {}", e);
                     }
-                    this.remember_filter(&object_key, Some(Arc::new(filter)));
+                    this.remember_filter(&object_key, Some(Arc::new(filter)), None);
                 }
                 Ok(Err(e)) => debug!(object_key = %object_key, "could not build a term filter: {}", e),
                 Err(e) => debug!(object_key = %object_key, "term filter task failed: {}", e),
@@ -695,6 +764,60 @@ mod tests {
         // Reopened from the cached copy without downloading again.
         let (again, _) = open_archive(store, &keys[0], root.path(), None).await;
         assert_eq!(again.unwrap().searcher().num_docs(), 50);
+    }
+
+    /// Filters on local disk are mapped and checked once: a node whose
+    /// filters outgrow the heap budget (748 MB over 381 archives at 1B
+    /// records, 256 MB budget) read and checksummed every one of them on
+    /// every search, since searches visit archives in the same order and a
+    /// smaller least-recently-used set never hits: a 300 ms floor under
+    /// every ranked search.
+    #[tokio::test]
+    async fn local_term_filters_are_mapped_and_read_once() {
+        let (_d, store, keys) = archives(6, false).await;
+        let mut expected = Vec::new();
+        for key in &keys {
+            let path = store.local_path(key).unwrap();
+            let reader = TantivySegmentReader::open_tar_file(&path).unwrap().unwrap();
+            let filter = TermFilter::build(reader.index()).unwrap();
+            store.put(&term_filter_key(key), bytes::Bytes::from(filter.to_bytes())).await.unwrap();
+            expected.push(filter);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut cache = ColdSegmentCache::new(root.path().join("c"), u64::MAX, 100);
+        cache.filter_budget = 1; // far below what the filters take
+        let cache = Arc::new(cache);
+        for _ in 0..3 {
+            for (key, want) in keys.iter().zip(&expected) {
+                let got = cache.term_filter(store.as_ref(), key).await.expect("a filter");
+                assert!(got.is_mapped());
+                assert_eq!(&*got, want, "answers as the filter it was built as");
+            }
+        }
+        // Each read once, in three searches, although they total more than
+        // the heap budget: they take none of it.
+        assert_eq!(cache.filter_loads.load(std::sync::atomic::Ordering::Relaxed), 6);
+        assert_eq!(cache.filters.lock().unwrap().bytes, 0, "mapped filters take no heap");
+
+        // A mapping keeps a deleted file's space, so mapped filters are
+        // bounded (by the open-archive cap); filters of archives merged away
+        // go first, live ones stay.
+        let small = Arc::new(ColdSegmentCache::new(root.path().join("d"), u64::MAX, 4));
+        for key in &keys[..4] {
+            small.term_filter(store.as_ref(), key).await.unwrap();
+        }
+        for key in &keys[..2] {
+            std::fs::remove_file(store.local_path(&term_filter_key(key)).unwrap()).unwrap();
+        }
+        for key in &keys[4..] {
+            small.term_filter(store.as_ref(), key).await.unwrap();
+        }
+        let f = small.filters.lock().unwrap();
+        let mut held: Vec<_> = f.mapped_paths.keys().cloned().collect();
+        held.sort();
+        let mut live: Vec<_> = keys[2..].to_vec();
+        live.sort();
+        assert_eq!(held, live, "the deleted ones were released, the live ones kept");
     }
 
     #[test]
