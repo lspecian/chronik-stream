@@ -180,6 +180,8 @@ pub struct UnifiedMetrics {
     pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
+    pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
+    pub produce_memory_rejections: AtomicU64,   // Produce batches refused after the longest wait for memory
     pub hot_text_searches: AtomicU64,          // Search calls
     pub hot_text_search_latency_us_sum: AtomicU64,
     pub hot_text_search_count: AtomicU64,
@@ -367,6 +369,8 @@ impl UnifiedMetrics {
             sql_result_cache_entries: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
+            produce_memory_wait_ms: AtomicU64::new(0),
+            produce_memory_rejections: AtomicU64::new(0),
             hot_text_searches: AtomicU64::new(0),
             hot_text_search_latency_us_sum: AtomicU64::new(0),
             hot_text_search_count: AtomicU64::new(0),
@@ -895,6 +899,12 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_produce_search_throttle_timeouts_total Throttled produce batches written after the longest wait, still over the limit\n");
         output.push_str("# TYPE chronik_produce_search_throttle_timeouts_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_timeouts_total {}\n", self.search_throttle_timeouts.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_produce_memory_wait_ms_total Produce time spent waiting for room in the produce-memory budget (buffer_memory)\n");
+        output.push_str("# TYPE chronik_produce_memory_wait_ms_total counter\n");
+        output.push_str(&format!("chronik_produce_memory_wait_ms_total {}\n", self.produce_memory_wait_ms.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_produce_memory_rejections_total Produce batches refused after the longest wait for room in the produce-memory budget\n");
+        output.push_str("# TYPE chronik_produce_memory_rejections_total counter\n");
+        output.push_str(&format!("chronik_produce_memory_rejections_total {}\n", self.produce_memory_rejections.load(Ordering::Relaxed)));
 
         output.push_str("# HELP chronik_hot_text_events_total Hot text index lifecycle events\n");
         output.push_str("# TYPE chronik_hot_text_events_total counter\n");
@@ -1387,6 +1397,13 @@ impl MetricsRecorder {
         m.search_throttle_ms.fetch_add(waited_ms, Ordering::Relaxed);
         if timed_out {
             m.search_throttle_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn record_produce_memory_wait(waited_ms: u64, refused: bool) {
+        let m = global_metrics();
+        m.produce_memory_wait_ms.fetch_add(waited_ms, Ordering::Relaxed);
+        if refused {
+            m.produce_memory_rejections.fetch_add(1, Ordering::Relaxed);
         }
     }
     pub fn record_hot_text_search(duration: std::time::Duration) {

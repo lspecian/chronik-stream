@@ -260,6 +260,19 @@ pub fn request_indexing(topic: &str, partition: i32) {
     }
 }
 
+/// Sealed WAL segments the last look found waiting for the indexer (not yet
+/// taken by a run). See [`indexing_behind`].
+static WAITING_SEGMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether more sealed segments are waiting than the indexer prepares at
+/// once: archive merges stand aside until it catches up (see
+/// `archive_merge::MergePolicy::yield_while`). During a 1B-record bulk
+/// load merges of 1 GB archives ran beside a growing backlog, taking the disk
+/// and CPU it needed.
+pub fn indexing_behind() -> bool {
+    WAITING_SEGMENTS.load(std::sync::atomic::Ordering::Relaxed) > WalIndexer::archive_build_concurrency()
+}
+
 fn take_indexing_requests() -> Vec<(String, i32)> {
     PRESSURE.partitions.lock().map(|mut p| p.drain().collect()).unwrap_or_default()
 }
@@ -1203,6 +1216,7 @@ impl WalIndexer {
         let sealed_segments = wal_manager.get_sealed_segments_with_size();
 
         if sealed_segments.is_empty() {
+            WAITING_SEGMENTS.store(0, std::sync::atomic::Ordering::Relaxed);
             debug!("No sealed segments to index");
             return Vec::new();
         }
@@ -1267,6 +1281,7 @@ impl WalIndexer {
             );
         }
 
+        WAITING_SEGMENTS.store(segments_to_index.len(), std::sync::atomic::Ordering::Relaxed);
         if segments_to_index.is_empty() {
             debug!(
                 already_indexed = already_done,
@@ -1281,12 +1296,11 @@ impl WalIndexer {
             "Found sealed WAL segments to index"
         );
 
-        // Oldest first within each partition, then limit the run. The WAL lists
-        // sealed segments in no particular order, so a backlog was indexed —
-        // and cut to `max_segments_per_run` — in arbitrary order, and the hot
-        // buffer's flushed offset (the contiguous run cold holds) jumped ahead
-        // of segments still waiting.
-        segments_to_index.sort_by_cached_key(|segment| segment_order_key(segment));
+        // Oldest first within each partition (the WAL lists sealed segments in
+        // no particular order, and out of order the hot buffer's flushed offset
+        // jumped ahead of segments still waiting), partitions taking turns,
+        // then limit the run (see `order_for_run`).
+        order_for_run(&mut segments_to_index);
         segments_to_index.truncate(limit);
 
         if segments_to_index.is_empty() {
@@ -2295,9 +2309,10 @@ impl WalIndexer {
         local: LocalArchive,
         key_suffix: Option<&str>,
     ) -> Result<SegmentIndexMetadata> {
-        let archive_data = tokio::fs::read(&local.archive_path).await
-            .map_err(|e| Error::Internal(format!("Failed to read the archive: {}", e)))?;
-        let bytes_written = archive_data.len() as u64;
+        let bytes_written = tokio::fs::metadata(&local.archive_path).await
+            .map_err(|e| Error::Internal(format!("Failed to read the archive: {}", e)))?
+            .len();
+        let filter_path = crate::term_filter::term_filter_key(&local.archive_path.to_string_lossy());
 
         let object_key = format!(
             "{}/{}/partition-{}/segment-{}-{}{}.tar",
@@ -2309,7 +2324,9 @@ impl WalIndexer {
             key_suffix.map(|s| format!("-{s}")).unwrap_or_default()
         );
 
-        object_store.put(&object_key, bytes::Bytes::from(archive_data)).await
+        // A local store takes the file by rename instead of a copy, which
+        // wrote every archive a third time (index files, tar, copy).
+        object_store.put_file(&object_key, &local.archive_path).await
             .map_err(|e| Error::Internal(format!("Failed to upload index: {}", e)))?;
 
         info!(
@@ -2324,10 +2341,9 @@ impl WalIndexer {
         // without opening it when a required word is absent. Best effort — a
         // missing filter only means the archive is always opened (and the
         // search builds one the first time it does).
-        let filter_path = crate::term_filter::term_filter_key(&local.archive_path.to_string_lossy());
-        if let Ok(filter) = tokio::fs::read(&filter_path).await {
+        if tokio::fs::try_exists(&filter_path).await.unwrap_or(false) {
             let key = crate::term_filter::term_filter_key(&object_key);
-            if let Err(e) = object_store.put(&key, bytes::Bytes::from(filter)).await {
+            if let Err(e) = object_store.put_file(&key, std::path::Path::new(&filter_path)).await {
                 warn!(object_key = %key, "Failed to upload term filter: {}", e);
             }
         }
@@ -4276,6 +4292,38 @@ mod tests {
     }
 }
 
+/// Order sealed segments for a run: oldest first within each partition, and
+/// the partitions taking turns, the most behind (most segments waiting) first.
+/// Every partition's n-th oldest segment comes before any partition's
+/// (n+1)-th, so a run cut to `max_segments_per_run` advances them all.
+///
+/// Up to v2.22.2 the run sorted by topic and partition and then cut: with a
+/// backlog longer than one run (a bulk load into 16 partitions), partition 0
+/// archived its whole backlog before partition 15 began, and the partitions
+/// last in line hit their hot-index caps with records nothing could search.
+fn order_for_run(segments: &mut Vec<String>) {
+    segments.sort_by_cached_key(|segment| segment_order_key(segment));
+    let mut backlog: HashMap<(String, i64), usize> = HashMap::new();
+    let keys: Vec<_> = segments.iter().map(|s| segment_order_key(s)).collect();
+    for (topic, partition, _, _) in &keys {
+        *backlog.entry((topic.clone(), *partition)).or_default() += 1;
+    }
+    let mut rank_in_partition: HashMap<(String, i64), usize> = HashMap::new();
+    let mut ranked: Vec<_> = segments
+        .drain(..)
+        .zip(keys)
+        .map(|(segment, (topic, partition, seq, odd))| {
+            let tp = (topic, partition);
+            let rank = rank_in_partition.entry(tp.clone()).or_default();
+            let key = (*rank, std::cmp::Reverse(backlog[&tp]), tp.0, tp.1, seq, odd);
+            *rank += 1;
+            (key, segment)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    segments.extend(ranked.into_iter().map(|(_, segment)| segment));
+}
+
 /// Sort key for a sealed segment id (`topic:partition:sequence`): by topic and
 /// partition, then by sequence numerically, so each partition's segments come
 /// oldest first. An id of another shape sorts after, by its text.
@@ -4349,6 +4397,20 @@ mod cold_range_tests {
         let mut ids = vec!["t:0:51", "t:0:7", "t:1:2", "s:0:10", "t:0:10", "odd"];
         ids.sort_by_cached_key(|s| segment_order_key(s));
         assert_eq!(ids, vec!["s:0:10", "t:0:7", "t:0:10", "t:0:51", "t:1:2", "odd"]);
+    }
+
+    /// A run cut short advances every partition, the most behind first, each
+    /// still oldest first (up to v2.22.2 partition 0 took the whole run).
+    #[test]
+    fn a_run_takes_partitions_in_turn_most_behind_first() {
+        let mut ids: Vec<String> = ["t:0:3", "t:0:1", "t:0:2", "t:2:9", "t:1:5", "t:1:4", "t:2:8", "t:2:7", "t:2:6"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        order_for_run(&mut ids);
+        assert_eq!(ids, ["t:2:6", "t:0:1", "t:1:4", "t:2:7", "t:0:2", "t:1:5", "t:2:8", "t:0:3", "t:2:9"]);
+        ids.truncate(3);
+        assert_eq!(ids, ["t:2:6", "t:0:1", "t:1:4"], "a short run reaches every partition");
     }
 }
 

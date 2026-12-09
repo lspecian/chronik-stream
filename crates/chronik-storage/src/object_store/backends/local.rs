@@ -232,6 +232,33 @@ impl ObjectStore for LocalBackend {
         Ok(())
     }
 
+    /// Rename the file into place: an archive built in the scratch directory
+    /// (on the data disk by default) is not written a second time. From
+    /// another filesystem it is copied beside its key and renamed, so the key
+    /// never holds part of it.
+    async fn put_file(&self, key: &str, src: &Path) -> ObjectStoreResult<()> {
+        let path = self.build_path(key);
+        let renamed = self
+            .write_in_dir(&path, || async {
+                match fs::rename(src, &path).await {
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Ok(false),
+                    r => r.map(|()| true),
+                }
+            })
+            .await?;
+        if !renamed {
+            let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let partial = path.with_file_name(format!(".{file_name}.{}.partial", std::process::id()));
+            self.write_in_dir(&partial, || async { fs::copy(src, &partial).await.map(|_| ()) }).await?;
+            if let Err(e) = fs::rename(&partial, &path).await {
+                let _ = fs::remove_file(&partial).await;
+                return Err(ObjectStoreError::Other(format!("Failed to move {:?} into place: {}", partial, e)));
+            }
+        }
+        debug!(?src, ?path, renamed, "put file");
+        Ok(())
+    }
+
     #[instrument(skip(self))]
     async fn get_with_options(&self, key: &str, options: GetOptions) -> ObjectStoreResult<Bytes> {
         let path = self.build_path(key);
@@ -598,6 +625,53 @@ mod tests {
         assert_eq!(&got[..], &data[100..100 + 4 * 1024 * 1024]);
         // Past the end: what there is.
         assert_eq!(backend.get_range("big", data.len() as u64 - 10, 100).await.unwrap().len(), 10);
+    }
+
+    async fn backend_in(dir: &Path) -> LocalBackend {
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            ..ObjectStoreConfig::default()
+        };
+        LocalBackend::new(config).await.unwrap()
+    }
+
+    /// A file on the store's filesystem is renamed into place, not copied
+    /// (the archive keeps its inode: no second write of it).
+    #[tokio::test]
+    async fn put_file_renames_on_the_same_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let temp_dir = TempDir::new().unwrap();
+        let backend = backend_in(&temp_dir.path().join("store")).await;
+        let src = temp_dir.path().join("built.tar");
+        std::fs::write(&src, b"archive bytes").unwrap();
+        let inode = std::fs::metadata(&src).unwrap().ino();
+
+        backend.put_file("idx/t/partition-0/segment-0-9.tar", &src).await.unwrap();
+
+        assert!(!src.exists(), "moved, not copied");
+        let placed = backend.local_path("idx/t/partition-0/segment-0-9.tar").unwrap();
+        assert_eq!(std::fs::metadata(&placed).unwrap().ino(), inode);
+        assert_eq!(&backend.get("idx/t/partition-0/segment-0-9.tar").await.unwrap()[..], b"archive bytes");
+    }
+
+    /// From another filesystem (tmpfs here) it is copied whole, and nothing
+    /// partial is left beside the key.
+    #[tokio::test]
+    async fn put_file_copies_across_filesystems() {
+        let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+        let temp_dir = TempDir::new().unwrap();
+        let backend = backend_in(temp_dir.path()).await;
+        let data: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let src = shm.path().join("built.tar");
+        std::fs::write(&src, &data).unwrap();
+
+        backend.put_file("a/b.tar", &src).await.unwrap();
+
+        assert_eq!(&backend.get("a/b.tar").await.unwrap()[..], &data[..]);
+        let names: Vec<_> = std::fs::read_dir(temp_dir.path().join("a")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("b.tar")]);
     }
 
     #[tokio::test]

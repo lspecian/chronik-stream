@@ -31,6 +31,15 @@ pub trait ObjectStore: Send + Sync {
     
     /// Put an object with options
     async fn put_with_options(&self, key: &str, data: Bytes, options: PutOptions) -> ObjectStoreResult<()>;
+
+    /// Put the file at `path` as `key`. The file may be moved into the store
+    /// (a local store renames it into place when it is on the same
+    /// filesystem, where copying an archive wrote it a second time), so the
+    /// caller must not use `path` afterwards. Other stores upload its bytes.
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> ObjectStoreResult<()> {
+        let data = tokio::fs::read(path).await.map_err(ObjectStoreError::Io)?;
+        self.put(key, Bytes::from(data)).await
+    }
     
     /// Get an object from storage
     async fn get(&self, key: &str) -> ObjectStoreResult<Bytes> {
@@ -302,6 +311,10 @@ where
             "put_with_options",
             || self.inner.put_with_options(key, data.clone(), options.clone()),
         ).await
+    }
+
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> ObjectStoreResult<()> {
+        retry_async_with_backoff(self.retry_config.clone(), "put_file", || self.inner.put_file(key, path)).await
     }
     
     #[instrument(skip(self))]

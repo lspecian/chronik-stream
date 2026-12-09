@@ -58,6 +58,11 @@ pub struct MergePolicy {
     /// Partitions merged at once (`CHRONIK_ARCHIVE_MERGE_CONCURRENCY`; default a
     /// quarter of the cores, 1 to 8).
     pub concurrency: usize,
+    /// Start no merge while the indexer is behind
+    /// ([`crate::wal_indexer::indexing_behind`]): during a backlog a merge
+    /// rewrites archives that are already searchable with the disk and CPU
+    /// the unarchived records need. Set by the background task only.
+    pub yield_while: Option<fn() -> bool>,
 }
 
 impl Default for MergePolicy {
@@ -71,6 +76,7 @@ impl Default for MergePolicy {
             orphan_age: Duration::from_secs(3600),
             grace: Duration::from_secs(60),
             concurrency: (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) / 4).clamp(1, 8),
+            yield_while: None,
         }
     }
 }
@@ -92,6 +98,8 @@ pub struct MergeOutcome {
     pub ineligible: usize,
     /// Runs that failed (download, merge or upload error).
     pub failed: usize,
+    /// Runs left for a later pass because the indexer fell behind.
+    pub deferred: usize,
 }
 
 /// What became of one run.
@@ -385,6 +393,7 @@ pub async fn merge_all(
     // load (16 partitions, ~800 MB merges) took ~9 minutes with the CPUs idle.
     let concurrency = policy.concurrency.max(1);
     let skip: &std::collections::HashSet<String> = ineligible;
+    let deferred = &std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Vec<(String, (String, i32, i64, i64, usize), Result<RunOutcome>)>> =
         futures::stream::iter(by_partition.into_iter().map(|((topic, partition), archives)| async move {
             let mut done = Vec::new();
@@ -392,6 +401,10 @@ pub async fn merge_all(
                 let key = run_key(&run);
                 if skip.contains(&key) {
                     continue;
+                }
+                if policy.yield_while.is_some_and(|behind| behind()) {
+                    deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    break;
                 }
                 let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset, run.len());
                 let result = merge_run(store, index, &run, policy).await;
@@ -402,6 +415,7 @@ pub async fn merge_all(
         .buffer_unordered(concurrency)
         .collect()
         .await;
+    outcome.deferred = deferred.load(std::sync::atomic::Ordering::Relaxed);
     for (key, (topic, partition, lo, hi, len), result) in results.into_iter().flatten() {
         match result {
             Ok(RunOutcome::Merged { merges, archives }) => {
@@ -438,15 +452,18 @@ pub async fn merge_all(
         ineligible.retain(|k| k.split('|').all(|id| live.contains(id)));
     }
     // What was not merged is brought to the current format (plain tar, with
-    // a term filter).
-    upgrade_archives(store, index, policy).await;
-    if outcome.merges > 0 || outcome.raced > 0 || outcome.ineligible > 0 || outcome.failed > 0 {
+    // a term filter); not while the indexer is behind.
+    if outcome.deferred == 0 {
+        upgrade_archives(store, index, policy).await;
+    }
+    if outcome.merges > 0 || outcome.raced > 0 || outcome.ineligible > 0 || outcome.failed > 0 || outcome.deferred > 0 {
         info!(
             merges = outcome.merges,
             archives_merged = outcome.archives_merged,
             raced = outcome.raced,
             ineligible = outcome.ineligible,
             failed = outcome.failed,
+            deferred = outcome.deferred,
             "archive merge pass"
         );
     }
@@ -520,10 +537,10 @@ pub async fn merge_run(
     };
     let out_dir = work.path().join("merged");
     let archive_path = work.path().join("merged.tar");
-    let (bytes, filter) = {
+    let (size_bytes, filter) = {
         let indices: Vec<tantivy::Index> = readers.iter().map(|r| r.index().clone()).collect();
         let (out_dir, archive_path, meta) = (out_dir.clone(), archive_path.clone(), meta.clone());
-        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<TermFilter>)> {
+        tokio::task::spawn_blocking(move || -> Result<(u64, Option<TermFilter>)> {
             let index_dir = out_dir.join("index");
             std::fs::create_dir_all(&index_dir).map_err(|e| Error::Internal(format!("{e}")))?;
             let directory = tantivy::directory::MmapDirectory::open(&index_dir)
@@ -536,17 +553,18 @@ pub async fn merge_run(
             std::fs::write(&metadata_path, serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(format!("{e}")))?)
                 .map_err(|e| Error::Internal(format!("{e}")))?;
             TantivySegmentWriter::write_archive(&archive_path, &index_dir, &metadata_path)?;
-            let bytes = std::fs::read(&archive_path).map_err(|e| Error::Internal(format!("{e}")))?;
-            Ok((bytes, filter))
+            let size = std::fs::metadata(&archive_path).map_err(|e| Error::Internal(format!("{e}")))?.len();
+            Ok((size, filter))
         })
         .await
         .map_err(|e| Error::Internal(format!("merge task: {e}")))??
     };
     drop(readers);
 
-    let size_bytes = bytes.len() as u64;
+    // Moved into a local store rather than copied (a merged archive is up to
+    // 1 GB; it was read into memory and written again).
     store
-        .put(&key, bytes::Bytes::from(bytes))
+        .put_file(&key, &archive_path)
         .await
         .map_err(|e| Error::Internal(format!("upload {key}: {e}")))?;
     if let Some(f) = &filter {
@@ -682,11 +700,29 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
     policy.orphan_age = Duration::from_secs(secs("CHRONIK_ARCHIVE_ORPHAN_AGE_SECS", 3600));
     let delay = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_DELAY_SECS", 300));
     let interval = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS", 900));
+    policy.yield_while = Some(crate::wal_indexer::indexing_behind);
+    let max_defer = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS", 1800));
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         let mut ineligible = std::collections::HashSet::new();
         loop {
-            merge_all(&store, &index, &policy, &mut ineligible).await;
+            // While the indexer is behind, wait for it, but not past
+            // `max_defer`: under ingest that never lets up, merges still run
+            // (unmerged archives slow every search).
+            let mut pass = policy;
+            let waiting = std::time::Instant::now();
+            while crate::wal_indexer::indexing_behind() {
+                if waiting.elapsed() >= max_defer {
+                    pass.yield_while = None;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            if merge_all(&store, &index, &pass, &mut ineligible).await.deferred > 0 {
+                // Resume once the indexer has caught up.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = WAKE.notified() => tokio::time::sleep(WAKE_DEBOUNCE).await,
@@ -717,7 +753,7 @@ mod tests {
     }
 
     fn tiered(target: u64, min_run: usize, base: u64) -> MergePolicy {
-        MergePolicy { target_bytes: target, min_run, tier_base_bytes: base, orphan_age: Duration::ZERO, grace: Duration::ZERO, concurrency: 1 }
+        MergePolicy { target_bytes: target, min_run, tier_base_bytes: base, orphan_age: Duration::ZERO, grace: Duration::ZERO, concurrency: 1, yield_while: None }
     }
 
     fn spans(runs: &[Vec<SegmentMetadata>]) -> Vec<(i64, i64)> {
@@ -893,6 +929,26 @@ mod tests {
         (declared, ordered)
     }
 
+    /// While the indexer is behind a pass starts no merge and leaves the run
+    /// for later; once it has caught up the same run merges.
+    #[tokio::test]
+    async fn a_pass_stands_aside_while_the_indexer_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let index = Arc::new(SegmentIndex::new());
+        for base in [0, 10, 20, 30] {
+            spread_archive(&store, &index, base, crate::tantivy_segment::archive_settings()).await;
+        }
+        let behind = MergePolicy { yield_while: Some(|| true), ..policy() };
+        let outcome = merge_all(&store, &index, &behind, &mut Default::default()).await;
+        assert_eq!((outcome.merges, outcome.deferred), (0, 1));
+        assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4);
+
+        let caught_up = MergePolicy { yield_while: Some(|| false), ..policy() };
+        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        assert_eq!((outcome.merges, outcome.archives_merged, outcome.deferred), (1, 4, 0));
+    }
+
     #[tokio::test]
     async fn archives_keep_their_records_newest_first_through_merges() {
         let dir = tempfile::tempdir().unwrap();
@@ -994,7 +1050,7 @@ mod tests {
     }
 
     fn policy() -> MergePolicy {
-        MergePolicy { target_bytes: 64 * 1024 * 1024, min_run: 3, tier_base_bytes: 16 * 1024 * 1024, orphan_age: Duration::from_secs(3600), grace: Duration::ZERO, concurrency: 2 }
+        MergePolicy { target_bytes: 64 * 1024 * 1024, min_run: 3, tier_base_bytes: 16 * 1024 * 1024, orphan_age: Duration::from_secs(3600), grace: Duration::ZERO, concurrency: 2, yield_while: None }
     }
 
     #[tokio::test]

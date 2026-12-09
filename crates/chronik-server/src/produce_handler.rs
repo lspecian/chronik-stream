@@ -551,10 +551,9 @@ pub struct ProduceHandler {
     committing_sequences: CommittingSequences,
     metrics: Arc<ProduceMetrics>,
     running: Arc<AtomicBool>,
-    /// P3 OPTIMIZATION (v2.2.7): Lock-free memory tracking with AtomicU64
-    /// Replaces Semaphore for ~15-25% throughput gain at high concurrency
-    memory_used_bytes: Arc<AtomicU64>,
-    memory_limit_bytes: u64,
+    /// Bytes of batches being handled at once (`buffer_memory`); see
+    /// [`crate::produce_memory`].
+    memory: Arc<crate::produce_memory::ProduceMemory>,
     fetch_handler: Option<Arc<FetchHandler>>,
 
     /// Shared with `FetchHandler`: the wake-up handles a parked long poll
@@ -631,39 +630,6 @@ pub struct ProduceHandler {
     /// (default 100ms). Watermarks are monotonic so intermediate values are
     /// safe to drop.
     watermark_flusher: crate::watermark_flusher::WatermarkFlusher,
-}
-
-/// RAII guard for the in-flight produce-memory reservation taken in
-/// [`ProduceHandler::produce_to_partition`]. Releases the reserved bytes back to
-/// `memory_used_bytes` on drop, so every exit path — the success return or any
-/// of the 17 `?` early-returns in that function — returns the reservation
-/// exactly once. Before this guard existed, error paths leaked their
-/// reservation permanently; under sustained load the leaked bytes accumulated
-/// until the counter pinned at `memory_limit_bytes` and the handler rejected
-/// every produce with "Memory limit exceeded".
-///
-/// This guard is why `acks=1` throughput appears to have "regressed" 3-4x in
-/// v2.10.8, and the appearance is backwards: before it, the leaked reservations
-/// pinned the counter at the limit and the handler REJECTED most produces, which
-/// a rate counter cannot distinguish from serving them. Measured on dell-32, same
-/// 15s run: guarded stored 301.7 MB while reporting 16,519 msg/s; unguarded
-/// reported 61,625 msg/s and stored 50.0 MB. See RP-11 in
-/// docs/ROADMAP_REPLICATION.md — do not "optimise" this away.
-struct MemoryReservation {
-    counter: Arc<AtomicU64>,
-    bytes: u64,
-}
-
-impl MemoryReservation {
-    fn new(counter: Arc<AtomicU64>, bytes: u64) -> Self {
-        Self { counter, bytes }
-    }
-}
-
-impl Drop for MemoryReservation {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::Release);
-    }
 }
 
 /// Map a failed produce to the error code the client will see.
@@ -1297,9 +1263,7 @@ impl ProduceHandler {
         storage: Arc<dyn ObjectStore>,
         metadata_store: Arc<dyn MetadataStore>,
     ) -> Result<Self> {
-        // P3 OPTIMIZATION (v2.2.7): Lock-free memory tracking
-        let memory_limit_bytes = config.buffer_memory as u64;
-        let memory_used_bytes = Arc::new(AtomicU64::new(0));
+        let memory = crate::produce_memory::ProduceMemory::new(config.buffer_memory as u64);
 
         // Record active ProduceFlushProfile in metrics (v2.1.0)
         let profile_id = match config.flush_profile {
@@ -1332,8 +1296,7 @@ impl ProduceHandler {
             committing_sequences: Arc::new(DashMap::new()),
             metrics: Arc::new(ProduceMetrics::default()),
             running: Arc::new(AtomicBool::new(true)),
-            memory_used_bytes,
-            memory_limit_bytes,
+            memory,
             fetch_handler: None,
             append_notify: Arc::new(dashmap::DashMap::new()),
             topic_creation_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -2285,40 +2248,19 @@ impl ProduceHandler {
             None
         };
 
-        // P3 OPTIMIZATION (v2.2.7): Lock-free memory tracking with AtomicU64
-        // Check memory limit and atomically reserve memory
-        let bytes_to_reserve = records_data.len() as u64; // Declare outside loop for later use
-        loop {
-            let current_used = self.memory_used_bytes.load(Ordering::Acquire);
-            let new_used = current_used + bytes_to_reserve;
-
-            // Check if we would exceed the limit
-            if new_used > self.memory_limit_bytes {
-                return Err(Error::Internal("Memory limit exceeded".into()));
+        // Reserve this batch's bytes from the produce-memory budget, waiting
+        // for room (bounded) instead of refusing it. Released when the guard
+        // drops, on every exit path of this function.
+        let _mem_reservation = match self.memory.reserve(records_data.len() as u64).await {
+            Ok(reservation) => reservation,
+            Err(waited) => {
+                return Err(Error::Internal(format!(
+                    "Memory limit exceeded: no room for {} bytes after waiting {} ms",
+                    records_data.len(),
+                    waited.as_millis()
+                )))
             }
-
-            // Try to atomically update the counter
-            match self.memory_used_bytes.compare_exchange_weak(
-                current_used,
-                new_used,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break, // Successfully reserved memory
-                Err(_) => continue, // CAS failed, retry
-            }
-        }
-
-        // RAII release of the reservation just taken. There are 17 early-return
-        // (`?`) sites between here and the end of this function; before this
-        // guard, any of them leaked `bytes_to_reserve` permanently. Under load,
-        // leaked reservations accumulate until `memory_used_bytes` pins at
-        // `memory_limit_bytes` and EVERY subsequent produce is rejected with
-        // "Memory limit exceeded" (observed wedging a debug server during a bulk
-        // ingest, 2026-08-08). Dropping on any exit path — success or error —
-        // returns the reservation exactly once.
-        let _mem_reservation =
-            MemoryReservation::new(Arc::clone(&self.memory_used_bytes), bytes_to_reserve);
+        };
 
         // Get or create partition state FIRST
         let partition_state = self.get_or_create_partition_state(topic, partition).await?;
@@ -3838,8 +3780,7 @@ impl Clone for ProduceHandler {
             committing_sequences: Arc::clone(&self.committing_sequences),
             metrics: Arc::clone(&self.metrics),
             running: Arc::clone(&self.running),
-            memory_used_bytes: Arc::clone(&self.memory_used_bytes),
-            memory_limit_bytes: self.memory_limit_bytes,
+            memory: Arc::clone(&self.memory),
             fetch_handler: self.fetch_handler.clone(),
             append_notify: Arc::clone(&self.append_notify),
             topic_creation_cache: Arc::clone(&self.topic_creation_cache),
@@ -3868,22 +3809,6 @@ pub(crate) mod tests {
     use chronik_protocol::types::{ProduceRequestTopic, ProduceRequestPartition};
     use tempfile::TempDir;
     
-
-    // Regression: the in-flight produce-memory reservation must be released on
-    // EVERY exit path. Before the MemoryReservation guard, the 17 `?`
-    // early-returns between reserve and release leaked their bytes; under load
-    // the leaks pinned `memory_used_bytes` at the limit and every produce was
-    // rejected with "Memory limit exceeded".
-    #[test]
-    fn memory_reservation_releases_on_drop() {
-        let counter = Arc::new(AtomicU64::new(0));
-        counter.fetch_add(1000, Ordering::SeqCst); // as the CAS reserve loop does
-        {
-            let _guard = MemoryReservation::new(Arc::clone(&counter), 1000);
-            assert_eq!(counter.load(Ordering::SeqCst), 1000, "held while guard alive");
-        } // drop
-        assert_eq!(counter.load(Ordering::SeqCst), 0, "released exactly once on drop");
-    }
 
     // Regression: a produce that FAILED must never be reported to the client as
     // having succeeded. The catch-all arm returned ErrorCode::None, so a broker
@@ -3927,23 +3852,6 @@ pub(crate) mod tests {
             produce_error_code(&Error::InvalidTransactionState("x".into())),
             ErrorCode::InvalidTxnState.code()
         );
-    }
-
-    #[test]
-    fn memory_reservation_releases_on_early_return() {
-        fn faux_produce(counter: &Arc<AtomicU64>, fail: bool) -> Result<()> {
-            counter.fetch_add(500, Ordering::SeqCst);
-            let _guard = MemoryReservation::new(Arc::clone(counter), 500);
-            if fail {
-                return Err(Error::Internal("simulated early `?` return".into()));
-            }
-            Ok(())
-        }
-        let counter = Arc::new(AtomicU64::new(0));
-        let _ = faux_produce(&counter, true); // error path
-        assert_eq!(counter.load(Ordering::SeqCst), 0, "released on error path");
-        let _ = faux_produce(&counter, false); // success path
-        assert_eq!(counter.load(Ordering::SeqCst), 0, "released on success path");
     }
 
 

@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A produce batch that does not fit in the produce-memory budget waits
+  for room instead of being refused.** The broker refused it at once with
+  `KAFKA_STORAGE_ERROR`, logged at ERROR, and the client backed off and
+  resent a batch it would have taken a moment later: a 1B-record bulk load
+  into one node logged 132,700 of them. It now waits up to
+  `CHRONIK_PRODUCE_MEMORY_MAX_WAIT_MS` (10 s) and is refused only after
+  that; a batch larger than the whole budget goes through alone (it was
+  refused on every retry). A 100M-record load into one node (32 cores,
+  NVMe): 3,558 and 14,127 refusals in two runs before, none after, and the
+  load took 210–240 s instead of 270–340 s. Metrics
+  `chronik_produce_memory_wait_ms_total`,
+  `chronik_produce_memory_rejections_total`.
+
 - **Concurrent saves of the archive catalogue no longer fail.** Every save
   wrote one temporary file and renamed it; two at once (the indexer and a
   merge) collided, the second failing with "Failed to rename index file"
@@ -52,6 +65,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Archives are moved into a local store, not copied.** Each archive was
+  written three times: its index files, the tar of them, and a copy of the
+  tar into the store (the indexer read the tar into memory first; a merge
+  read up to 1 GB). A local store now renames the tar into place
+  (`ObjectStore::put_file`; from another filesystem it is copied beside its
+  key and renamed, so the key never holds part of it). Remote stores
+  upload as before. A 100M-record load wrote 109–114 GiB to the disk
+  instead of 119–129 GiB and spent 12% less time building archives.
+- **Merges stand aside while the indexer is behind.** With more sealed
+  segments waiting than the indexer prepares at once, a merge pass starts
+  no further merge (and no archive upgrade) and resumes once it has caught
+  up, at most `CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS` (1800) later: during a
+  bulk load, 1 GB merges rewrote already searchable archives with the disk
+  and CPU the unarchived records needed.
+- **An indexing run takes the partitions in turn, the most behind first.**
+  Runs sorted their segments by topic and partition and were cut at
+  `max_segments_per_run`: with a longer backlog, partition 0 archived all
+  of its segments before partition 15 began, and the partitions last in
+  line filled their hot indexes. Each partition's segments still go oldest
+  first.
 - **Sorted searches share one floor across archives, and ascending sorts
   stop early.** Each archive collected its own top `from + size` with no
   regard for the page other archives (or the hot index) already held, so a
