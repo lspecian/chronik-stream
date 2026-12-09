@@ -3470,7 +3470,10 @@ impl ProduceHandler {
             // for `searchable.hot.enabled=false`. Doing the lookup in the
             // spawned task keeps the produce path off the metadata read.
             let hot_enabled = match metadata_store.get_topic(&topic_owned).await {
-                Ok(Some(meta)) => meta.config.is_searchable_hot_enabled(),
+                Ok(Some(meta)) => {
+                    hot_idx.set_value_text_indexed(&topic_owned, meta.config.is_value_text_indexed());
+                    meta.config.is_searchable_hot_enabled()
+                }
                 _ => true,
             };
             if hot_enabled {

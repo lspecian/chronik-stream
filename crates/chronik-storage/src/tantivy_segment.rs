@@ -35,11 +35,11 @@ pub struct SchemaFields {
     pub is_control: Field,
     pub compression: Field,
     pub timestamp_type: Field,
-    /// Tokenized, searchable copy of the record value (UTF-8, lossy). The raw
-    /// `_value` bytes field is STORED-only for exact offset retrieval; this
-    /// `value` TEXT field is what full-text `/_search` matches against, mirroring
-    /// the (now-disabled) realtime indexer's `value` field so cold segments are
-    /// content-searchable, not just offset-retrievable.
+    /// Tokenized, searchable copy of the record value (UTF-8, lossy): what
+    /// full-text `/_search` on `value` matches against. Indexed, not stored:
+    /// the record is stored once, as the raw `_value` bytes that hits and
+    /// offset reads return. Archives written up to v2.22.2 stored this copy
+    /// too (10% of an archive).
     pub value_text: Field,
     /// Partition, INDEXED so a hit can be uniquely identified by
     /// `(partition, offset)` — offset alone collides across partitions.
@@ -73,7 +73,7 @@ impl SchemaFields {
         let compression = schema_builder.add_u64_field("_compression", STORED);
         let timestamp_type = schema_builder.add_u64_field("_timestamp_type", STORED);
         // Content-searchable value + indexed partition (see field docs).
-        let value_text = schema_builder.add_text_field("value", TEXT | STORED);
+        let value_text = schema_builder.add_text_field("value", TEXT);
         let partition = schema_builder.add_i64_field("partition", INDEXED | STORED | FAST);
         let json = schema_builder.add_json_field(
             crate::json_index::JSON_FIELD,
@@ -93,12 +93,17 @@ impl SchemaFields {
 
 /// Index a JSON-object record value into the segment's JSON field; anything
 /// else (non-JSON, arrays, scalars) is left to the `value` text field.
-fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8]) {
-    if let Some(object) = crate::json_index::json_object(value) {
-        doc.add_object(
-            json_field,
-            object.into_iter().map(|(k, v)| (k, v.into())).collect(),
-        );
+/// Returns whether it was a JSON object.
+fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8]) -> bool {
+    match crate::json_index::json_object(value) {
+        Some(object) => {
+            doc.add_object(
+                json_field,
+                object.into_iter().map(|(k, v)| (k, v.into())).collect(),
+            );
+            true
+        }
+        None => false,
     }
 }
 
@@ -115,9 +120,19 @@ fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8])
 ///
 /// Not `_ts`: a sort keeps records of one second in the order they were
 /// added, oldest first, and a burst puts hundreds of thousands in one second.
+///
+/// Stored documents are compressed with zstd (level 3) in 64 KB blocks, not
+/// Tantivy's default LZ4 in 16 KB blocks: log records repeat their keys and
+/// most of their text, and a 1.37M-record archive of OTel logs went from 222
+/// to 168 MB (256 KB blocks: 158 MB, for four times the bytes a hit
+/// decompresses). Archives written before keep their LZ4 blocks and stay
+/// readable; merges never mix the two (`archive_merge` merges one schema and
+/// settings at a time).
 pub fn archive_settings() -> tantivy::IndexSettings {
     tantivy::IndexSettings {
         sort_by_field: Some(tantivy::IndexSortByField { field: "_offset".to_string(), order: tantivy::Order::Desc }),
+        docstore_compression: tantivy::store::Compressor::Zstd(tantivy::store::ZstdCompressor { compression_level: Some(3) }),
+        docstore_blocksize: 64 * 1024,
         ..Default::default()
     }
 }
@@ -178,6 +193,9 @@ pub struct TantivySegmentWriter {
     metadata: SegmentMetadata,
     /// Where the index is being built.
     build: Build,
+    /// Index a JSON-object value as one text under `value` too (the topic's
+    /// `searchable.value.index`); other values always are.
+    value_text_for_json: bool,
     _count_guard: WriterCountGuard,
 }
 
@@ -215,6 +233,13 @@ impl TantivySegmentWriter {
     /// Whether the index is being built in memory.
     pub fn in_memory(&self) -> bool {
         matches!(self.build, Build::Ram { .. })
+    }
+
+    /// Whether a JSON-object value is also indexed as one text under `value`
+    /// (`TopicConfig::is_value_text_indexed`; default on). Off, it is indexed
+    /// by its fields only.
+    pub fn set_value_text_for_json(&mut self, on: bool) {
+        self.value_text_for_json = on;
     }
 
     /// A writer whose index is built on disk; finish with `commit_and_serialize`.
@@ -288,7 +313,7 @@ impl TantivySegmentWriter {
             compression: CompressionType::None,
         };
 
-        Ok(Self { index, writer, schema_fields, metadata, build, _count_guard: WriterCountGuard })
+        Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: true, _count_guard: WriterCountGuard })
     }
 
     pub fn write_batch(&mut self, canonical: &CanonicalRecord) -> Result<()> {
@@ -305,9 +330,13 @@ impl TantivySegmentWriter {
             }
             if let Some(ref v) = record.value {
                 doc.add_bytes(self.schema_fields.value, v);
-                // Tokenized, searchable copy for full-text `/_search`.
-                doc.add_text(self.schema_fields.value_text, String::from_utf8_lossy(v));
-                add_json_document(&mut doc, self.schema_fields.json, v);
+                // Indexed by its fields when it is a JSON object, and as one
+                // text under `value` unless the topic turned that off for
+                // JSON values.
+                let json = add_json_document(&mut doc, self.schema_fields.json, v);
+                if !json || self.value_text_for_json {
+                    doc.add_text(self.schema_fields.value_text, String::from_utf8_lossy(v));
+                }
             }
 
             doc.add_i64(self.schema_fields.partition, self.metadata.partition as i64);
@@ -1087,6 +1116,88 @@ mod tests {
         damaged[pos + len / 2] ^= 0xff;
         let err = open(&damaged).verify().unwrap_err().to_string();
         assert!(err.contains("checksum") && err.contains(name.trim_start_matches("index/")), "{err}");
+    }
+
+    /// Each record is stored once (its raw bytes) and the store is zstd; the
+    /// `value` text is indexed only. Up to v2.22.2 the text was stored too.
+    #[test]
+    fn an_archive_stores_each_record_once_in_zstd_blocks() {
+        use tantivy::collector::TopDocs;
+        use tantivy::query::QueryParser;
+
+        let out = tempfile::tempdir().unwrap();
+        let mut w = TantivySegmentWriter::new_in_ram("t".into(), 0, 0).unwrap();
+        let mut batch = create_test_canonical_record(0, 50);
+        for (i, r) in batch.records.iter_mut().enumerate() {
+            r.value = Some(format!(r#"{{"n":{i},"Body":"payment refused for order {i}"}}"#).into_bytes());
+        }
+        w.write_batch(&batch).unwrap();
+        let (path, _) = w.commit_and_serialize(&out.path().join("a")).unwrap();
+        let reader = TantivySegmentReader::open_archive_file(&path).unwrap();
+        let index = reader.index();
+        let schema = index.schema();
+
+        // The text copy is indexed and not stored; the raw bytes are the one
+        // stored copy, and the store is zstd.
+        let value = schema.get_field("value").unwrap();
+        assert!(schema.get_field_entry(value).is_indexed());
+        assert!(!schema.get_field_entry(value).is_stored(), "value text must not be stored a second time");
+        assert!(matches!(index.settings().docstore_compression, tantivy::store::Compressor::Zstd(_)));
+        assert_eq!(index.settings().docstore_blocksize, 64 * 1024);
+
+        // Full text on `value` still finds a record, and its stored document
+        // still gives back the record exactly.
+        let searcher = archived_reader(index).unwrap().searcher();
+        let query = QueryParser::for_index(index, vec![value]).parse_query("refused").unwrap();
+        let hits = searcher.search(&query, &TopDocs::with_limit(100).order_by_score()).unwrap();
+        assert_eq!(hits.len(), 50);
+        let doc: TantivyDocument = searcher.doc(hits[0].1).unwrap();
+        assert!(doc.get_first(value).is_none());
+        let raw = doc.get_first(schema.get_field("_value").unwrap()).and_then(|v| v.as_bytes()).unwrap();
+        let offset = doc.get_first(schema.get_field("_offset").unwrap()).and_then(|v| v.as_i64()).unwrap();
+        assert_eq!(raw, format!(r#"{{"n":{offset},"Body":"payment refused for order {offset}"}}"#).as_bytes());
+        assert_eq!(reader.query_by_offset_range(10, 12).unwrap().len(), 2);
+    }
+
+    /// `searchable.value.index=false`: a JSON-object value is indexed by its
+    /// fields only, so `value` no longer finds it while its field does; a
+    /// value that is not a JSON object is still indexed under `value`. On
+    /// (the default), `value` finds both.
+    #[test]
+    fn json_values_skip_the_whole_text_index_when_the_topic_turns_it_off() {
+        use tantivy::collector::Count;
+        use tantivy::query::QueryParser;
+
+        let out = tempfile::tempdir().unwrap();
+        let build = |value_text: bool, name: &str| {
+            let mut w = TantivySegmentWriter::new_in_ram("t".into(), 0, 0).unwrap();
+            w.set_value_text_for_json(value_text);
+            let mut batch = create_test_canonical_record(0, 10);
+            for (i, r) in batch.records.iter_mut().enumerate() {
+                r.value = Some(if i == 9 {
+                    b"plain refused line".to_vec()
+                } else {
+                    format!(r#"{{"n":{i},"Body":"payment refused"}}"#).into_bytes()
+                });
+            }
+            w.write_batch(&batch).unwrap();
+            let (path, _) = w.commit_and_serialize(&out.path().join(name)).unwrap();
+            TantivySegmentReader::open_archive_file(&path).unwrap()
+        };
+        let count = |reader: &TantivySegmentReader, query: &str| {
+            let index = reader.index();
+            let schema = index.schema();
+            let fields = vec![schema.get_field("value").unwrap(), schema.get_field(crate::json_index::JSON_FIELD).unwrap()];
+            let parsed = QueryParser::for_index(index, fields).parse_query(query).unwrap();
+            archived_reader(index).unwrap().searcher().search(&parsed, &Count).unwrap()
+        };
+
+        let off = build(false, "off");
+        assert_eq!(count(&off, "value:refused"), 1, "only the value that is not a JSON object");
+        assert_eq!(count(&off, "_json.Body:refused"), 9);
+        let on = build(true, "on");
+        assert_eq!(count(&on, "value:refused"), 10);
+        assert_eq!(count(&on, "_json.Body:refused"), 9);
     }
 
     /// An archive built in memory is the archive built on disk: the same

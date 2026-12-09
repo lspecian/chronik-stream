@@ -22,8 +22,10 @@ K="$KAFKA_HOME/bin"
   --topic "$CHRONIK_TOPIC" --partitions "$CHRONIK_PARTITIONS" --replication-factor 1
 # kafka-topics.sh refuses config names Kafka does not define; kafka-configs.sh passes them.
 # retention.ms=-1: the corpus is stamped 2025-09, older than the 7-day default.
+# searchable.value.index=false: every query names its field (Body, ServiceName),
+# so the records are indexed by field only, not a second time as one text.
 "$K/kafka-configs.sh" --bootstrap-server "$BOOTSTRAP" --alter --entity-type topics \
-  --entity-name "$CHRONIK_TOPIC" --add-config 'searchable=true,retention.ms=-1'
+  --entity-name "$CHRONIK_TOPIC" --add-config 'searchable=true,retention.ms=-1,searchable.value.index=false'
 
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 "$SEARCHBENCH_LOADER" --bootstrap "$BOOTSTRAP" --topic "$CHRONIK_TOPIC" \

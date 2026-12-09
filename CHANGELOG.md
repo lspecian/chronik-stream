@@ -63,7 +63,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indexed as `connect`); `case_insensitive` is accepted. Test:
   `tests/cluster/e2e/search_query_dsl.sh`.
 
+- **Per-topic `searchable.value.index=false`: JSON records indexed by field
+  only.** A searchable topic indexes a JSON-object record twice: field by
+  field (`Body`, `user.name`) and again as one text under `value`. For a
+  topic whose queries name their fields, the second index is a fifth of
+  every archive and a large share of the indexing CPU. With the setting
+  `false`, archives and the hot index skip it for JSON-object values: their
+  fields stay searchable by name, a query on `value` no longer finds them,
+  and values that are not JSON objects are still indexed under `value`.
+  On by default (nothing changes unless a topic sets it); applies to records
+  indexed after it is set. The SearchBench adapter sets it.
+
 ### Changed
+
+- **Archives store each record once, in zstd blocks.** An archive stored a
+  record's value twice (the raw bytes hits are read from, and the indexed
+  text copy, stored as well) and compressed its stored documents with LZ4
+  in 16 KB blocks. The text copy is now indexed only, and stored documents
+  are zstd (level 3) in 64 KB blocks. A 100M-record load of OpenTelemetry
+  logs: archives 191 → 132 bytes per record, data directory 29 → 20 GB,
+  25% less written to disk, same CPU. Earlier archives stay readable and
+  are never merged with new ones; a plain `POST /admin/reindex` rewrites
+  them in the new layout. A binary up to v2.22.2 cannot read the new
+  archives (no zstd in its Tantivy build).
 
 - **Archives are built in memory.** An archive build (indexer, merge,
   reindex) kept its Tantivy index in the scratch directory on the data

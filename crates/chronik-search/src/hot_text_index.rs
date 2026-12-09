@@ -205,6 +205,9 @@ struct HotSearchView {
     timestamp_field: Field,
     key_field: Field,
     value_field: Field,
+    /// The record value, stored (`value` is indexed only, and for JSON values
+    /// of a topic with `searchable.value.index=false` not even that).
+    stored_value_field: Field,
     headers_field: Field,
 }
 
@@ -315,7 +318,7 @@ impl HotSearchView {
             timestamp: get_i64(self.timestamp_field).unwrap_or(0),
             score,
             key: get_text(self.key_field),
-            value: get_text(self.value_field).unwrap_or_default(),
+            value: get_text(self.stored_value_field).unwrap_or_default(),
             sort: None,
         })
     }
@@ -373,6 +376,9 @@ struct HotPartitionIndex {
     timestamp_field: Field,
     key_field: Field,
     value_field: Field,
+    /// The record value, stored (`value` is indexed only, and for JSON values
+    /// of a topic with `searchable.value.index=false` not even that).
+    stored_value_field: Field,
     headers_field: Field,
     /// Field-level index of JSON-object values; same field and options as the
     /// archived segments, so a field query means the same thing hot and cold.
@@ -428,7 +434,8 @@ impl HotPartitionIndex {
         // STRING; otherwise hot and cold paths return different hit sets for the same
         // query. See docs/SEARCH_FIELD_MODEL_INVESTIGATION.md.
         let key_field = schema_builder.add_text_field("key", STRING | STORED);
-        let value_field = schema_builder.add_text_field("value", TEXT | STORED);
+        let value_field = schema_builder.add_text_field("value", TEXT);
+        let stored_value_field = schema_builder.add_text_field("_stored_value", STORED);
         let headers_field = schema_builder.add_text_field("headers", TEXT | STORED);
         let json_field = schema_builder.add_json_field(
             chronik_storage::json_index::JSON_FIELD,
@@ -470,6 +477,7 @@ impl HotPartitionIndex {
             timestamp_field,
             key_field,
             value_field,
+            stored_value_field,
             headers_field,
             json_field,
             doc_count: 0,
@@ -513,7 +521,9 @@ impl HotPartitionIndex {
         self.quiet_ticks = 0;
     }
 
-    fn add_batch(&mut self, docs: &[HotDoc]) -> Result<()> {
+    /// `value_text`: also index a JSON-object value as one text under `value`
+    /// (the topic's `searchable.value.index`); other values always are.
+    fn add_batch(&mut self, docs: &[HotDoc], value_text: bool) -> Result<()> {
         // Build documents first (immutable borrows of the schema fields), then
         // feed them to the lazily-created writer.
         let mut tantivy_docs = Vec::with_capacity(docs.len());
@@ -526,12 +536,19 @@ impl HotPartitionIndex {
             if let Some(k) = &d.key {
                 doc.add_text(self.key_field, k);
             }
-            doc.add_text(self.value_field, &d.value);
-            if let Some(object) = chronik_storage::json_index::json_object(d.value.as_bytes()) {
-                doc.add_object(
-                    self.json_field,
-                    object.into_iter().map(|(k, v)| (k, v.into())).collect(),
-                );
+            doc.add_text(self.stored_value_field, &d.value);
+            let json = match chronik_storage::json_index::json_object(d.value.as_bytes()) {
+                Some(object) => {
+                    doc.add_object(
+                        self.json_field,
+                        object.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                    );
+                    true
+                }
+                None => false,
+            };
+            if !json || value_text {
+                doc.add_text(self.value_field, &d.value);
             }
             if let Some(h) = &d.headers {
                 doc.add_text(self.headers_field, h);
@@ -633,6 +650,7 @@ impl HotPartitionIndex {
             timestamp_field: self.timestamp_field,
             key_field: self.key_field,
             value_field: self.value_field,
+            stored_value_field: self.stored_value_field,
             headers_field: self.headers_field,
         }
     }
@@ -873,6 +891,9 @@ pub struct HotTextIndex {
     /// partition entries so it survives an idle partition being reaped. Only
     /// offsets at or below it may be trimmed.
     archived: DashMap<(String, i32), i64>,
+    /// Topics with `searchable.value.index=false`: their JSON-object values are
+    /// indexed by field only (`set_value_text_indexed`).
+    value_text_off: DashMap<String, ()>,
     /// When the last "evicted before archived" warning was logged (unix s).
     unarchived_warned_at: std::sync::atomic::AtomicU64,
     /// Docs each partition held at its last commit, readable without the
@@ -896,6 +917,7 @@ impl HotTextIndex {
             live_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             burst_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             archived: DashMap::new(),
+            value_text_off: DashMap::new(),
             unarchived_warned_at: std::sync::atomic::AtomicU64::new(0),
             held: DashMap::new(),
             queued: DashMap::new(),
@@ -1044,6 +1066,17 @@ impl HotTextIndex {
         }
     }
 
+    /// The topic's `searchable.value.index`: whether its JSON-object values
+    /// are also indexed as one text under `value` (on unless set off). Applies
+    /// to records added from now on.
+    pub fn set_value_text_indexed(&self, topic: &str, on: bool) {
+        if on {
+            self.value_text_off.remove(topic);
+        } else {
+            self.value_text_off.insert(topic.to_string(), ());
+        }
+    }
+
     /// Insert a batch of docs into (topic, partition). Does not make them
     /// visible to readers — call `commit` (or rely on the background timer).
     pub async fn add_batch(&self, topic: &str, partition: i32, docs: &[HotDoc]) -> Result<()> {
@@ -1080,7 +1113,8 @@ impl HotTextIndex {
         } else {
             docs
         };
-        guard.add_batch(docs)?;
+        let value_text = !self.value_text_off.contains_key(topic);
+        guard.add_batch(docs, value_text)?;
         // Counted from here, not from the next commit (see pending_docs).
         self.held.insert((topic.to_string(), partition), guard.doc_count);
         chronik_monitoring::MetricsRecorder::record_hot_text_add(docs.len() as u64);
@@ -1644,6 +1678,47 @@ mod tests {
         assert_eq!(hits[0].offset, 2);
     }
 
+    /// `searchable.value.index=false`: a JSON-object value is indexed by its
+    /// fields only, so a whole-text search no longer finds it while its field
+    /// does, and its hit still carries the whole value; a value that is not a
+    /// JSON object is still found by text. Another topic keeps the default.
+    #[tokio::test]
+    async fn a_topic_can_index_json_values_by_field_only() {
+        use tantivy::query::QueryParser;
+        let idx = HotTextIndex::new(HotTextConfig::default());
+        idx.set_value_text_indexed("lean", false);
+        let docs = vec![
+            make_doc(0, r#"{"Body":"payment refused","n":1}"#),
+            make_doc(1, "plain refused line"),
+        ];
+        for topic in ["lean", "full"] {
+            idx.add_batch(topic, 0, &docs).await.unwrap();
+            idx.commit(topic, 0).await.unwrap();
+        }
+
+        let text = |topic: &'static str| {
+            let idx = &idx;
+            async move { idx.search_topic(topic, "refused", 10).await.unwrap() }
+        };
+        let lean = text("lean").await;
+        assert_eq!(lean.iter().map(|h| h.offset).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(text("full").await.len(), 2);
+
+        let by_field = idx
+            .search_topic_structured(
+                "lean",
+                |schema, index| {
+                    let json = schema.get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+                    Ok(QueryParser::for_index(index, vec![json]).parse_query("_json.Body:refused").unwrap())
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_field.len(), 1);
+        assert_eq!(by_field[0].value, r#"{"Body":"payment refused","n":1}"#);
+    }
+
     /// Regression: a natural-language query carrying punctuation (parentheses,
     /// slashes, colons, a date) must still match. Tantivy's QueryParser treats
     /// those characters as query syntax, so feeding the raw `_all` match text
@@ -2000,7 +2075,7 @@ mod tests {
         // about the trim, which bounds memory however the docs got there.
         let part = idx.get_or_create("t", 0).unwrap();
         let mut guard = part.write().await;
-        guard.add_batch(&docs).unwrap();
+        guard.add_batch(&docs, true).unwrap();
         guard.make_visible().unwrap();
         let (evicted, unarchived) = guard.trim_to_capacity(None).unwrap();
         assert_eq!((evicted, unarchived), (300, 300));
@@ -2009,7 +2084,7 @@ mod tests {
 
         // Partly archived: only the part above the watermark counts as lost.
         let more: Vec<HotDoc> = (500..800).map(|i| make_doc(i, "payload")).collect();
-        guard.add_batch(&more).unwrap();
+        guard.add_batch(&more, true).unwrap();
         guard.make_visible().unwrap();
         let (evicted, unarchived) = guard.trim_to_capacity(Some(399)).unwrap();
         assert_eq!((evicted, unarchived), (300, 200));

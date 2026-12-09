@@ -1128,6 +1128,7 @@ impl IntegratedKafkaServerBuilder {
                     continue;
                 }
                 let doc_count = docs.len();
+                hot_idx.set_value_text_indexed(&topic_meta.name, topic_meta.config.is_value_text_indexed());
                 if let Err(e) = hot_idx
                     .add_batch(&topic_meta.name, partition, &docs)
                     .await

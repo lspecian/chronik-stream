@@ -45,8 +45,10 @@ smoke scale's row count instead.
 
 ## What it does
 
-- `load` creates topic `otel_logs` (`searchable=true`, `retention.ms=-1`: the
-  corpus is stamped 2025-09), produces one JSON record per row with the fields
+- `load` creates topic `otel_logs` (`searchable=true`; `retention.ms=-1`: the
+  corpus is stamped 2025-09; `searchable.value.index=false`: every query names
+  its field, so records are indexed by field only and not a second time as one
+  text under `value`, as the OpenSearch entry uses a lean mapping), produces one JSON record per row with the fields
   the queries use (`Timestamp` as epoch milliseconds, `ServiceName`,
   `SeverityText`, `SeverityNumber`, `ScopeName`, `Body`), and returns once a
   `match_all` counts every row and the node's coverage check finds no

@@ -801,7 +801,18 @@ impl WalIndexer {
         key_suffix: &str,
     ) -> Result<SegmentIndexMetadata> {
         let tp = TopicPartition::new(topic.to_string(), partition);
-        Self::build_archive(&self.config, &self.object_store, &tp, batches, Some(key_suffix)).await
+        let value_text = self.value_text_indexed(topic).await;
+        Self::build_archive(&self.config, &self.object_store, &tp, batches, Some(key_suffix), value_text).await
+    }
+
+    /// The topic's `searchable.value.index` (on when the topic is unknown).
+    async fn value_text_indexed(&self, topic: &str) -> bool {
+        self.metadata_store
+            .get_topic(topic)
+            .await
+            .ok()
+            .flatten()
+            .is_none_or(|t| t.config.is_value_text_indexed())
     }
 
     pub async fn archive_batches(
@@ -811,7 +822,8 @@ impl WalIndexer {
         batches: Vec<CanonicalRecord>,
     ) -> Result<(u64, i64)> {
         let tp = TopicPartition::new(topic.to_string(), partition);
-        Self::create_tantivy_index(&self.config, &self.object_store, &self.segment_index, &tp, batches, None).await
+        let value_text = self.value_text_indexed(topic).await;
+        Self::create_tantivy_index(&self.config, &self.object_store, &self.segment_index, &tp, batches, None, value_text).await
     }
 
     /// Object store holding this node's cold Tantivy/Parquet segments. Exposed
@@ -1623,11 +1635,13 @@ impl WalIndexer {
         }
         let (tp_records, records_indexed) = Self::decode_segment(records).ok()?;
         let decoded = started.elapsed();
-        let mut searchable = HashSet::new();
+        // Searchable partitions, each with whether JSON values are also
+        // indexed as one text under `value`.
+        let mut searchable = HashMap::new();
         for tp in tp_records.keys() {
             let config = metadata_store.get_topic(&tp.topic).await.ok().flatten().map(|t| t.config).unwrap_or_default();
             if config.is_searchable() {
-                searchable.insert(tp.clone());
+                searchable.insert(tp.clone(), config.is_value_text_indexed());
             }
         }
         // Encoding and indexing run on blocking threads (they inherit the
@@ -1639,8 +1653,8 @@ impl WalIndexer {
                 if let Ok(bytes) = crate::archive::encode_raw_segment(records) {
                     raw.insert(tp.clone(), bytes);
                 }
-                if searchable.contains(tp) && !records.is_empty() {
-                    match Self::build_archive_local(tp, records.clone()) {
+                if let (Some(&value_text), false) = (searchable.get(tp), records.is_empty()) {
+                    match Self::build_archive_local(tp, records.clone(), value_text) {
                         Ok(local) => {
                             archives.insert(tp.clone(), local);
                         }
@@ -1766,7 +1780,7 @@ impl WalIndexer {
             // v2.2.16: Only index searchable topics for Tantivy
             // v2.2.21: Only create Parquet files for columnar-enabled topics
             // v2.2.22: Only generate embeddings for vector-enabled topics
-            let (is_searchable, is_columnar, is_vector) = {
+            let (is_searchable, is_columnar, is_vector, value_text) = {
                 // Look up topic config from metadata store. If topic not yet in metadata
                 // (e.g., follower node hasn't received TopicCreated event yet), fall back
                 // to a default TopicConfig which respects env var defaults like
@@ -1776,7 +1790,7 @@ impl WalIndexer {
                     .flatten()
                     .map(|t| t.config)
                     .unwrap_or_default();
-                (config.is_searchable(), config.is_columnar_enabled(), config.is_vector_enabled())
+                (config.is_searchable(), config.is_columnar_enabled(), config.is_vector_enabled(), config.is_value_text_indexed())
             };
 
             // The Tantivy archive (searchable topics) is built on its own task
@@ -1792,7 +1806,7 @@ impl WalIndexer {
                     (config.clone(), object_store.clone(), segment_index.clone(), tp.clone());
                 let records = if prebuilt.is_some() { Vec::new() } else { canonical_records.clone() };
                 tokio::spawn(async move {
-                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt).await
+                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt, value_text).await
                 })
             });
 
@@ -2204,11 +2218,12 @@ impl WalIndexer {
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
         prebuilt: Option<LocalArchive>,
+        value_text_for_json: bool,
     ) -> Result<(u64, i64)> {
         let segment_metadata = match prebuilt {
             Some(local) => Self::upload_archive(config, object_store, tp, local, None).await?,
             None if canonical_records.is_empty() => return Ok((0, -1)),
-            None => Self::build_archive(config, object_store, tp, canonical_records, None).await?,
+            None => Self::build_archive(config, object_store, tp, canonical_records, None, value_text_for_json).await?,
         };
         let (segment_id, bytes_written, max_offset) =
             (segment_metadata.segment_id.clone(), segment_metadata.size_bytes, segment_metadata.max_offset);
@@ -2235,10 +2250,11 @@ impl WalIndexer {
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
         key_suffix: Option<&str>,
+        value_text_for_json: bool,
     ) -> Result<SegmentIndexMetadata> {
         let local = {
             let tp = tp.clone();
-            tokio::task::spawn_blocking(move || Self::build_archive_local(&tp, canonical_records))
+            tokio::task::spawn_blocking(move || Self::build_archive_local(&tp, canonical_records, value_text_for_json))
                 .await
                 .map_err(|e| Error::Internal(format!("Tantivy archive build task failed: {}", e)))??
         };
@@ -2247,7 +2263,7 @@ impl WalIndexer {
 
     /// The CPU half of [`Self::build_archive`]: index the records into a tar
     /// (and its term filter) in a temporary directory. Blocking.
-    fn build_archive_local(tp: &TopicPartition, canonical_records: Vec<CanonicalRecord>) -> Result<LocalArchive> {
+    fn build_archive_local(tp: &TopicPartition, canonical_records: Vec<CanonicalRecord>, value_text_for_json: bool) -> Result<LocalArchive> {
         if canonical_records.is_empty() {
             return Err(Error::Internal("no records to archive".into()));
         }
@@ -2277,6 +2293,7 @@ impl WalIndexer {
         // In memory when the build budget has room (only the tar reaches the
         // disk); an archive comes out about the size of its records.
         let mut writer = TantivySegmentWriter::for_archive(tp.topic.clone(), tp.partition, base_offset, payload_bytes)?;
+        writer.set_value_text_for_json(value_text_for_json);
         for canonical_record in canonical_records {
             writer.write_batch(&canonical_record)?;
         }

@@ -110,6 +110,9 @@ impl TopicValidator {
             "unclean.leader.election.enable",
             "delete.retention.ms",
             "searchable", // Full-text search (existing feature)
+            "searchable.throttle.enabled",
+            "searchable.hot.enabled",
+            "searchable.value.index",
         ];
 
         for (key, value) in configs {
@@ -177,9 +180,9 @@ impl TopicValidator {
                         }
                     }
                 }
-                "searchable"
+                "searchable" | "searchable.throttle.enabled" | "searchable.hot.enabled" | "searchable.value.index"
                     if !Self::is_valid_bool(value) => {
-                        error!("Invalid searchable value: {} (expected 'true' or 'false')", value);
+                        error!("Invalid {} value: {} (expected 'true' or 'false')", key, value);
                         return Err(error_codes::INVALID_CONFIG);
                     }
                 _ => {} // Other configs validated at runtime

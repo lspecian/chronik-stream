@@ -69,7 +69,8 @@ pub struct Progress {
 /// Whether an archive is written as current versions write it: its JSON
 /// field has columns (ranges and aggregations need them), and it keeps its
 /// records newest first (`tantivy_segment::archive_settings`; ranked searches
-/// stop reading ties early, and merges keep the order).
+/// stop reading ties early, and merges keep the order), and its stored
+/// documents are zstd blocks holding each record once.
 pub fn is_current(index: &tantivy::Index) -> bool {
     let schema = index.schema();
     let json_columns = schema

@@ -7939,6 +7939,7 @@ dependencies = [
  "unwrap-infallible",
  "uuid",
  "winapi",
+ "zstd 0.14.4",
 ]
 
 [[package]]
