@@ -380,7 +380,7 @@ pub async fn search_all(
     let hot_hits = if hot_enabled { Some(search_hot_all(&api, &request, &stats).await) } else { None };
     let seed = hot_hits.as_deref().and_then(|h| floor_of(h, request.from.saturating_add(request.size)));
     if let Some(segments) = segments {
-        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats).await;
+        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         timed_out = cold.timed_out;
         _segments = Some(cold.stats());
         all_hits.extend(cold.hits);
@@ -545,7 +545,7 @@ pub async fn search_index(
     let mut timed_out = false;
     let mut _segments = None;
     if let Some(segments) = segments {
-        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats).await;
+        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         // Archived segments exist: the topic is known even when none of them
         // matches. Counting it only when it returned hits turned every
         // no-match query on an archived topic into "no such index" once the
@@ -819,6 +819,7 @@ async fn search_cold_segments(
     deadline: tokio::time::Instant,
     seed: Option<crate::ranking::Floor>,
     stats: &TopicStats,
+    hot: &[Hit],
 ) -> ColdSearch {
     use futures::stream::{self, StreamExt};
 
@@ -867,11 +868,23 @@ async fn search_cold_segments(
     // the CPU of a text query over 48 archives, for 10 hits kept of 480 read.
     // A `sort` (crate::sort) orders each segment by its sort keys instead,
     // and its hits carry their sort values for the merge.
-    let sort = crate::sort::SortSpec::of(request.sort.as_deref());
+    let sort = crate::sort::SortSpec::of(request.sort.as_deref()).map(Arc::new);
     let two_phase = sort.is_none();
     // The `window`-th best (score, second) ranked so far: later segments pass
     // over what cannot beat it (crate::ranking::Floor).
     let floor = Arc::new(std::sync::Mutex::new(seed));
+    // For a sort, the first key of the `window`-th best hit so far (the hot
+    // index's page, then the archives searched): later archives collect only
+    // documents that tie or beat it, and an archive whose catalogue entry
+    // proves it cannot (a record-time sort) is not opened. Without it every
+    // archive read its own top `window` to the end of the tied second: at 1B
+    // records, a timestamp sort read 381 archives for one second's records.
+    let sort_floor = Arc::new(std::sync::Mutex::new(sort.as_ref().and_then(|s| crate::sort::floor_of(hot, s, window))));
+    if sort.as_ref().is_some_and(|s| !s.first_desc()) {
+        // Oldest first for an ascending sort, whose best hits are most often
+        // the oldest (an ascending timestamp); the floor forms sooner.
+        segments.reverse();
+    }
     let request = Arc::new(request.clone());
 
     // Results come back in segment order (`buffered`, not `buffer_unordered`),
@@ -879,13 +892,25 @@ async fn search_cold_segments(
     // list — which is what makes the early stop below exact. `Ok(None)` is a
     // segment its term filter ruled out.
     let search_one = |seg: chronik_storage::segment_index::SegmentMetadata| {
-        let (cache, store, request, requirement, floor) =
-            (cache.clone(), store.clone(), request.clone(), requirement.clone(), floor.clone());
+        let (cache, store, request, requirement, floor, sort, sort_floor) = (
+            cache.clone(),
+            store.clone(),
+            request.clone(),
+            requirement.clone(),
+            floor.clone(),
+            sort.clone(),
+            sort_floor.clone(),
+        );
         let stats_of_topic = stats.get(&seg.topic).cloned();
         // Opened (and past its term filter) for the statistics already.
         let opened = stats.opened.get(&seg.object_store_path).cloned();
         async move {
             let stats = stats_of_topic;
+            if let (Some(spec), Some(f)) = (sort.as_deref(), *sort_floor.lock().unwrap()) {
+                if spec.first_is_record_time() && !archive_can_reach(&seg, f, spec.first_desc()) {
+                    return Ok(None);
+                }
+            }
             let reader = match opened {
                 Some(reader) => reader,
                 None => {
@@ -926,7 +951,8 @@ async fn search_cold_segments(
                         )));
                     }
                 }
-                let mut hits = search_tantivy_index(&seg.topic, reader.index(), &searcher, &request)?;
+                let sort_floor = *sort_floor.lock().unwrap();
+                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor)?;
                 for h in &mut hits {
                     h._index = seg.topic.clone();
                 }
@@ -940,7 +966,9 @@ async fn search_cold_segments(
     // segment alone first: it usually fills the page, and its floor lets
     // every older segment skip what cannot beat it. Started together, the
     // first `concurrency` segments each ranked every match without one.
-    let alone = usize::from(!unranked && seed.is_none() && two_phase).min(segments.len());
+    // A sort without a floor (from the hot index) likewise.
+    let no_floor = if two_phase { seed.is_none() } else { sort_floor.lock().unwrap().is_none() };
+    let alone = usize::from(!unranked && no_floor).min(segments.len());
     let rest = segments.split_off(alone);
     let mut searches = stream::iter(segments.into_iter().map(&search_one))
         .buffered(1)
@@ -956,7 +984,19 @@ async fn search_cold_segments(
             Ok(None) => break,
             Ok(Some(result)) => {
                 match result {
-                    Ok(Some(Found::Hits(mut hits))) => out.hits.append(&mut hits),
+                    Ok(Some(Found::Hits(mut hits))) => {
+                        out.hits.append(&mut hits);
+                        if let Some(spec) = sort.as_deref() {
+                            if let Some(f) = crate::sort::floor_of(&out.hits, spec, window) {
+                                let mut current = sort_floor.lock().unwrap();
+                                *current = Some(match *current {
+                                    Some(old) if spec.first_desc() => old.max(f),
+                                    Some(old) => old.min(f),
+                                    None => f,
+                                });
+                            }
+                        }
+                    }
                     Ok(Some(Found::Ranked(mut ranked))) => {
                         candidates.append(&mut ranked);
                         if candidates.len() >= window {
@@ -975,7 +1015,7 @@ async fn search_cold_segments(
                 // duplicates the merge will drop, and bound memory on a
                 // ranked query that reads thousands of segments.
                 if out.hits.len() > window.saturating_mul(2) {
-                    crate::ranking::order_hits(&mut out.hits, sort.as_ref());
+                    crate::ranking::order_hits(&mut out.hits, sort.as_deref());
                     out.hits.truncate(window.saturating_mul(2));
                 }
                 if unranked {
@@ -1052,6 +1092,22 @@ fn required_time_window(query: Option<&QueryDsl>) -> (i64, i64) {
 /// whose catalogue entry has no timestamps (0) is always searched.
 fn segment_in_window(seg: &chronik_storage::segment_index::SegmentMetadata, (lo, hi): (i64, i64)) -> bool {
     seg.max_timestamp <= 0 || (seg.max_timestamp >= lo && seg.min_timestamp <= hi)
+}
+
+/// Whether an archived segment can hold a record whose timestamp, by the
+/// second as sorts compare it (`crate::sort`), ties or beats `floor` (epoch
+/// ms) in a descending (`desc`) or ascending record-time sort. A segment
+/// whose catalogue entry has no timestamps (0) always can.
+fn archive_can_reach(seg: &chronik_storage::segment_index::SegmentMetadata, floor: f64, desc: bool) -> bool {
+    if seg.max_timestamp <= 0 {
+        return true;
+    }
+    let second = |ms: i64| (ms.div_euclid(1000) * 1000) as f64;
+    if desc {
+        second(seg.max_timestamp) >= floor
+    } else {
+        second(seg.min_timestamp) <= floor
+    }
 }
 
 /// A topic's exact count, and aggregations when `aggs` is set, over every
@@ -1578,6 +1634,19 @@ fn search_tantivy_index(
     searcher: &tantivy::Searcher,
     request: &SearchRequest,
 ) -> Result<Vec<Hit>> {
+    search_tantivy_index_within(index_name, index, searcher, request, None)
+}
+
+/// [`search_tantivy_index`] for a source whose sorted hits merge with a page
+/// other sources hold: `sort_floor` is the first sort key of that page's
+/// worst hit (`crate::sort::top_sorted_within`).
+fn search_tantivy_index_within(
+    index_name: &str,
+    index: &tantivy::Index,
+    searcher: &tantivy::Searcher,
+    request: &SearchRequest,
+    sort_floor: Option<f64>,
+) -> Result<Vec<Hit>> {
     // Handle size=0: return empty hits (caller just wants count)
     // Tantivy's TopDocs collector panics if limit is 0
     if request.size == 0 {
@@ -1592,7 +1661,7 @@ fn search_tantivy_index(
     // (crate::ranking). Skipping `from` here skipped it once per segment.
     let window = request.from.saturating_add(request.size);
     if let Some(spec) = crate::sort::SortSpec::of(request.sort.as_deref()) {
-        let sorted = crate::sort::top_sorted(searcher, &*query, &spec, window, None)
+        let sorted = crate::sort::top_sorted_within(searcher, &*query, &spec, window, None, sort_floor)
             .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
         return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs));
     }
@@ -4085,6 +4154,15 @@ mod search_limit_tests {
         assert!(!segment_in_window(&seg(100, 199), (200, 300)));
         assert!(!segment_in_window(&seg(100, 199), (0, 99)));
         assert!(segment_in_window(&seg(0, 0), (200, 300)), "unknown timestamps are searched");
+
+        // A record-time sort's floor, by the second: an archive of records
+        // 10.000–10.999 s ties a floor of 10 s either way.
+        let s = seg(10_000, 10_999);
+        assert!(archive_can_reach(&s, 10_000.0, true));
+        assert!(!archive_can_reach(&s, 11_000.0, true));
+        assert!(archive_can_reach(&s, 10_000.0, false));
+        assert!(!archive_can_reach(&s, 9_000.0, false));
+        assert!(archive_can_reach(&seg(0, 0), 1e15, true), "unknown timestamps are searched");
     }
 
     #[test]

@@ -52,6 +52,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Sorted searches share one floor across archives, and ascending sorts
+  stop early.** Each archive collected its own top `from + size` with no
+  regard for the page other archives (or the hot index) already held, so a
+  timestamp sort read the newest second of every archive: at 1 billion
+  records 381 archives. Now the first sort key of the page's worst hit so
+  far is passed to every later archive, which collects only documents that
+  tie or beat it; an archive whose catalogue entry proves it cannot (a sort
+  on the record timestamp) is not opened. Blocks of 1,024 documents are
+  read best bound first instead of in document order, so an ascending sort
+  over an archive kept newest first starts from its last blocks rather than
+  reading every match to reach them. SearchBench 1B (one node, same
+  answers): Q73 840 → 52 ms, Q69 491 → 52 ms, Q74 443 → 108 ms; ascending
+  variants 0.8–8 s → 70–130 ms; `match_all` sorted ascending by timestamp
+  timed out at 10 s and answers in 60 ms.
 - **Term filters of local archives are read in place.** Each search loaded
   every archive's term filter (`<archive>.terms`) into memory within the
   256 MB budget; at 1 billion records (381 archives, 750 MB of filters) the

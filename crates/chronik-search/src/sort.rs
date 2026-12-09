@@ -77,6 +77,17 @@ impl SortSpec {
         self.keys.iter().any(|k| k.field == SortField::Score)
     }
 
+    /// Whether the first key sorts descending.
+    pub fn first_desc(&self) -> bool {
+        self.keys[0].desc
+    }
+
+    /// Whether the first key is the record timestamp (which an archive's
+    /// catalogue entry bounds).
+    pub fn first_is_record_time(&self) -> bool {
+        matches!(&self.keys[0].field, SortField::Field(name) if TIMESTAMP_COLUMNS.contains(&name.as_str()))
+    }
+
     /// The order of two hits' `sort` values.
     pub fn compare(&self, a: &[Value], b: &[Value]) -> Ordering {
         for (i, k) in self.keys.iter().enumerate() {
@@ -218,6 +229,10 @@ fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &Sor
 struct SortCollector {
     spec: std::sync::Arc<SortSpec>,
     limit: usize,
+    /// The first key of the worst hit of a page other sources already hold
+    /// (another archive, the hot index): a document whose first key sorts
+    /// strictly after it cannot place.
+    floor: Option<f64>,
     /// The index's files, where archived segments keep their column bounds.
     directory: tantivy::directory::ManagedDirectory,
 }
@@ -234,6 +249,8 @@ struct SortSegment {
     /// The first key of the worst hit of a full page, as of the last trim
     /// (it only improves, so a stale one is a safe bound).
     worst: Option<SegValue>,
+    /// See [`SortCollector::floor`].
+    floor: Option<f64>,
 }
 
 impl SortSegment {
@@ -275,18 +292,25 @@ impl SortSegment {
         self.held = held;
     }
 
-    /// Whether a document at or after `doc` can still make the page.
-    fn may_place(&mut self, doc: DocId) -> bool {
-        let Some(bounds) = self.bounds.clone() else { return true };
-        if self.held.len() < self.limit {
-            return true;
-        }
-        if self.worst.is_none() {
-            self.trim();
-        }
-        match self.worst {
-            Some(SegValue::Num(w)) => bounds.can_beat(doc, w, self.spec.keys[0].desc),
-            _ => true,
+    /// The first-key value a document must reach (tie or beat) to place: the
+    /// better of the worst hit of this segment's full page and the floor
+    /// other sources set. `None` while nothing rules a value out.
+    fn threshold(&mut self) -> Option<f64> {
+        let own = if self.held.len() >= self.limit {
+            if self.worst.is_none() {
+                self.trim();
+            }
+            match self.worst {
+                Some(SegValue::Num(w)) => Some(w),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let desc = self.spec.keys[0].desc;
+        match (own, self.floor) {
+            (Some(a), Some(b)) => Some(if desc { a.max(b) } else { a.min(b) }),
+            (a, b) => a.or(b),
         }
     }
 }
@@ -305,15 +329,30 @@ impl Collector for SortCollector {
             }
             _ => None,
         };
-        Ok(SortSegment { spec: self.spec.clone(), limit: self.limit, ord, accessors, held: Vec::new(), bounds, worst: None })
+        Ok(SortSegment {
+            spec: self.spec.clone(),
+            limit: self.limit,
+            ord,
+            accessors,
+            held: Vec::new(),
+            bounds,
+            worst: None,
+            floor: self.floor,
+        })
     }
 
     fn requires_scoring(&self) -> bool {
         self.spec.scores()
     }
 
-    /// Reads the matches in document order and stops at the first block of
-    /// documents none of which can make the page ([`KeyBounds`]).
+    /// Reads the matches block by block (1,024 documents), the block whose
+    /// first-key bound is best first ([`KeyBounds`]), and stops at the first
+    /// block none of whose documents can reach the threshold: every block
+    /// after it in that order is worse still. In an archive kept newest first
+    /// a descending timestamp sort reads its first blocks, in document order;
+    /// an ascending one starts from the last blocks instead of reading the
+    /// whole segment to reach them. Without bounds (a string or score key),
+    /// every match in document order.
     fn collect_segment(
         &self,
         weight: &dyn tantivy::query::Weight,
@@ -324,20 +363,45 @@ impl Collector for SortCollector {
         let mut child = self.for_segment(ord, segment)?;
         let alive = segment.alive_bitset();
         let scores = self.requires_scoring();
-        let mut scorer = weight.scorer(segment, 1.0)?;
-        let mut doc = scorer.doc();
-        let mut block = DocId::MAX;
-        while doc != tantivy::TERMINATED {
-            if doc >> BOUND_BLOCK_SHIFT != block {
-                block = doc >> BOUND_BLOCK_SHIFT;
-                if !child.may_place(doc) {
-                    break;
-                }
-            }
+        let keep = |child: &mut SortSegment, doc: DocId, scorer: &mut Box<dyn tantivy::query::Scorer>| {
             if !alive.is_some_and(|a| a.is_deleted(doc)) {
                 child.collect(doc, if scores { scorer.score() } else { 0.0 });
             }
-            doc = scorer.advance();
+        };
+        let Some(bounds) = child.bounds.clone() else {
+            let mut scorer = weight.scorer(segment, 1.0)?;
+            let mut doc = scorer.doc();
+            while doc != tantivy::TERMINATED {
+                keep(&mut child, doc, &mut scorer);
+                doc = scorer.advance();
+            }
+            return Ok(child.harvest());
+        };
+        let desc = self.spec.keys[0].desc;
+        // The scorer, and the document it was last positioned at or before:
+        // every match from there up to its current document has been read.
+        let mut cursor: Option<(Box<dyn tantivy::query::Scorer>, DocId)> = None;
+        for &block in bounds.order(desc) {
+            if let Some(t) = child.threshold() {
+                if !bounds.block_can_reach(block, t, desc) {
+                    break;
+                }
+            }
+            let start = block << BOUND_BLOCK_SHIFT;
+            let end = start.saturating_add(1 << BOUND_BLOCK_SHIFT);
+            if cursor.as_ref().is_none_or(|(_, from)| *from > start) {
+                cursor = Some((weight.scorer(segment, 1.0)?, start));
+            }
+            let (scorer, from) = cursor.as_mut().expect("set above");
+            *from = start;
+            let mut doc = scorer.doc();
+            if doc < start {
+                doc = scorer.seek(start);
+            }
+            while doc < end {
+                keep(&mut child, doc, scorer);
+                doc = scorer.advance();
+            }
         }
         Ok(child.harvest())
     }
@@ -356,7 +420,13 @@ impl SegmentCollector for SortSegment {
     fn collect(&mut self, doc: DocId, score: Score) {
         #[cfg(test)]
         tests::COLLECTED.with(|n| n.set(n.get() + 1));
-        let values = (0..self.spec.keys.len()).map(|i| self.value(i, doc, score)).collect();
+        let first = self.value(0, doc, score);
+        if let Some(floor) = self.floor {
+            if compare_seg(first, SegValue::Num(floor), self.spec.keys[0].desc) == Ordering::Greater {
+                return;
+            }
+        }
+        let values = std::iter::once(first).chain((1..self.spec.keys.len()).map(|i| self.value(i, doc, score))).collect();
         self.held.push((values, score, doc));
         if self.held.len() >= self.limit.saturating_mul(2).max(64) {
             self.trim();
@@ -394,19 +464,24 @@ impl SegmentCollector for SortSegment {
 const BOUND_BLOCK_SHIFT: u32 = chronik_storage::column_bounds::BLOCK_SHIFT;
 
 /// For a numeric first sort key in one segment: per block of 1,024
-/// documents, the highest and lowest value of any document from that block to
-/// the end of the segment. Once a page is held, a block whose bound cannot
-/// beat the worst hit held, and every block after it, can be left unread. In
-/// an archive kept newest first, a sort on a timestamp stops within the first
+/// documents, the lowest and highest value in it. Blocks are read best bound
+/// first, and once a page is held (or other sources set a floor) the first
+/// block whose bound cannot reach the worst hit ends the segment. In an
+/// archive kept newest first, a sort on a timestamp stops within the first
 /// blocks instead of reading every match (Q70 of SearchBench read all 8.8M
-/// records matching `error` to keep 100).
+/// records matching `error` to keep 100), in either direction.
 ///
 /// Made from the per-block extremes the archive carries
 /// (`chronik_storage::column_bounds`), or, for an archive written before them
 /// and the hot index, from one pass over the column.
 struct KeyBounds {
-    max_from: Box<[f64]>,
-    min_from: Box<[f64]>,
+    /// Per block, its lowest and highest value (`(+inf, -inf)` for a block
+    /// with none: it holds only documents missing the key, which sort last).
+    blocks: Box<[(f64, f64)]>,
+    /// The blocks best first for a descending and an ascending sort, made
+    /// when first needed.
+    desc_order: std::sync::OnceLock<Box<[u32]>>,
+    asc_order: std::sync::OnceLock<Box<[u32]>>,
 }
 
 impl KeyBounds {
@@ -414,26 +489,48 @@ impl KeyBounds {
     /// compares by the second (`SortSegment::value`), which keeps the order.
     fn from_blocks(blocks: Vec<(f64, f64)>, floor_seconds: bool) -> Self {
         let floor = |v: f64| if floor_seconds && v.is_finite() { (v / 1000.0).floor() * 1000.0 } else { v };
-        let mut min_from: Vec<f64> = blocks.iter().map(|b| floor(b.0)).collect();
-        let mut max_from: Vec<f64> = blocks.iter().map(|b| floor(b.1)).collect();
-        for b in (0..blocks.len().saturating_sub(1)).rev() {
-            max_from[b] = max_from[b].max(max_from[b + 1]);
-            min_from[b] = min_from[b].min(min_from[b + 1]);
+        Self {
+            blocks: blocks.into_iter().map(|(lo, hi)| (floor(lo), floor(hi))).collect(),
+            desc_order: Default::default(),
+            asc_order: Default::default(),
         }
-        Self { max_from: max_from.into(), min_from: min_from.into() }
     }
 
-    /// Whether a document at or after `doc` can sort before (or tie with)
-    /// `worst` on the first key. Ties may still win on later keys, so only a
-    /// strictly worse bound rules a block out.
+    /// The best value any document of `block` can have.
     #[inline]
-    fn can_beat(&self, doc: DocId, worst: f64, desc: bool) -> bool {
-        let b = (doc >> BOUND_BLOCK_SHIFT) as usize;
+    fn best(&self, block: u32, desc: bool) -> f64 {
+        let (lo, hi) = self.blocks[block as usize];
         if desc {
-            self.max_from.get(b).is_some_and(|&m| m.total_cmp(&worst) != Ordering::Less)
+            hi
         } else {
-            self.min_from.get(b).is_some_and(|&m| m.total_cmp(&worst) != Ordering::Greater)
+            lo
         }
+    }
+
+    /// Whether a document of `block` can sort before, or tie with,
+    /// `threshold` on the first key. Ties may still win on later keys, so
+    /// only a strictly worse bound rules a block out.
+    #[inline]
+    fn block_can_reach(&self, block: u32, threshold: f64, desc: bool) -> bool {
+        let best = self.best(block, desc);
+        if desc {
+            best.total_cmp(&threshold) != Ordering::Less
+        } else {
+            best.total_cmp(&threshold) != Ordering::Greater
+        }
+    }
+
+    /// The blocks, best bound first; equal bounds in document order.
+    fn order(&self, desc: bool) -> &[u32] {
+        let cell = if desc { &self.desc_order } else { &self.asc_order };
+        cell.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.blocks.len() as u32).collect();
+            order.sort_by(|&a, &b| {
+                let o = self.best(a, desc).total_cmp(&self.best(b, desc));
+                if desc { o.reverse() } else { o }.then(a.cmp(&b))
+            });
+            order.into()
+        })
     }
 
     /// The bounds of a segment's key column; `None` when the key is not
@@ -542,10 +639,59 @@ pub fn top_sorted(
     limit: usize,
     stats: Option<&CorpusStats>,
 ) -> tantivy::Result<Vec<(Vec<Value>, Score, DocAddress)>> {
+    top_sorted_within(searcher, query, spec, limit, stats, None)
+}
+
+/// [`top_sorted`] for a source whose hits merge with a page other sources
+/// already hold: `floor` is the first sort key of that page's worst
+/// (`limit`-th) hit, and only documents that tie or beat it are collected.
+pub fn top_sorted_within(
+    searcher: &Searcher,
+    query: &dyn Query,
+    spec: &SortSpec,
+    limit: usize,
+    stats: Option<&CorpusStats>,
+    floor: Option<f64>,
+) -> tantivy::Result<Vec<(Vec<Value>, Score, DocAddress)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    crate::ranking::search_scored(searcher, query, &SortCollector { spec: std::sync::Arc::new(spec.clone()), limit, directory: searcher.index().directory().clone() }, stats)
+    let collector = SortCollector {
+        spec: std::sync::Arc::new(spec.clone()),
+        limit,
+        floor: floor.filter(|f| f.is_finite()),
+        directory: searcher.index().directory().clone(),
+    };
+    crate::ranking::search_scored(searcher, query, &collector, stats)
+}
+
+/// The first sort key of the `limit`-th best of `hits` (distinct records),
+/// when it is a number: what another source's document must tie or beat to
+/// place ([`top_sorted_within`]). `None` with fewer hits, or a string key.
+pub fn floor_of(hits: &[crate::api::Hit], spec: &SortSpec, limit: usize) -> Option<f64> {
+    if limit == 0 || hits.len() < limit {
+        return None;
+    }
+    let mut values: Vec<&[Value]> = Vec::with_capacity(hits.len());
+    let mut seen = std::collections::HashSet::with_capacity(hits.len());
+    for h in hits {
+        let record = (&h._index, h._source.get("partition").and_then(Value::as_i64), h._source.get("offset").and_then(Value::as_i64));
+        // A record two sources both returned counts once (hits without a
+        // partition and offset, from a REST index, each count).
+        if record.1.is_some() && record.2.is_some() && !seen.insert(record) {
+            continue;
+        }
+        values.push(h.sort.as_deref()?);
+    }
+    if values.len() < limit {
+        return None;
+    }
+    values.select_nth_unstable_by(limit - 1, |a, b| spec.compare(a, b));
+    match values[limit - 1].first()? {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -713,7 +859,7 @@ mod tests {
             (json!([{"Timestamp": "desc"}]), 100, Some(3 * 1024)),
             (json!([{"Timestamp": "desc"}, "offset"]), 100, Some(3 * 1024)),
             (json!([{"Timestamp": "desc"}, {"offset": "desc"}]), 1_000, Some(4 * 1024)),
-            (json!([{"Timestamp": "asc"}]), 100, None),
+            (json!([{"Timestamp": "asc"}]), 100, Some(2 * 1024)),
             (json!([{"offset": "desc"}]), 50, Some(3 * 1024)),
         ] {
             let s = spec(sort.clone()).unwrap();
@@ -736,7 +882,45 @@ mod tests {
                 Some(max) => assert!(read <= max, "{sort}: read {read} of {} matches", matching.len()),
                 None => assert_eq!(read, matching.len(), "{sort}"),
             }
+
+            // A floor from other sources (the page's worst first key): the same
+            // page where it is the true one, with no more read; nothing when no
+            // document can reach it.
+            let Some(Value::Number(n)) = want.last().and_then(|w| w.first()) else { continue };
+            let true_floor = n.as_f64().unwrap();
+            COLLECTED.with(|c| c.set(0));
+            let floored = top_sorted_within(&searcher, &errors, &s, limit, None, Some(true_floor)).unwrap();
+            assert_eq!(floored.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), want, "{sort} floored");
+            assert!(COLLECTED.with(|c| c.get()) <= read, "{sort}: a floor read more");
+            let beyond = if s.keys[0].desc { true_floor + 1e12 } else { true_floor - 1e12 };
+            COLLECTED.with(|c| c.set(0));
+            assert!(top_sorted_within(&searcher, &errors, &s, limit, None, Some(beyond)).unwrap().is_empty(), "{sort}");
+            assert_eq!(COLLECTED.with(|c| c.get()), 0, "{sort}: read past a floor nothing reaches");
         }
+    }
+
+    /// The floor a page sets for other sources: its `limit`-th distinct
+    /// record's first key, a number; none for a short page or a string key.
+    #[test]
+    fn floor_of_a_page_is_its_limit_th_distinct_record() {
+        let hit = |index: &str, partition: i64, offset: i64, v: Value| crate::api::Hit {
+            _index: index.into(),
+            _id: format!("{partition}-{offset}"),
+            _score: None,
+            _source: json!({"partition": partition, "offset": offset}),
+            highlight: None,
+            sort: Some(vec![v]),
+        };
+        let desc = spec(json!([{"Timestamp": "desc"}])).unwrap();
+        let asc = spec(json!([{"Timestamp": "asc"}])).unwrap();
+        let page = vec![hit("t", 0, 1, json!(30)), hit("t", 0, 2, json!(10)), hit("t", 1, 1, json!(20)), hit("t", 0, 1, json!(30))];
+        // The repeated record counts once: three distinct.
+        assert_eq!(floor_of(&page, &desc, 3), Some(10.0));
+        assert_eq!(floor_of(&page, &desc, 2), Some(20.0));
+        assert_eq!(floor_of(&page, &asc, 2), Some(20.0));
+        assert_eq!(floor_of(&page, &desc, 4), None);
+        let names = vec![hit("t", 0, 1, json!("b")), hit("t", 0, 2, json!("a"))];
+        assert_eq!(floor_of(&names, &asc, 2), None);
     }
 
     thread_local! {
