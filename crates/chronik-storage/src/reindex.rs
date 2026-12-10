@@ -85,9 +85,12 @@ pub async fn rebuild(indexer: &WalIndexer, entry: &SegmentMetadata, force: bool,
     let store = indexer.object_store();
     if !force {
         let scratch = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("reindex temp dir: {e}")))?;
-        let reader = crate::archive_merge::open_source(&store, &entry.object_store_path, scratch.path()).await?;
-        if is_current(reader.index()) {
-            return Ok(Outcome::Current);
+        // One of an older term dictionary format does not open: not current.
+        match crate::archive_merge::open_source(&store, &entry.object_store_path, scratch.path()).await {
+            Ok(reader) if is_current(reader.index()) => return Ok(Outcome::Current),
+            Ok(_) => {}
+            Err(e) if crate::tantivy_segment::is_outdated(&e) => {}
+            Err(e) => return Err(e),
         }
     }
 

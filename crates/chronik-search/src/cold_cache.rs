@@ -222,6 +222,7 @@ impl ColdSegmentCache {
         match opened {
             Err(e) => {
                 drop(s);
+                chronik_storage::archive_health::note_open_error(&key, &e);
                 if let (false, Some(dir)) = (known, &dir) {
                     let _ = std::fs::remove_dir_all(dir);
                 }

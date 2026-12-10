@@ -534,6 +534,7 @@ pub async fn merge_run(
         max_timestamp: run.iter().map(|s| s.max_timestamp).max().unwrap_or(0),
         created_at: chrono::Utc::now().timestamp(),
         compression: crate::canonical_record::CompressionType::None,
+        term_dictionary: crate::tantivy_segment::TERM_DICTIONARY,
     };
     let out_dir = work.path().join("merged");
     let archive_path = work.path().join("merged.tar");
@@ -646,7 +647,9 @@ pub(crate) async fn open_source(store: &Arc<dyn ObjectStore>, key: &str, scratch
     if crate::archive_health::is_damaged(key) {
         return Err(Error::Storage(format!("{key} is damaged (awaiting rebuild)")));
     }
-    let reader = open_source_unchecked(store, key, scratch).await?;
+    let reader = open_source_unchecked(store, key, scratch)
+        .await
+        .inspect_err(|e| crate::archive_health::note_open_error(key, e))?;
     let key = key.to_string();
     tokio::task::spawn_blocking(move || crate::archive_health::check(&key, &reader).map(|()| reader))
         .await
@@ -1157,6 +1160,7 @@ mod tests {
             max_timestamp: base + 9,
             created_at: 0,
             compression: CompressionType::None,
+            term_dictionary: crate::tantivy_segment::TERM_DICTIONARY,
         };
         let meta_path = work.path().join("metadata.json");
         std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();

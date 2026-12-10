@@ -859,6 +859,52 @@ mod tests {
         }
     }
 
+    /// Looking a term up reads a block of the term dictionary, not the
+    /// field's whole dictionary. With the FST dictionary (up to this version)
+    /// a field's part of the `.term` file was read whole on first use: 34 MB
+    /// per 1B-record archive for the JSON field, fetched from S3 before the
+    /// first posting. Here the JSON field is a sixth of the file (FST: 73 KB of
+    /// 451 KB read); sstable reads under 1%.
+    #[test]
+    fn a_term_lookup_reads_a_small_part_of_the_term_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&batch(30_000)).unwrap();
+        let (tar_path, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+
+        let open_tar =
+            || crate::tar_directory::TarDirectory::open(crate::tar_directory::map_file(&tar_path).unwrap(), "index").unwrap();
+        let rec = RecordingDirectory::new(Box::new(open_tar()));
+        let index = tantivy::Index::open(rec.clone()).unwrap();
+        let reader: tantivy::IndexReader =
+            index.reader_builder().reload_policy(tantivy::ReloadPolicy::Manual).try_into().unwrap();
+        let searcher = reader.searcher();
+        let json = index.schema().get_field(crate::json_index::JSON_FIELD).unwrap();
+        let seg = &searcher.segment_readers()[0];
+        let term_bytes_read = || -> usize {
+            rec.ranges()
+                .into_iter()
+                .filter(|(p, _)| p.extension().is_some_and(|e| e == "term"))
+                .flat_map(|(_, rs)| rs.into_iter().map(|r| r.len()))
+                .sum()
+        };
+        let before = term_bytes_read();
+
+        let inv = seg.inverted_index(json).unwrap();
+        let mut term = tantivy::Term::from_field_json_path(json, "body", false);
+        term.append_type_and_str("request");
+        assert!(inv.get_term_info(&term).unwrap().is_some(), "'request' is indexed");
+
+        let read = term_bytes_read() - before;
+        let dict = open_tar()
+            .get_file_handle(Path::new(&format!("{}.term", seg.segment_id().uuid_string())))
+            .unwrap()
+            .len();
+        eprintln!("{} terms; read {read} of a {dict}-byte term dictionary", inv.terms().num_terms());
+        assert!(inv.terms().num_terms() > 10_000, "enough terms for a dictionary of many blocks");
+        assert!(read * 20 < dict, "read {read} bytes of a {dict}-byte term dictionary");
+    }
+
     #[tokio::test]
     async fn an_archive_without_a_hotcache_is_not_opened_by_range() {
         let dir = tempfile::tempdir().unwrap();
