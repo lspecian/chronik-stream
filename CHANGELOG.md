@@ -54,6 +54,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Archives on S3, GCS or Azure are searched by byte range.** A search
+  downloaded every archive it opened whole into the search cache: up to a
+  gigabyte for a query that needs a few hundred kilobytes, and a 4 GB cache
+  could not hold a large topic, so cold searches read most of it again.
+  Archives now end with a hotcache (where each file sits in the tar, and the
+  bytes Tantivy reads whenever it opens the index, about 200 KB for a 540 MB
+  archive) and a search reads only the ranges Tantivy asks for: opening an
+  archive is one suffix read of its tail, the rest goes through a block cache
+  (`CHRONIK_SEARCH_REMOTE_CACHE_BYTES`, 1 GB; 0 keeps none). 400K records on
+  SeaweedFS: a term query read 2.0 MB of 29.8 MB of archives, with the same
+  answers as a whole download for terms, phrases, keyword filters, ranges,
+  aggregations, sorts, match_all and wildcards. Archives written before
+  hotcaches are still downloaded whole (a reindex rewrites them); older
+  binaries read the new archives (they skip the extra tar entry). Up to 32
+  archives are searched at once on a remote store (8 on local disk).
+  `CHRONIK_SEARCH_RANGE_READS=never` restores whole downloads. Metrics
+  `chronik_search_remote_reads_total`, `_read_bytes_total`,
+  `chronik_search_range_cache_bytes`. Test:
+  `tests/cluster/e2e/search_s3_ranges.sh`.
+
 - **Search result cache metrics**: `chronik_search_result_cache_hits_total`,
   `_misses_total`, `_bytes` and `_entries` (per-archive and archive-set count
   and aggregation results; the SQL result cache already had its own).

@@ -58,6 +58,18 @@ pub trait ObjectStore: Send + Sync {
         self.get_with_options(key, options).await
     }
     
+    /// The last `length` bytes of an object (all of it when shorter), and
+    /// the object's size: one request where the store can (S3 suffix
+    /// ranges), else a HEAD and a ranged GET.
+    async fn get_suffix(&self, key: &str, length: u64) -> ObjectStoreResult<(Bytes, u64)> {
+        let size = self.head(key).await?.size;
+        let length = length.min(size);
+        if length == 0 {
+            return Ok((Bytes::new(), size));
+        }
+        Ok((self.get_range(key, size - length, length).await?, size))
+    }
+
     /// Delete an object from storage
     async fn delete(&self, key: &str) -> ObjectStoreResult<()>;
     
@@ -326,6 +338,10 @@ where
         ).await
     }
     
+    async fn get_suffix(&self, key: &str, length: u64) -> ObjectStoreResult<(Bytes, u64)> {
+        retry_async_with_backoff(self.retry_config.clone(), "get_suffix", || self.inner.get_suffix(key, length)).await
+    }
+
     #[instrument(skip(self))]
     async fn delete(&self, key: &str) -> ObjectStoreResult<()> {
         retry_async_with_backoff(

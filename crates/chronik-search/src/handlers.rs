@@ -277,6 +277,7 @@ pub async fn search_all(
     Json(request): Json<SearchRequest>,
 ) -> SearchResult {
     let start = SystemTime::now();
+    let _publish = crate::cold_cache::PublishRemoteReads;
     let deadline = search_deadline(&request, tokio::time::Instant::now());
     if let Err(reason) = crate::ranking::check_result_window(request.from, request.size) {
         return Err(result_window_error(&reason));
@@ -443,6 +444,7 @@ pub async fn search_index(
     Json(request): Json<SearchRequest>,
 ) -> SearchResult {
     let start = SystemTime::now();
+    let _publish = crate::cold_cache::PublishRemoteReads;
     let deadline = search_deadline(&request, tokio::time::Instant::now());
     if let Err(reason) = crate::ranking::check_result_window(request.from, request.size) {
         return Err(result_window_error(&reason));
@@ -771,7 +773,7 @@ async fn search_stats(
                 Some((topic, path, reader))
             }
         }))
-        .buffer_unordered(cold_search_concurrency());
+        .buffer_unordered(cold_search_concurrency(wal_indexer.object_store().as_ref()));
         loop {
             match tokio::time::timeout_at(deadline, opened.next()).await {
                 Ok(Some(Some((topic, path, reader)))) => {
@@ -972,7 +974,7 @@ async fn search_cold_segments(
     let rest = segments.split_off(alone);
     let mut searches = stream::iter(segments.into_iter().map(&search_one))
         .buffered(1)
-        .chain(stream::iter(rest.into_iter().map(&search_one)).buffered(cold_search_concurrency()));
+        .chain(stream::iter(rest.into_iter().map(&search_one)).buffered(cold_search_concurrency(wal_indexer.object_store().as_ref())));
 
     let mut candidates: Vec<Candidate> = Vec::new();
     loop {
@@ -1202,7 +1204,7 @@ async fn count_and_aggregate(
                     part
                 }
             }))
-            .buffered(cold_search_concurrency());
+            .buffered(cold_search_concurrency(wal_indexer.object_store().as_ref()));
             loop {
                 match tokio::time::timeout_at(deadline, parts.next()).await {
                     Err(_) => {
@@ -1501,18 +1503,24 @@ fn is_unranked(request: &SearchRequest) -> bool {
 
 /// Segments searched at once (`CHRONIK_SEARCH_CONCURRENCY`, default: the
 /// cores the process may use, at most 8).
-fn cold_search_concurrency() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("CHRONIK_SEARCH_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
-            })
+/// Archives searched at once per request (`CHRONIK_SEARCH_CONCURRENCY`): by
+/// default the cores the process may use, at most 8, on local disk; 32 on a
+/// remote store, where an archive's search mostly waits on ranged reads.
+fn cold_search_concurrency(store: &dyn chronik_storage::object_store::ObjectStore) -> usize {
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("CHRONIK_SEARCH_CONCURRENCY").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
+    });
+    set.unwrap_or_else(|| {
+        if store.local_path("").is_some() {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        } else {
+            REMOTE_SEARCH_CONCURRENCY
+        }
     })
 }
+
+const REMOTE_SEARCH_CONCURRENCY: usize = 32;
 
 /// When a search has to answer: the request's `timeout`, or
 /// `CHRONIK_SEARCH_TIMEOUT_MS` (default 10 s). Comfortably inside the 30 s a

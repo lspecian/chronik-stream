@@ -339,6 +339,14 @@ impl ObjectStoreTrait for AdoptingStore {
         r
     }
 
+    async fn get_suffix(&self, key: &str, length: u64) -> ObjectStoreResult<(Bytes, u64)> {
+        let r = self.node.get_suffix(key, length).await;
+        if not_found(&r) && self.shared_counts(key) {
+            return self.shared.get_suffix(key, length).await;
+        }
+        r
+    }
+
     async fn delete(&self, key: &str) -> ObjectStoreResult<()> {
         if !self.legacy(key) {
             return self.node.delete(key).await;

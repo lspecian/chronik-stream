@@ -357,6 +357,37 @@ impl ObjectStore for S3Backend {
         Ok(data)
     }
 
+    /// One GET with a suffix range (`bytes=-N`); the object's size from the
+    /// answer's `Content-Range` (absent when the whole object came back).
+    #[instrument(skip(self))]
+    async fn get_suffix(&self, key: &str, length: u64) -> ObjectStoreResult<(Bytes, u64)> {
+        if length == 0 {
+            return Ok((Bytes::new(), self.head(key).await?.size));
+        }
+        let full_key = self.build_key(key);
+        let response = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .range(format!("bytes=-{length}"))
+            .send()
+            .await
+            .map_err(|e| self.convert_error(e.into(), key))?;
+        let total = response
+            .content_range()
+            .and_then(|r| r.rsplit_once('/'))
+            .and_then(|(_, total)| total.trim().parse::<u64>().ok());
+        let data = response
+            .body
+            .collect()
+            .await
+            .map_err(|e| ObjectStoreError::NetworkError { message: e.to_string() })?
+            .into_bytes();
+        let size = total.unwrap_or(data.len() as u64);
+        Ok((data, size))
+    }
+
     #[instrument(skip(self))]
     async fn delete(&self, key: &str) -> ObjectStoreResult<()> {
         let full_key = self.build_key(key);

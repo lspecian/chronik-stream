@@ -502,21 +502,10 @@ impl TantivySegmentWriter {
         files.sort();
         files.dedup();
 
-        let mtime = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let header = |size: u64, kind: tar::EntryType, mode: u32| {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(size);
-            h.set_entry_type(kind);
-            h.set_mode(mode);
-            h.set_mtime(mtime);
-            h
-        };
-        let mut tar = tar::Builder::new(std::io::BufWriter::new(File::create(output_path).map_err(|e| failed(&e))?));
-        tar.append_data(&mut header(0, tar::EntryType::Directory, 0o755), "index/", std::io::empty())
-            .map_err(|e| failed(&e))?;
+        let mut tar = crate::remote_archive::ArchiveTar::new(std::io::BufWriter::new(
+            File::create(output_path).map_err(|e| failed(&e))?,
+        ));
+        tar.dir("index/").map_err(|e| failed(&e))?;
         for file in &files {
             // Raw, footers included (the index directory hands files out
             // without them).
@@ -527,22 +516,15 @@ impl TantivySegmentWriter {
                 Err(e) => return Err(failed(&e)),
             };
             let data = bytes.as_slice();
-            tar.append_data(
-                &mut header(data.len() as u64, tar::EntryType::Regular, 0o644),
-                Path::new("index").join(file),
-                data,
-            )
-            .map_err(|e| failed(&e))?;
+            tar.file(&format!("index/{}", file.display()), data.len() as u64, data)
+                .map_err(|e| failed(&e))?;
         }
-        tar.append_data(
-            &mut header(metadata_json.len() as u64, tar::EntryType::Regular, 0o644),
-            "metadata.json",
-            metadata_json,
-        )
-        .map_err(|e| failed(&e))?;
+        tar.file("metadata.json", metadata_json.len() as u64, metadata_json)
+            .map_err(|e| failed(&e))?;
+        let hotcache = Self::hotcache(output_path, raw, tar.layout(), metadata_json);
         // Finish the trailer and sync, surfacing any error (see try_write_archive).
         let file = tar
-            .into_inner()
+            .finish(hotcache.as_ref())
             .map_err(|e| failed(&e))?
             .into_inner()
             .map_err(|e| failed(&e.into_error()))?;
@@ -622,21 +604,58 @@ impl TantivySegmentWriter {
     ) -> std::io::Result<()> {
         // A plain tar, not gzip: readers open it in place (`TarDirectory`)
         // instead of unpacking it. Tantivy's files are compressed already.
+        use std::io::Read as _;
         let tar_file = std::io::BufWriter::new(File::create(output_path)?);
-        let mut tar = tar::Builder::new(tar_file);
+        let mut tar = crate::remote_archive::ArchiveTar::new(tar_file);
 
-        tar.append_dir_all("index", index_dir)?;
+        tar.dir("index/")?;
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        for entry in fs::read_dir(index_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                names.push(entry.file_name());
+            }
+        }
+        names.sort();
+        // Each file streamed at the length it had when opened: index files
+        // are immutable once committed, and one that changed size would
+        // otherwise corrupt the tar.
+        let append = |tar: &mut crate::remote_archive::ArchiveTar<_>, name: &str, path: &Path| -> std::io::Result<()> {
+            let file = File::open(path)?;
+            let len = file.metadata()?.len();
+            tar.file(name, len, file.take(len))
+        };
+        for name in &names {
+            append(&mut tar, &format!("index/{}", name.to_string_lossy()), &index_dir.join(name))?;
+        }
+        append(&mut tar, "metadata.json", metadata_path)?;
 
-        let mut metadata_file = File::open(metadata_path)?;
-        tar.append_file("metadata.json", &mut metadata_file)?;
+        let metadata_json = fs::read(metadata_path)?;
+        let hotcache = tantivy::directory::MmapDirectory::open(index_dir)
+            .ok()
+            .and_then(|dir| Self::hotcache(output_path, &dir, tar.layout(), &metadata_json));
 
         // Finish the tar trailer and flush, surfacing any error: letting the
         // writer drop flushes on a best-effort basis and swallows it, so a
         // truncated archive would only surface later, as a corrupt segment.
-        let file = tar.into_inner()?.into_inner().map_err(|e| e.into_error())?;
+        let file = tar.finish(hotcache.as_ref())?.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
 
         Ok(())
+    }
+
+    /// The archive's hotcache ([`crate::remote_archive`]), recorded by opening
+    /// the index in `raw`. Optional: an archive without one is downloaded
+    /// whole when it is searched on a remote store.
+    fn hotcache(
+        output_path: &Path,
+        raw: &dyn tantivy::directory::Directory,
+        layout: &[(String, u64, u64)],
+        metadata_json: &[u8],
+    ) -> Option<crate::remote_archive::Hotcache> {
+        crate::remote_archive::Hotcache::build(raw, layout, metadata_json)
+            .inspect_err(|e| tracing::warn!("could not record the hotcache of {}: {}", output_path.display(), e))
+            .ok()
     }
 
     /// Directory contents for an error message, truncated so a wide index does
@@ -879,6 +898,26 @@ impl TantivySegmentReader {
             .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
         let directory = TarDirectory::open(bytes, "index")
             .map_err(|e| Error::Internal(format!("Failed to read archive: {}", e)))?;
+        Self::open_directory(directory, metadata)
+    }
+
+    /// Open an archive on a remote store read by range: its files by tar
+    /// name, from [`crate::remote_archive::open`].
+    pub fn open_remote(
+        files: &std::collections::HashMap<String, Arc<dyn tantivy::directory::FileHandle>>,
+    ) -> Result<Self> {
+        let metadata = files
+            .get("metadata.json")
+            .ok_or_else(|| Error::Internal("archive has no metadata.json".to_string()))?;
+        let metadata_bytes = metadata
+            .read_bytes(0..metadata.len())
+            .map_err(|e| Error::Internal(format!("Failed to read archive: {}", e)))?;
+        let metadata: SegmentMetadata = serde_json::from_slice(metadata_bytes.as_slice())
+            .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
+        Self::open_directory(crate::tar_directory::TarDirectory::from_handles(files, "index"), metadata)
+    }
+
+    fn open_directory(directory: crate::tar_directory::TarDirectory, metadata: SegmentMetadata) -> Result<Self> {
         let index = Index::open(directory)
             .map_err(|e| Error::Internal(format!("Failed to open index: {}", e)))?;
         text_analysis::register_analyzer(&index);

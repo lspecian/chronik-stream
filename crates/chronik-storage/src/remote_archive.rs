@@ -1,0 +1,949 @@
+//! Searching archives on a remote object store by byte range.
+//!
+//! An archive on S3 (or GCS, Azure) used to be downloaded whole into the
+//! search cache before a search could open it: a gigabyte for a query that
+//! needs a few hundred kilobytes of it, and a cache that could not hold a
+//! large topic's archives, so cold searches read most of the topic. Now a
+//! search reads only the byte ranges Tantivy asks for.
+//!
+//! Each archive ends with a **hotcache** (its last tar entry): where every
+//! file sits in the tar, and the bytes Tantivy reads whenever it opens the
+//! index (file footers, composite-file tables, the store's skip index, the
+//! fast-field directory, small files whole). Opening an archive is one ranged
+//! read of the archive's tail; every other read is a ranged read of what the
+//! query touches, through a block cache ([`RangeCache`]). The hotcache is
+//! recorded when the archive is written, by opening the finished index
+//! through a directory that notes what it reads ([`RecordingDirectory`]), as
+//! Quickwit builds its split hotcache.
+//!
+//! Archives written before the hotcache are downloaded whole, as before.
+
+use std::collections::HashMap;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
+use tantivy::directory::{
+    Directory, DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
+};
+use tantivy::HasLen;
+
+/// Name of the hotcache's tar entry.
+pub const HOTCACHE_ENTRY: &str = "hotcache";
+/// Ends the hotcache, after its length.
+const MAGIC: &[u8; 8] = b"CHRHOT01";
+/// Format version, after the leading magic.
+const VERSION: u32 = 1;
+/// A read larger than this is left out of the hotcache (fetched when a query
+/// needs it): a term dictionary's FST can be tens of megabytes, and a
+/// hotcache is read whole by every open.
+const MAX_SLICE: usize = 256 * 1024;
+/// Recorded reads closer than this are stored as one slice.
+const COALESCE_GAP: usize = 4 * 1024;
+
+// ---------------------------------------------------------------------------
+// Recording what an open reads
+// ---------------------------------------------------------------------------
+
+/// A directory that passes reads through to `inner` and notes each file range
+/// read, so the hotcache can hold what opening the index reads.
+#[derive(Clone, Debug)]
+pub struct RecordingDirectory {
+    inner: Arc<dyn Directory>,
+    reads: Arc<Mutex<HashMap<PathBuf, Vec<Range<usize>>>>>,
+}
+
+impl RecordingDirectory {
+    pub fn new(inner: Box<dyn Directory>) -> Self {
+        Self { inner: Arc::from(inner), reads: Arc::default() }
+    }
+
+    /// The ranges read so far, per file, sorted and merged (ranges closer than
+    /// [`COALESCE_GAP`] become one).
+    pub fn ranges(&self) -> HashMap<PathBuf, Vec<Range<usize>>> {
+        let reads = self.reads.lock().unwrap();
+        reads.iter().map(|(path, ranges)| (path.clone(), coalesce(ranges.clone(), COALESCE_GAP))).collect()
+    }
+}
+
+fn coalesce(mut ranges: Vec<Range<usize>>, gap: usize) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges.into_iter().filter(|r| r.start < r.end) {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end.saturating_add(gap) => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+struct RecordingHandle {
+    path: PathBuf,
+    inner: Arc<dyn FileHandle>,
+    reads: Arc<Mutex<HashMap<PathBuf, Vec<Range<usize>>>>>,
+}
+
+impl HasLen for RecordingHandle {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FileHandle for RecordingHandle {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        self.reads.lock().unwrap().entry(self.path.clone()).or_default().push(range.clone());
+        self.inner.read_bytes(range)
+    }
+}
+
+impl Directory for RecordingDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let inner = self.inner.get_file_handle(path)?;
+        Ok(Arc::new(RecordingHandle { path: path.to_path_buf(), inner, reads: self.reads.clone() }))
+    }
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        self.inner.delete(path)
+    }
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        self.inner.open_write(path)
+    }
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let data = self.inner.atomic_read(path)?;
+        self.reads.lock().unwrap().entry(path.to_path_buf()).or_default().push(0..data.len());
+        Ok(data)
+    }
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.atomic_write(path, data)
+    }
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        self.inner.acquire_lock(lock)
+    }
+    fn sync_directory(&self) -> io::Result<()> {
+        self.inner.sync_directory()
+    }
+    fn watch(&self, cb: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(cb)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The hotcache
+// ---------------------------------------------------------------------------
+
+/// One file of an archive: where its bytes sit in the tar and the slices of
+/// it the hotcache holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotFile {
+    /// Its tar entry name (`index/<file>`, `metadata.json`).
+    pub name: String,
+    /// Offset of its data in the archive.
+    pub start: u64,
+    pub len: u64,
+    /// `(offset in the file, bytes)`, sorted, not overlapping.
+    pub slices: Vec<(u64, Vec<u8>)>,
+}
+
+/// Where every file of an archive is, and what opening its index reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hotcache {
+    pub files: Vec<HotFile>,
+}
+
+/// What the end of an archive says about its hotcache.
+#[derive(Debug)]
+pub enum Located {
+    Found(Hotcache),
+    /// The hotcache is longer than the tail read: read this many bytes from
+    /// the end of the archive.
+    NeedTail(u64),
+    /// No hotcache: an archive written before them (or not a plain tar).
+    Absent,
+}
+
+impl Hotcache {
+    /// `MAGIC VERSION files…` followed by the length of all that and `MAGIC`
+    /// again, so a reader finds it from the end of the archive.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
+        for f in &self.files {
+            out.extend_from_slice(&(f.name.len() as u32).to_le_bytes());
+            out.extend_from_slice(f.name.as_bytes());
+            out.extend_from_slice(&f.start.to_le_bytes());
+            out.extend_from_slice(&f.len.to_le_bytes());
+            out.extend_from_slice(&(f.slices.len() as u32).to_le_bytes());
+            for (offset, bytes) in &f.slices {
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+        let body_len = out.len() as u64;
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(MAGIC);
+        out
+    }
+
+    fn decode_body(body: &[u8]) -> io::Result<Self> {
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("hotcache: {what}"));
+        let mut r = Reader { data: body, at: 0 };
+        if r.take(8).ok_or_else(|| bad("short"))? != MAGIC {
+            return Err(bad("magic"));
+        }
+        let version = r.u32().ok_or_else(|| bad("short"))?;
+        if version != VERSION {
+            return Err(bad(&format!("version {version}")));
+        }
+        let n = r.u32().ok_or_else(|| bad("short"))? as usize;
+        let mut files = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let name_len = r.u32().ok_or_else(|| bad("short"))? as usize;
+            let name = String::from_utf8(r.take(name_len).ok_or_else(|| bad("short"))?.to_vec())
+                .map_err(|_| bad("name"))?;
+            let start = r.u64().ok_or_else(|| bad("short"))?;
+            let len = r.u64().ok_or_else(|| bad("short"))?;
+            let slices_n = r.u32().ok_or_else(|| bad("short"))? as usize;
+            let mut slices = Vec::with_capacity(slices_n.min(4096));
+            for _ in 0..slices_n {
+                let offset = r.u64().ok_or_else(|| bad("short"))?;
+                let slice_len = r.u32().ok_or_else(|| bad("short"))? as usize;
+                let bytes = r.take(slice_len).ok_or_else(|| bad("short"))?.to_vec();
+                if offset + bytes.len() as u64 > len {
+                    return Err(bad("slice past its file"));
+                }
+                slices.push((offset, bytes));
+            }
+            files.push(HotFile { name, start, len, slices });
+        }
+        Ok(Hotcache { files })
+    }
+
+    /// Find the hotcache in `tail`, the last bytes of an archive (tar end
+    /// blocks included).
+    pub fn locate(tail: &[u8]) -> io::Result<Located> {
+        let Some(last) = tail.iter().rposition(|&b| b != 0) else {
+            return Ok(Located::Absent);
+        };
+        let end = last + 1;
+        if end < 16 || &tail[end - 8..end] != MAGIC {
+            return Ok(Located::Absent);
+        }
+        let body_len = u64::from_le_bytes(tail[end - 16..end - 8].try_into().unwrap());
+        let zeros = (tail.len() - end) as u64;
+        let Some(start) = (end as u64 - 16).checked_sub(body_len) else {
+            return Ok(Located::NeedTail(zeros + 16 + body_len));
+        };
+        Self::decode_body(&tail[start as usize..end - 16]).map(Located::Found)
+    }
+
+    /// Record what opening the index in `raw` reads, and hold those bytes of
+    /// the archive's files, laid out at `layout` (`(tar name, data offset,
+    /// length)`). `raw` hands out files whole, footers included, as they are
+    /// in the tar. `metadata_json` is the archive's `metadata.json`.
+    pub fn build(raw: &dyn Directory, layout: &[(String, u64, u64)], metadata_json: &[u8]) -> io::Result<Self> {
+        let rec = RecordingDirectory::new(raw.box_clone());
+        warm(&rec).map_err(|e| io::Error::other(format!("opening the index to record its hotcache: {e}")))?;
+        let ranges = rec.ranges();
+        let mut files = Vec::with_capacity(layout.len());
+        for (name, start, len) in layout {
+            let mut slices = Vec::new();
+            if name == "metadata.json" {
+                slices.push((0, metadata_json.to_vec()));
+            } else if let Some(file) = name.strip_prefix("index/") {
+                let path = Path::new(file);
+                let wanted: Vec<Range<usize>> = if (*len as usize) <= SMALL_FILE {
+                    std::iter::once(0..*len as usize).collect()
+                } else {
+                    ranges.get(path).map(|r| r.iter().filter(|r| r.len() <= MAX_SLICE).cloned().collect()).unwrap_or_default()
+                };
+                if !wanted.is_empty() {
+                    let handle = raw.get_file_handle(path).map_err(io::Error::other)?;
+                    for r in wanted {
+                        let end = r.end.min(handle.len());
+                        if r.start < end {
+                            slices.push((r.start as u64, handle.read_bytes(r.start..end)?.as_slice().to_vec()));
+                        }
+                    }
+                }
+            }
+            files.push(HotFile { name: name.clone(), start: *start, len: *len, slices });
+        }
+        Ok(Hotcache { files })
+    }
+}
+
+/// A file this small goes into the hotcache whole.
+const SMALL_FILE: usize = 16 * 1024;
+
+/// Open the index as an archive is opened for a search, and each field's term
+/// dictionary, through `dir`.
+fn warm(dir: &RecordingDirectory) -> tantivy::Result<()> {
+    let index = tantivy::Index::open(dir.clone())?;
+    crate::text_analysis::register_analyzer(&index);
+    let reader: tantivy::IndexReader = index.reader_builder().reload_policy(tantivy::ReloadPolicy::Manual).try_into()?;
+    let searcher = reader.searcher();
+    for segment in searcher.segment_readers() {
+        for (field, entry) in index.schema().fields() {
+            if entry.is_indexed() {
+                segment.inverted_index(field)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let s = self.data.get(self.at..end)?;
+        self.at = end;
+        Some(s)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing an archive with its layout
+// ---------------------------------------------------------------------------
+
+/// A writer that counts what passed through it, so each tar entry's data
+/// offset is known.
+pub struct Counting<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: io::Write> io::Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A tar archive that records where each file's data lands, and ends with the
+/// hotcache.
+pub struct ArchiveTar<W: io::Write> {
+    tar: tar::Builder<Counting<W>>,
+    layout: Vec<(String, u64, u64)>,
+    mtime: u64,
+}
+
+impl<W: io::Write> ArchiveTar<W> {
+    pub fn new(w: W) -> Self {
+        let mtime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self { tar: tar::Builder::new(Counting { inner: w, written: 0 }), layout: Vec::new(), mtime }
+    }
+
+    fn header(&self, size: u64, kind: tar::EntryType, mode: u32) -> tar::Header {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(size);
+        h.set_entry_type(kind);
+        h.set_mode(mode);
+        h.set_mtime(self.mtime);
+        h
+    }
+
+    pub fn dir(&mut self, name: &str) -> io::Result<()> {
+        let mut h = self.header(0, tar::EntryType::Directory, 0o755);
+        self.tar.append_data(&mut h, name, io::empty())
+    }
+
+    /// Append a file of `len` bytes read from `data`.
+    pub fn file(&mut self, name: &str, len: u64, data: impl io::Read) -> io::Result<()> {
+        let mut h = self.header(len, tar::EntryType::Regular, 0o644);
+        self.tar.append_data(&mut h, name, data)?;
+        // The data ends padded to a 512-byte block, after its header(s).
+        let end = self.tar.get_ref().written;
+        self.layout.push((name.to_string(), end - len.div_ceil(512) * 512, len));
+        Ok(())
+    }
+
+    /// Where every file appended so far sits: `(name, data offset, length)`.
+    pub fn layout(&self) -> &[(String, u64, u64)] {
+        &self.layout
+    }
+
+    /// Append the hotcache and the tar's end; the writer back.
+    pub fn finish(mut self, hotcache: Option<&Hotcache>) -> io::Result<W> {
+        if let Some(h) = hotcache {
+            let bytes = h.encode();
+            let mut header = self.header(bytes.len() as u64, tar::EntryType::Regular, 0o644);
+            self.tar.append_data(&mut header, HOTCACHE_ENTRY, bytes.as_slice())?;
+        }
+        Ok(self.tar.into_inner()?.inner)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading an archive by range
+// ---------------------------------------------------------------------------
+
+/// Reads fetch whole blocks of this size, kept in the [`RangeCache`].
+const BLOCK: u64 = 64 * 1024;
+/// A run of missing blocks is fetched in requests of at most this many bytes,
+/// at once.
+const PART: u64 = 8 * 1024 * 1024;
+/// First guess at the tail holding the hotcache.
+const TAIL_GUESS: u64 = 256 * 1024;
+
+static REMOTE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REMOTE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ranged reads made from remote archives since boot, and their bytes.
+pub fn remote_read_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (REMOTE_READS.load(Relaxed), REMOTE_BYTES.load(Relaxed))
+}
+
+fn count_read(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    REMOTE_READS.fetch_add(1, Relaxed);
+    REMOTE_BYTES.fetch_add(bytes as u64, Relaxed);
+}
+
+/// The runtime ranged reads run on. Tantivy reads synchronously, from
+/// whatever thread searches; the read is handed to this runtime and the
+/// searching thread waits for it, so it never blocks the runtime it was
+/// called from (a current-thread runtime would deadlock waiting on itself).
+fn io_runtime() -> &'static tokio::runtime::Runtime {
+    static IO: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    IO.get_or_init(|| {
+        let threads = std::env::var("CHRONIK_SEARCH_REMOTE_IO_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n: &usize| *n > 0)
+            .unwrap_or(4);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("chronik-range-io")
+            .enable_all()
+            .build()
+            .expect("range-read runtime")
+    })
+}
+
+/// Run `f` on the range-read runtime and wait for it here.
+fn wait<F>(f: F) -> io::Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let task = io_runtime().spawn(f);
+    let join = || futures::executor::block_on(task);
+    let out = match tokio::runtime::Handle::try_current() {
+        // On a worker of a multi-threaded runtime: let it hand its other
+        // tasks to another worker while this one waits.
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(join),
+        _ => join(),
+    };
+    out.map_err(|e| io::Error::other(format!("range read task: {e}")))
+}
+
+/// Blocks of remote archives read recently, within a byte budget
+/// (`CHRONIK_SEARCH_REMOTE_CACHE_BYTES`, default 1GB; 0 keeps none). Least
+/// recently used go first.
+pub struct RangeCache {
+    budget: u64,
+    state: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    blocks: HashMap<(u64, u64), (bytes::Bytes, u64)>,
+    bytes: u64,
+    clock: u64,
+}
+
+impl RangeCache {
+    pub fn new(budget: u64) -> Self {
+        Self { budget, state: Mutex::default() }
+    }
+
+    /// The node's cache, sized from `CHRONIK_SEARCH_REMOTE_CACHE_BYTES`.
+    pub fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<RangeCache>> = std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let budget = std::env::var("CHRONIK_SEARCH_REMOTE_CACHE_BYTES")
+                    .ok()
+                    .and_then(|v| chronik_common::env::parse_bytes(&v))
+                    .unwrap_or(1 << 30);
+                Arc::new(RangeCache::new(budget))
+            })
+            .clone()
+    }
+
+    fn get(&self, key: (u64, u64)) -> Option<bytes::Bytes> {
+        let mut s = self.state.lock().unwrap();
+        s.clock += 1;
+        let now = s.clock;
+        s.blocks.get_mut(&key).map(|(b, used)| {
+            *used = now;
+            b.clone()
+        })
+    }
+
+    fn put(&self, key: (u64, u64), block: bytes::Bytes) {
+        if self.budget == 0 || block.len() as u64 > self.budget {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.clock += 1;
+        let now = s.clock;
+        let len = block.len() as u64;
+        if let Some((old, _)) = s.blocks.insert(key, (block, now)) {
+            s.bytes -= old.len() as u64;
+        }
+        s.bytes += len;
+        if s.bytes > self.budget {
+            // Down to 90% at once, so eviction is not a scan per insert.
+            let mut by_age: Vec<((u64, u64), u64)> = s.blocks.iter().map(|(k, (_, used))| (*k, *used)).collect();
+            by_age.sort_by_key(|(_, used)| *used);
+            let target = self.budget / 10 * 9;
+            for (k, _) in by_age {
+                if s.bytes <= target {
+                    break;
+                }
+                if let Some((b, _)) = s.blocks.remove(&k) {
+                    s.bytes -= b.len() as u64;
+                }
+            }
+        }
+    }
+
+    /// (blocks held, bytes held)
+    pub fn stats(&self) -> (usize, u64) {
+        let s = self.state.lock().unwrap();
+        (s.blocks.len(), s.bytes)
+    }
+}
+
+/// An archive on a remote store, read by range.
+pub struct RemoteArchive {
+    store: Arc<dyn crate::object_store::ObjectStore>,
+    key: String,
+    size: u64,
+    id: u64,
+    cache: Arc<RangeCache>,
+}
+
+impl std::fmt::Debug for RemoteArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteArchive").field("key", &self.key).field("size", &self.size).finish()
+    }
+}
+
+impl RemoteArchive {
+    /// The bytes `range` of the archive, waiting here for whatever is not cached.
+    fn read(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
+        let end = range.end.min(self.size);
+        if range.start >= end {
+            return Ok(bytes::Bytes::new());
+        }
+        let first = range.start / BLOCK;
+        let last = (end - 1) / BLOCK;
+        let mut blocks: Vec<Option<bytes::Bytes>> = (first..=last).map(|b| self.cache.get((self.id, b))).collect();
+        // Runs of missing blocks, cut into parts.
+        let mut requests: Vec<(u64, u64)> = Vec::new(); // (first block, block count)
+        let mut i = 0;
+        while i < blocks.len() {
+            if blocks[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < blocks.len() && blocks[i].is_none() && ((i - start + 1) as u64) * BLOCK <= PART {
+                i += 1;
+            }
+            requests.push((first + start as u64, (i - start) as u64));
+        }
+        if !requests.is_empty() {
+            let (store, key, size) = (self.store.clone(), self.key.clone(), self.size);
+            let fetched = wait(async move {
+                let reads = requests.into_iter().map(|(b, n)| {
+                    let (store, key) = (store.clone(), key.clone());
+                    async move {
+                        let offset = b * BLOCK;
+                        let len = (n * BLOCK).min(size - offset);
+                        let bytes = store.get_range(&key, offset, len).await?;
+                        Ok::<_, crate::object_store::ObjectStoreError>((b, bytes))
+                    }
+                });
+                futures::future::join_all(reads).await
+            })?;
+            for result in fetched {
+                let (b, bytes) = result.map_err(|e| io::Error::other(format!("reading {}: {e}", self.key)))?;
+                count_read(bytes.len());
+                let mut at = 0usize;
+                let mut block = b;
+                while at < bytes.len() {
+                    let piece = bytes.slice(at..(at + BLOCK as usize).min(bytes.len()));
+                    at += piece.len();
+                    self.cache.put((self.id, block), piece.clone());
+                    blocks[(block - first) as usize] = Some(piece);
+                    block += 1;
+                }
+            }
+        }
+        let offset_in_first = (range.start - first * BLOCK) as usize;
+        let want = (end - range.start) as usize;
+        if blocks.len() == 1 {
+            let b = blocks.pop().flatten().ok_or_else(|| short(&self.key))?;
+            return b.get(offset_in_first..offset_in_first + want).map(|_| b.slice(offset_in_first..offset_in_first + want)).ok_or_else(|| short(&self.key));
+        }
+        let mut out = Vec::with_capacity(want);
+        for (n, b) in blocks.into_iter().enumerate() {
+            let b = b.ok_or_else(|| short(&self.key))?;
+            let from = if n == 0 { offset_in_first } else { 0 };
+            let take = (b.len() - from.min(b.len())).min(want - out.len());
+            out.extend_from_slice(b.get(from..from + take).ok_or_else(|| short(&self.key))?);
+        }
+        if out.len() != want {
+            return Err(short(&self.key));
+        }
+        Ok(bytes::Bytes::from(out))
+    }
+}
+
+fn short(key: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{key}: ranged read came back short"))
+}
+
+/// A file inside a remote archive: hotcache slices answered from memory,
+/// everything else read by range.
+pub struct RemoteFile {
+    archive: Arc<RemoteArchive>,
+    start: u64,
+    len: usize,
+    hot: Vec<(usize, OwnedBytes)>,
+}
+
+impl std::fmt::Debug for RemoteFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteFile").field("archive", &self.archive.key).field("start", &self.start).field("len", &self.len).finish()
+    }
+}
+
+impl HasLen for RemoteFile {
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl FileHandle for RemoteFile {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        if range.start >= range.end {
+            return Ok(OwnedBytes::empty());
+        }
+        if range.end > self.len {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("read {range:?} past a {}-byte file", self.len)));
+        }
+        // The last hot slice starting at or before the range.
+        let i = self.hot.partition_point(|(offset, _)| *offset <= range.start);
+        if i > 0 {
+            let (offset, bytes) = &self.hot[i - 1];
+            if range.end <= offset + bytes.len() {
+                return Ok(bytes.slice(range.start - offset..range.end - offset));
+            }
+        }
+        let bytes = self.archive.read(self.start + range.start as u64..self.start + range.end as u64)?;
+        if bytes.len() != range.len() {
+            return Err(short(&self.archive.key));
+        }
+        Ok(crate::tar_directory::owned(bytes))
+    }
+}
+
+/// Open the archive at `key` for ranged reads: its files by tar name, or
+/// `None` when it has no hotcache. One read of its tail, two when the
+/// hotcache is larger than [`TAIL_GUESS`].
+pub async fn open(
+    store: Arc<dyn crate::object_store::ObjectStore>,
+    key: &str,
+    cache: Arc<RangeCache>,
+) -> io::Result<Option<HashMap<String, Arc<dyn FileHandle>>>> {
+    let err = |e: crate::object_store::ObjectStoreError| io::Error::other(format!("{key}: {e}"));
+    let mut want = TAIL_GUESS;
+    let mut size;
+    let hotcache = loop {
+        let (tail, total) = store.get_suffix(key, want).await.map_err(err)?;
+        size = total;
+        count_read(tail.len());
+        match Hotcache::locate(&tail)? {
+            Located::Found(h) => break h,
+            Located::Absent => return Ok(None),
+            Located::NeedTail(n) if n > want && n <= size => want = n,
+            Located::NeedTail(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{key}: hotcache length out of range")))
+            }
+        }
+    };
+    let id = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, size).hash(&mut h);
+        h.finish()
+    };
+    let archive = Arc::new(RemoteArchive { store, key: key.to_string(), size, id, cache });
+    let mut files: HashMap<String, Arc<dyn FileHandle>> = HashMap::new();
+    for f in hotcache.files {
+        if f.start + f.len > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {} lies past the archive", f.name)));
+        }
+        let hot = f.slices.into_iter().map(|(offset, bytes)| (offset as usize, OwnedBytes::new(bytes))).collect();
+        files.insert(f.name, Arc::new(RemoteFile { archive: archive.clone(), start: f.start, len: f.len as usize, hot }));
+    }
+    Ok(Some(files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
+    use crate::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
+    use crate::tantivy_segment::{TantivySegmentReader, TantivySegmentWriter};
+
+    async fn local_store(dir: &Path) -> Arc<dyn ObjectStore> {
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        Arc::from(ObjectStoreFactory::create(config).await.unwrap())
+    }
+
+    /// `n` records of JSON values, enough for files that span many blocks.
+    fn batch(n: i64) -> CanonicalRecord {
+        let records = (0..n)
+            .map(|i| CanonicalRecordEntry {
+                offset: i,
+                timestamp: 1_700_000_000_000 + i * 1000,
+                key: None,
+                value: Some(
+                    format!(r#"{{"service":"svc-{}","level":"{}","body":"request {i} took {} ms on host-{}"}}"#, i % 7, ["INFO", "WARN", "ERROR"][i as usize % 3], i * 37 % 1000, i % 13)
+                        .into_bytes(),
+                ),
+                headers: vec![],
+                attributes: 0,
+            })
+            .collect();
+        CanonicalRecord {
+            base_offset: 0,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            is_transactional: false,
+            is_control: false,
+            compression: CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: 1_700_000_000_000,
+            max_timestamp: 1_700_000_000_000 + n * 1000,
+            records,
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        }
+    }
+
+    /// Every file of the archive at `path`, read through a remote open of
+    /// `key`, is byte for byte what the tar holds: whole, and in slices that
+    /// cross block boundaries, with and without a cache.
+    async fn assert_ranged_reads_match(store: Arc<dyn ObjectStore>, key: &str, path: &Path) {
+        let mapped = crate::tar_directory::map_file(path).unwrap();
+        let tar = crate::tar_directory::TarDirectory::open(mapped, "index").unwrap();
+        for budget in [0, 1 << 20, 1 << 30] {
+            let files = open(store.clone(), key, Arc::new(RangeCache::new(budget))).await.unwrap().expect("a hotcache");
+            assert!(files.contains_key("metadata.json"));
+            let mut checked = 0;
+            for (name, remote) in &files {
+                let Some(file) = name.strip_prefix("index/") else { continue };
+                let local = tar.get_file_handle(Path::new(file)).unwrap();
+                assert_eq!(remote.len(), local.len(), "{name}");
+                let len = local.len();
+                let mut ranges = vec![0..len, 0..len.min(1), len.saturating_sub(17)..len];
+                for (a, b) in [(1000, 70_000), (65_530, 65_542), (100_000, 300_000), (3, 3)] {
+                    if b <= len {
+                        ranges.push(a..b);
+                    }
+                }
+                for r in ranges {
+                    let (remote, local) = (remote.read_bytes(r.clone()), local.read_bytes(r.clone()));
+                    assert_eq!(remote.unwrap().as_slice(), local.unwrap().as_slice(), "{name} {r:?} (cache {budget})");
+                }
+                checked += 1;
+            }
+            assert!(checked >= 8, "{checked} index files");
+        }
+    }
+
+    /// An archive built in memory (the indexer's usual path) and one built on
+    /// disk (`write_archive`, merges and large builds) both carry a hotcache,
+    /// read by range exactly as the tar holds them, and search the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archives_are_read_by_range_exactly_as_the_tar_holds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&batch(3000)).unwrap();
+        let (ram_tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+
+        // The same index packed from a directory on disk.
+        let unpacked = dir.path().join("unpacked");
+        tar::Archive::new(std::fs::File::open(&ram_tar).unwrap()).unpack(&unpacked).unwrap();
+        let disk_tar = dir.path().join("disk.tar");
+        TantivySegmentWriter::write_archive(&disk_tar, &unpacked.join("index"), &unpacked.join("metadata.json")).unwrap();
+
+        for (key, path) in [("a/ram.tar", &ram_tar), ("a/disk.tar", &disk_tar)] {
+            store.put(key, bytes::Bytes::from(std::fs::read(path).unwrap())).await.unwrap();
+            assert_ranged_reads_match(store.clone(), key, path).await;
+
+            let files = open(store.clone(), key, Arc::new(RangeCache::new(0))).await.unwrap().unwrap();
+            let (reads_before, bytes_before) = remote_read_stats();
+            let (remote, local) = tokio::task::spawn_blocking({
+                let path = path.to_path_buf();
+                move || {
+                    let remote = TantivySegmentReader::open_remote(&files).unwrap();
+                    let local = TantivySegmentReader::open_tar_file(&path).unwrap().unwrap();
+                    let q = |r: &TantivySegmentReader| {
+                        r.query_by_offset_range(1200, 1250).unwrap().into_iter().map(|e| (e.offset, e.value)).collect::<Vec<_>>()
+                    };
+                    assert_eq!(remote.searcher().num_docs(), 3000);
+                    (q(&remote), q(&local))
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(remote.len(), 50, "offsets 1200..1250");
+            assert_eq!(remote, local, "{key}");
+            // Opening and that query read a small part of the archive.
+            let read = remote_read_stats().1 - bytes_before;
+            let size = std::fs::metadata(path).unwrap().len();
+            assert!(remote_read_stats().0 > reads_before, "some ranged reads");
+            assert!(read < size, "{read} bytes read of a {size}-byte archive");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_without_a_hotcache_is_not_opened_by_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        // A plain tar as written before hotcaches: no trailer.
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_cksum();
+        b.append_data(&mut h, "metadata.json", &b"{}"[..]).unwrap();
+        store.put("old.tar", bytes::Bytes::from(b.into_inner().unwrap())).await.unwrap();
+        assert!(open(store.clone(), "old.tar", Arc::new(RangeCache::new(0))).await.unwrap().is_none());
+        // Nor a .tar.gz.
+        store.put("old.tar.gz", bytes::Bytes::from_static(&[0x1f, 0x8b, 8, 0, 0, 0])).await.unwrap();
+        assert!(open(store, "old.tar.gz", Arc::new(RangeCache::new(0))).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_hotcache_is_found_from_the_end_of_its_archive() {
+        let h = Hotcache {
+            files: vec![HotFile { name: "index/a".into(), start: 512, len: 10, slices: vec![(2, vec![1, 2, 3])] }],
+        };
+        let mut archive = vec![9u8; 700];
+        archive.extend(h.encode());
+        archive.extend(vec![0u8; 300 + 1024]); // tar padding and end blocks
+        match Hotcache::locate(&archive).unwrap() {
+            Located::Found(found) => assert_eq!(found, h),
+            other => panic!("{other:?}"),
+        }
+        // A tail too short for it says how much to read.
+        let tail = &archive[archive.len() - 1400..];
+        match Hotcache::locate(tail).unwrap() {
+            Located::NeedTail(n) => {
+                assert!(n as usize <= archive.len() && n > 1400);
+                assert!(matches!(Hotcache::locate(&archive[archive.len() - n as usize..]).unwrap(), Located::Found(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(Hotcache::locate(&[0u8; 2048]).unwrap(), Located::Absent));
+    }
+
+    #[test]
+    fn coalesces_close_ranges() {
+        assert_eq!(coalesce(vec![10..20, 0..5, 18..30, 5000..5010], 100), vec![0..30, 5000..5010]);
+        assert_eq!(coalesce(vec![0..0, 3..4], 0), vec![3..4]);
+    }
+
+    /// What opening a real archive reads, per file, with and without each
+    /// field's term dictionary: `CHRONIK_TEST_ARCHIVE=<path to .tar>`.
+    #[test]
+    #[ignore]
+    fn measure_open_reads_of_a_real_archive() {
+        let path = std::env::var("CHRONIK_TEST_ARCHIVE").expect("CHRONIK_TEST_ARCHIVE");
+        let bytes = crate::tar_directory::map_file(Path::new(&path)).unwrap();
+        let tar = crate::tar_directory::TarDirectory::open(bytes, "index").unwrap();
+        let rec = RecordingDirectory::new(Box::new(tar));
+        let index = tantivy::Index::open(rec.clone()).unwrap();
+        let reader: tantivy::IndexReader =
+            index.reader_builder().reload_policy(tantivy::ReloadPolicy::Manual).try_into().unwrap();
+        let searcher = reader.searcher();
+        let report = |what: &str| {
+            let mut total = 0usize;
+            let mut big = 0usize;
+            let mut lines = Vec::new();
+            for (p, ranges) in rec.ranges() {
+                let n: usize = ranges.iter().map(|r| r.len()).sum();
+                let b: usize = ranges.iter().filter(|r| r.len() > MAX_SLICE).map(|r| r.len()).sum();
+                total += n;
+                big += b;
+                lines.push(format!("  {:?}: {} ranges, {} bytes ({} in ranges > MAX_SLICE)", p, ranges.len(), n, b));
+            }
+            lines.sort();
+            eprintln!("{what}: {total} bytes, {big} in big ranges\n{}", lines.join("\n"));
+        };
+        report("open");
+        for seg in searcher.segment_readers() {
+            for (field, entry) in index.schema().fields() {
+                if entry.is_indexed() {
+                    let before: usize = rec.reads.lock().unwrap().values().flatten().map(|r| r.len()).sum();
+                    let inv = seg.inverted_index(field).unwrap();
+                    let after: usize = rec.reads.lock().unwrap().values().flatten().map(|r| r.len()).sum();
+                    eprintln!("field {} terms={} read={}", entry.name(), inv.terms().num_terms(), after - before);
+                }
+            }
+        }
+        report("open + every term dictionary");
+    }
+}

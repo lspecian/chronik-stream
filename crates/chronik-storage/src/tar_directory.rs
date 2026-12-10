@@ -34,7 +34,7 @@ pub fn is_gzip(bytes: &[u8]) -> bool {
 /// The files of a tar, as slices of its bytes.
 #[derive(Clone)]
 pub struct TarDirectory {
-    files: Arc<HashMap<PathBuf, OwnedBytes>>,
+    files: Arc<HashMap<PathBuf, Arc<dyn FileHandle>>>,
     overlay: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
 }
 
@@ -91,11 +91,24 @@ impl TarDirectory {
         for (name, range) in entries(bytes.as_slice())? {
             if let Some(rest) = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
                 if !rest.is_empty() {
-                    files.insert(PathBuf::from(rest), bytes.slice(range));
+                    files.insert(PathBuf::from(rest), Arc::new(bytes.slice(range)) as Arc<dyn FileHandle>);
                 }
             }
         }
         Ok(Self { files: Arc::new(files), overlay: Arc::new(Mutex::new(HashMap::new())) })
+    }
+
+    /// A directory over files read some other way (a remote archive read by
+    /// range, [`crate::remote_archive`]): those named `prefix/<file>`.
+    pub fn from_handles(handles: &HashMap<String, Arc<dyn FileHandle>>, prefix: &str) -> Self {
+        let files = handles
+            .iter()
+            .filter_map(|(name, h)| {
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty()).then(|| (PathBuf::from(rest), h.clone()))
+            })
+            .collect();
+        Self { files: Arc::new(files), overlay: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// One top-level file of the tar `bytes` (e.g. `metadata.json`).
@@ -181,8 +194,8 @@ fn pax_path(data: &[u8]) -> Option<String> {
 
 impl Directory for TarDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        if let Some(bytes) = self.files.get(path) {
-            return Ok(Arc::new(bytes.clone()));
+        if let Some(handle) = self.files.get(path) {
+            return Ok(handle.clone());
         }
         if let Some(data) = self.overlay.lock().unwrap().get(path) {
             return Ok(Arc::new(OwnedBytes::new(data.clone())));
@@ -211,7 +224,10 @@ impl Directory for TarDirectory {
             return Ok(data.clone());
         }
         match self.files.get(path) {
-            Some(bytes) => Ok(bytes.as_slice().to_vec()),
+            Some(handle) => handle
+                .read_bytes(0..handle.len())
+                .map(|b| b.as_slice().to_vec())
+                .map_err(|e| OpenReadError::wrap_io_error(e, path.to_path_buf())),
             None => Err(OpenReadError::FileDoesNotExist(path.to_path_buf())),
         }
     }

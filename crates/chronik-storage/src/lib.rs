@@ -22,6 +22,7 @@ pub mod pattern_terms;
 pub mod column_bounds;
 pub mod segment_files;
 pub mod tar_directory;
+pub mod remote_archive;
 pub mod archive_merge;
 pub mod reindex;
 pub mod archive_health;

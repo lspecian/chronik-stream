@@ -50,6 +50,8 @@ pub struct ColdSegmentCache {
     filter_loads: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
     filters: Mutex<Filters>,
+    /// Which archives are read by range (`CHRONIK_SEARCH_RANGE_READS`).
+    range_reads: RangeReads,
 }
 
 /// Term filters of archives, by archive key: present, or known to be absent
@@ -114,6 +116,12 @@ impl ColdSegmentCache {
         base.parent().unwrap_or(base).join("search-cache")
     }
 
+    /// Read archives by range as `mode` says, whatever `CHRONIK_SEARCH_RANGE_READS` says.
+    pub fn with_range_reads(mut self, mode: RangeReads) -> Self {
+        self.range_reads = mode;
+        self
+    }
+
     pub fn new(root: PathBuf, budget_bytes: u64, max_open: usize) -> Self {
         // Nothing in it is durable: start empty, so the budget accounts for
         // every byte in the directory.
@@ -137,6 +145,7 @@ impl ColdSegmentCache {
             max_open: max_open.max(1),
             filter_budget: chronik_common::env::bytes("CHRONIK_SEARCH_TERM_FILTER_BYTES").unwrap_or(256 * 1024 * 1024) as usize,
             filter_loads: Default::default(),
+            range_reads: range_reads(),
             state: Mutex::new(State::default()),
             filters: Mutex::new(Filters::default()),
         }
@@ -186,11 +195,13 @@ impl ColdSegmentCache {
     ) -> std::result::Result<Arc<TantivySegmentReader>, String> {
         let known = self.state.lock().unwrap().entries.contains_key(&key);
         let local = store.local_path(&key);
-        let (opened, dir) = open_archive(store.clone(), &key, &self.root, local).await;
+        let (opened, dir, ranged) = open_archive(store.clone(), &key, &self.root, local, self.range_reads).await;
         // Checked against its checksums the first time it is opened here: a
-        // damaged archive could answer with wrong hits or fail partway.
+        // damaged archive could answer with wrong hits or fail partway. Not
+        // one read by range: checking reads every byte, the download ranged
+        // reads exist to avoid (Tantivy still checks each file's footer).
         let opened = match opened {
-            Ok(reader) if !known => {
+            Ok(reader) if !known && !ranged => {
                 let k = key.clone();
                 tokio::task::spawn_blocking(move || chronik_storage::archive_health::check(&k, &reader).map(|()| reader))
                     .await
@@ -241,7 +252,7 @@ impl ColdSegmentCache {
                         }
                     });
                 }
-                if !known {
+                if !known && !ranged {
                     self.build_missing_filter(store, key, reader.clone());
                 }
                 Ok(reader)
@@ -477,6 +488,18 @@ fn closed(reader: &TantivySegmentReader) {
     crate::ranking::forget_segments(reader.searcher().segment_readers().iter().map(|s| s.segment_id()));
 }
 
+/// Publishes the ranged-read counters ([`chronik_storage::remote_archive`]) as
+/// metrics when dropped: a search holds one, so they are current once it ends.
+pub struct PublishRemoteReads;
+
+impl Drop for PublishRemoteReads {
+    fn drop(&mut self) {
+        let (reads, bytes) = chronik_storage::remote_archive::remote_read_stats();
+        let cache = chronik_storage::remote_archive::RangeCache::shared().stats().1;
+        chronik_monitoring::MetricsRecorder::set_search_remote_reads(reads, bytes, cache);
+    }
+}
+
 /// Which entries an eviction may choose from.
 #[derive(Clone, Copy)]
 enum Pick {
@@ -487,9 +510,64 @@ enum Pick {
 }
 
 /// Open the archive at `key`: a local plain tar in place (no cache copy,
-/// `None`); otherwise through the cache directory — a downloaded plain tar
-/// kept as one file, or a `.tar.gz` (written by an earlier version) unpacked.
+/// `None`); a remote one with a hotcache by range (nothing cached on disk,
+/// `true`: [`chronik_storage::remote_archive`]); otherwise through the cache
+/// directory — a downloaded plain tar kept as one file, or a `.tar.gz`
+/// (written by an earlier version) unpacked.
 async fn open_archive(
+    store: Arc<dyn ObjectStore>,
+    key: &str,
+    root: &Path,
+    local_path: Option<PathBuf>,
+    range_reads: RangeReads,
+) -> (chronik_common::Result<TantivySegmentReader>, Option<PathBuf>, bool) {
+    if range_reads.wanted(local_path.as_ref().is_some_and(|p| p.is_file())) {
+        let cache = chronik_storage::remote_archive::RangeCache::shared();
+        match chronik_storage::remote_archive::open(store.clone(), key, cache).await {
+            Ok(Some(files)) => {
+                let opened = tokio::task::spawn_blocking(move || TantivySegmentReader::open_remote(&files))
+                    .await
+                    .unwrap_or_else(|e| Err(chronik_common::Error::Internal(format!("open task: {e}"))));
+                return (opened, None, true);
+            }
+            Ok(None) => {} // written before hotcaches: whole, below
+            Err(e) => return (Err(chronik_common::Error::Internal(format!("open {key}: {e}"))), None, true),
+        }
+    }
+    let (opened, dir) = open_archive_whole(store, key, root, local_path).await;
+    (opened, dir, false)
+}
+
+/// When archives are read by range (`CHRONIK_SEARCH_RANGE_READS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeReads {
+    /// Archives on a remote store (the default); local ones are mapped.
+    Remote,
+    /// Every archive, local ones included (tests, measuring).
+    Always,
+    /// None: remote archives are downloaded whole, as before.
+    Never,
+}
+
+impl RangeReads {
+    fn wanted(self, local: bool) -> bool {
+        match self {
+            RangeReads::Remote => !local,
+            RangeReads::Always => true,
+            RangeReads::Never => false,
+        }
+    }
+}
+
+fn range_reads() -> RangeReads {
+    match std::env::var("CHRONIK_SEARCH_RANGE_READS").as_deref().map(str::trim) {
+        Ok("always") => RangeReads::Always,
+        Ok("never") | Ok("false") => RangeReads::Never,
+        _ => RangeReads::Remote,
+    }
+}
+
+async fn open_archive_whole(
     store: Arc<dyn ObjectStore>,
     key: &str,
     root: &Path,
@@ -732,6 +810,41 @@ mod tests {
         assert_eq!(other.term_filter(store.as_ref(), &keys[0]).await.as_deref(), Some(&stored));
     }
 
+    /// Read by range, an archive is searched without a copy in the cache
+    /// directory, without the whole-archive checksum pass or a term filter
+    /// built from it. An archive with
+    /// no hotcache (a `.tar.gz` here) is still downloaded whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archives_with_a_hotcache_are_read_by_range() {
+        let (_d, store, keys) = archives(3, false).await;
+        let root = tempfile::tempdir().unwrap();
+        let cache = Arc::new(ColdSegmentCache::new(root.path().join("c"), u64::MAX, 10).with_range_reads(RangeReads::Always));
+        let (_, before) = chronik_storage::remote_archive::remote_read_stats();
+        for key in &keys {
+            let reader = cache.reader(store.clone(), key).await.unwrap();
+            let hits = tokio::task::spawn_blocking(move || {
+                let base = reader.metadata().base_offset;
+                (reader.searcher().num_docs(), reader.query_by_offset_range(base + 10, base + 20).unwrap().len())
+            })
+            .await
+            .unwrap();
+            assert_eq!(hits, (50, 10));
+        }
+        let read = chronik_storage::remote_archive::remote_read_stats().1 - before;
+        // (These archives are smaller than the tail read that finds the hotcache,
+        // so they are read whole; chronik-storage checks a large one is not.)
+        assert!(read > 0, "read by range");
+        assert_eq!(cache.stats().1, 0, "nothing copied into the cache");
+        assert_eq!(std::fs::read_dir(root.path().join("c")).unwrap().count(), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(store.get(&term_filter_key(&keys[0])).await.is_err(), "no term filter built by reading the archive");
+
+        let (_d2, gz_store, gz_keys) = archives(1, true).await;
+        let reader = cache.reader(gz_store, &gz_keys[0]).await.unwrap();
+        assert_eq!(reader.searcher().num_docs(), 50);
+        assert!(cache.stats().1 > 0, "unpacked into the cache as before");
+    }
+
     /// A plain-tar archive on local disk is opened where it is: nothing is
     /// copied into the cache, and closing its reader forgets it entirely.
     #[tokio::test]
@@ -756,13 +869,13 @@ mod tests {
     async fn a_remote_plain_tar_is_cached_as_one_file() {
         let (_d, store, keys) = archives(1, false).await;
         let root = tempfile::tempdir().unwrap();
-        let (opened, dir) = open_archive(store.clone(), &keys[0], root.path(), None).await;
+        let (opened, dir) = open_archive_whole(store.clone(), &keys[0], root.path(), None).await;
         assert_eq!(opened.unwrap().searcher().num_docs(), 50);
         let dir = dir.expect("a cache copy");
         assert!(dir.join("archive.tar").is_file());
         assert!(!dir.join("index").exists(), "not unpacked");
         // Reopened from the cached copy without downloading again.
-        let (again, _) = open_archive(store, &keys[0], root.path(), None).await;
+        let (again, _) = open_archive_whole(store, &keys[0], root.path(), None).await;
         assert_eq!(again.unwrap().searcher().num_docs(), 50);
     }
 
