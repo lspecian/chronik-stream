@@ -178,6 +178,10 @@ pub struct UnifiedMetrics {
     pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
     pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
     pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
+    pub search_result_cache_hits: AtomicU64,    // Per-archive (or archive-set) search counts/aggregations served from the result cache
+    pub search_result_cache_misses: AtomicU64,  // ... computed because the cache did not hold them
+    pub search_result_cache_bytes: AtomicU64,   // Memory held by the search result cache
+    pub search_result_cache_entries: AtomicU64, // Entries in the search result cache
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
     pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
@@ -367,6 +371,10 @@ impl UnifiedMetrics {
             sql_result_cache_misses: AtomicU64::new(0),
             sql_result_cache_bytes: AtomicU64::new(0),
             sql_result_cache_entries: AtomicU64::new(0),
+            search_result_cache_hits: AtomicU64::new(0),
+            search_result_cache_misses: AtomicU64::new(0),
+            search_result_cache_bytes: AtomicU64::new(0),
+            search_result_cache_entries: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
             produce_memory_wait_ms: AtomicU64::new(0),
@@ -893,6 +901,18 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_sql_result_cache_entries Entries in the SQL result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_entries gauge\n");
         output.push_str(&format!("chronik_sql_result_cache_entries {}\n", self.sql_result_cache_entries.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_hits_total Search counts and aggregations of an archive (or a set of archives) served from the result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_hits_total counter\n");
+        output.push_str(&format!("chronik_search_result_cache_hits_total {}\n", self.search_result_cache_hits.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_misses_total Search counts and aggregations of an archive (or a set of archives) the result cache did not hold\n");
+        output.push_str("# TYPE chronik_search_result_cache_misses_total counter\n");
+        output.push_str(&format!("chronik_search_result_cache_misses_total {}\n", self.search_result_cache_misses.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_bytes Memory held by the search result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_bytes gauge\n");
+        output.push_str(&format!("chronik_search_result_cache_bytes {}\n", self.search_result_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_entries Entries in the search result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_entries gauge\n");
+        output.push_str(&format!("chronik_search_result_cache_entries {}\n", self.search_result_cache_entries.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_produce_search_throttle_ms_total Produce time spent waiting for search headroom (searchable.throttle.enabled)\n");
         output.push_str("# TYPE chronik_produce_search_throttle_ms_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_ms_total {}\n", self.search_throttle_ms.load(Ordering::Relaxed)));
@@ -1391,6 +1411,18 @@ impl MetricsRecorder {
         let m = global_metrics();
         m.sql_result_cache_entries.store(entries, Ordering::Relaxed);
         m.sql_result_cache_bytes.store(bytes, Ordering::Relaxed);
+    }
+    pub fn record_search_result_cache(hit: bool) {
+        let m = global_metrics();
+        match hit {
+            true => m.search_result_cache_hits.fetch_add(1, Ordering::Relaxed),
+            false => m.search_result_cache_misses.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+    pub fn set_search_result_cache_size(entries: u64, bytes: u64) {
+        let m = global_metrics();
+        m.search_result_cache_entries.store(entries, Ordering::Relaxed);
+        m.search_result_cache_bytes.store(bytes, Ordering::Relaxed);
     }
     pub fn record_search_throttle(waited_ms: u64, timed_out: bool) {
         let m = global_metrics();

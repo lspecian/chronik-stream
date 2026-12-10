@@ -125,6 +125,7 @@ impl ResultCache {
         let now = s.clock;
         let Some(entry) = s.entries.get_mut(&key) else {
             s.misses += 1;
+            chronik_monitoring::MetricsRecorder::record_search_result_cache(false);
             return None;
         };
         let (old, partial) = (entry.tick, entry.partial.clone());
@@ -132,6 +133,7 @@ impl ResultCache {
         s.order.remove(&old);
         s.order.insert(now, key);
         s.hits += 1;
+        chronik_monitoring::MetricsRecorder::record_search_result_cache(true);
         Some(partial)
     }
 
@@ -163,6 +165,7 @@ impl ResultCache {
         s.order.insert(now, key.clone());
         s.entries.insert(key, Entry { partial, bytes, tick: now });
         s.bytes += bytes;
+        chronik_monitoring::MetricsRecorder::set_search_result_cache_size(s.entries.len() as u64, s.bytes);
     }
 
     /// (entries, bytes, hits, misses)

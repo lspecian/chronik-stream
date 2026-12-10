@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Search result cache metrics**: `chronik_search_result_cache_hits_total`,
+  `_misses_total`, `_bytes` and `_entries` (per-archive and archive-set count
+  and aggregation results; the SQL result cache already had its own).
+
 - **`match_phrase`, `prefix`, `wildcard` and `regexp` queries**, on JSON
   fields and on the record's text, from the hot index and from archives
   (no reindex: archives already hold positions). They were refused. A
