@@ -76,6 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The hot index merges only small segments.** Every commit closes a segment
+  and Tantivy's default policy merged them up to millions of documents, so
+  records the hot index trims after about 100,000 were rewritten several times
+  first: merges were 28% of the broker's CPU while loading 100M records into a
+  searchable topic. Segments now merge only under 10,000 documents
+  (`CHRONIK_HOT_TEXT_MERGE_MAX_DOCS`; 0 never merges): 100M records took 6,752
+  CPU-seconds instead of 8,052, were all searchable after 280 s instead of
+  321, and peak memory fell from 29.0 to 17.0 GiB.
+
 - **Archives store each record once, in zstd blocks.** An archive stored a
   record's value twice (the raw bytes hits are read from, and the indexed
   text copy, stored as well) and compressed its stored documents with LZ4

@@ -786,6 +786,10 @@ impl IntegratedKafkaServerBuilder {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(HotTextConfig::default().busy_docs_per_tick),
+            merge_max_docs: std::env::var("CHRONIK_HOT_TEXT_MERGE_MAX_DOCS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(HotTextConfig::default().merge_max_docs),
             commit_interval_ms,
             ..HotTextConfig::default()
         }));
