@@ -422,6 +422,24 @@ pub fn remote_read_stats() -> (u64, u64) {
     (REMOTE_READS.load(Relaxed), REMOTE_BYTES.load(Relaxed))
 }
 
+/// The kinds of archive files remote bytes are counted against: Tantivy's
+/// segment files by extension, then ours, then `other` (headers, padding,
+/// anything else).
+pub const READ_KINDS: [&str; 10] = ["idx", "pos", "term", "store", "fast", "fieldnorm", "patterns", "bounds", "json", "other"];
+
+static REMOTE_BYTES_BY_KIND: [std::sync::atomic::AtomicU64; READ_KINDS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; READ_KINDS.len()];
+
+fn kind_of(name: &str) -> usize {
+    let ext = name.rsplit('.').next().unwrap_or("");
+    READ_KINDS[..READ_KINDS.len() - 1].iter().position(|k| *k == ext).unwrap_or(READ_KINDS.len() - 1)
+}
+
+/// Bytes of ranged reads since boot, by the kind of file they fell in.
+pub fn remote_read_bytes_by_kind() -> Vec<(&'static str, u64)> {
+    READ_KINDS.iter().zip(&REMOTE_BYTES_BY_KIND).map(|(k, n)| (*k, n.load(std::sync::atomic::Ordering::Relaxed))).collect()
+}
+
 fn count_read(bytes: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     REMOTE_READS.fetch_add(1, Relaxed);
@@ -603,6 +621,9 @@ pub struct RemoteArchive {
     cache: Arc<RangeCache>,
     /// Ranged GETs made for this archive.
     requests: std::sync::atomic::AtomicU64,
+    /// Its files as (start, end, kind in [`READ_KINDS`]), by start: what fetched
+    /// bytes are counted against.
+    layout: std::sync::OnceLock<Vec<(u64, u64, usize)>>,
 }
 
 impl std::fmt::Debug for RemoteArchive {
@@ -715,6 +736,7 @@ impl RemoteArchive {
         for result in fetched {
             let (b, bytes) = result.map_err(|e| io::Error::other(format!("reading {}: {e}", self.key)))?;
             count_read(bytes.len());
+            self.attribute(b * BLOCK, bytes.len() as u64);
             let mut at = 0usize;
             let mut block = b;
             while at < bytes.len() {
@@ -726,6 +748,23 @@ impl RemoteArchive {
             }
         }
         Ok(())
+    }
+
+    /// Count the fetched archive bytes `start..start + len` against the kinds
+    /// of the files they lie in (tar headers and padding go to `other`).
+    fn attribute(&self, start: u64, len: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = start + len;
+        let mut counted = 0;
+        if let Some(layout) = self.layout.get() {
+            let first = layout.partition_point(|(_, e, _)| *e <= start);
+            for (s, e, kind) in layout[first..].iter().take_while(|(s, _, _)| *s < end) {
+                let n = (*e).min(end) - (*s).max(start);
+                REMOTE_BYTES_BY_KIND[*kind].fetch_add(n, Relaxed);
+                counted += n;
+            }
+        }
+        REMOTE_BYTES_BY_KIND[READ_KINDS.len() - 1].fetch_add(len - counted, Relaxed);
     }
 
     fn assemble(&self, mut plan: Plan) -> io::Result<bytes::Bytes> {
@@ -878,15 +917,19 @@ pub async fn open(
         (key, size).hash(&mut h);
         h.finish()
     };
-    let archive = Arc::new(RemoteArchive { store, key: key.to_string(), size, id, cache, requests: Default::default() });
+    let archive = Arc::new(RemoteArchive { store, key: key.to_string(), size, id, cache, requests: Default::default(), layout: Default::default() });
     let mut files: HashMap<String, Arc<dyn FileHandle>> = HashMap::new();
+    let mut layout = Vec::new();
     for f in hotcache.files {
         if f.start + f.len > size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {} lies past the archive", f.name)));
         }
         let hot = f.slices.into_iter().map(|(offset, bytes)| (offset as usize, OwnedBytes::new(bytes))).collect();
+        layout.push((f.start, f.start + f.len, kind_of(&f.name)));
         files.insert(f.name, Arc::new(RemoteFile { archive: archive.clone(), start: f.start, len: f.len as usize, hot }));
     }
+    layout.sort_unstable();
+    let _ = archive.layout.set(layout);
     Ok(Some(files))
 }
 
@@ -1076,6 +1119,27 @@ mod tests {
     /// hits, read together, are often neighbours in one block, and each read
     /// fetched it for itself. A read waiting on another's fetch still gets
     /// its bytes, and one whose block that fetch did not cache fetches it.
+    /// Fetched bytes are counted against the kind of file they lie in.
+    #[tokio::test]
+    async fn fetched_bytes_are_counted_by_file_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&batch(3000)).unwrap();
+        let (tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+        store.put("k.tar", bytes::Bytes::from(std::fs::read(&tar).unwrap())).await.unwrap();
+        let files = open(store, "k.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
+        let (name, file) = files.iter().filter(|(n, _)| n.ends_with(".store")).max_by_key(|(_, f)| f.len()).unwrap();
+        let store_kind = READ_KINDS.iter().position(|k| *k == "store").unwrap();
+        let before = remote_read_bytes_by_kind()[store_kind].1;
+        let len = file.len();
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || file.read_bytes(0..len).unwrap()).await.unwrap();
+        let counted = remote_read_bytes_by_kind()[store_kind].1 - before;
+        // Whole blocks are fetched: at least the file, at most a block either side.
+        assert!(counted >= len as u64 && counted <= len as u64 + 2 * BLOCK, "{name}: {counted} of {len}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_reads_of_a_block_fetch_it_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1092,6 +1156,7 @@ mod tests {
             id: 7,
             cache,
             requests: Default::default(),
+            layout: Default::default(),
         };
         let range = 70_000u64..90_000; // one block, the second
         let want = &bytes[70_000..90_000];

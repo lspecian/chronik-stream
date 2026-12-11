@@ -502,6 +502,7 @@ impl Drop for PublishRemoteReads {
         let (reads, bytes) = chronik_storage::remote_archive::remote_read_stats();
         let cache = chronik_storage::remote_archive::RangeCache::shared().stats().1;
         chronik_monitoring::MetricsRecorder::set_search_remote_reads(reads, bytes, cache);
+        chronik_monitoring::MetricsRecorder::set_search_remote_read_bytes_by_kind(chronik_storage::remote_archive::remote_read_bytes_by_kind());
         chronik_monitoring::MetricsRecorder::set_search_term_block_cache_bytes(tantivy_sstable::block_cache_used_bytes() as u64);
     }
 }

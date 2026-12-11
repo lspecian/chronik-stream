@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` and `_TIER_BASE_BYTES` take sizes
+  (`8GB`, `16MB`).** They were read as plain byte counts, and a value with a
+  unit was ignored without a warning: merges ran at the 1 GB default. They
+  now take `KB`/`MB`/`GB` or bytes like the other size settings, and warn
+  when the value is not a size.
+
 - **A search missing an archive says its answer is partial.** A page of
   hits skipped an archive it could not search (damaged, or unreadable from
   the store) and still
@@ -65,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`chronik_search_remote_read_file_bytes_total{kind}`**: bytes of ranged
+  archive reads by the kind of file they fell in (`idx` postings, `pos`
+  positions, `term` dictionaries, `store` documents, `fast` columns, ours:
+  `patterns`, `bounds`; `other` for tar headers). It showed that columns
+  were 90% of what ranked searches over 1B records read from S3.
+
 - **Archives on S3, GCS or Azure are searched by byte range.** A search
   downloaded every archive it opened whole into the search cache: up to a
   gigabyte for a query that needs a few hundred kilobytes, and a 4 GB cache
@@ -110,6 +122,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indexed after it is set. The SearchBench adapter sets it.
 
 ### Changed
+
+- **Ranges on JSON numbers are decided from the archive's column bounds.**
+  Tantivy answers a range on a fast field by opening its column, which
+  reads all of it: on archives read by range from a remote store, a
+  six-hour time window over 1B records fetched the whole `Timestamp`
+  column of every archive (1.6 GB) though the window held every record.
+  Each segment's stored bounds now decide it first: every value inside the
+  range, in a column every document has a value in (one byte read), and it
+  matches every document; every value outside, and it matches none; either
+  way the column is not opened (`range_filter.rs`). SearchBench Q78 cold on
+  SeaweedFS: 3.2 → 1.6 GB read. Ranking also takes each block's newest
+  second from the bounds instead of a pass over the timestamp column, and
+  passes over equal-scoring documents that cannot place without reading
+  their timestamps (a term in a JSON field scores alike everywhere).
 
 - **Archives' term dictionaries are sstables.** Tantivy read a field's whole
   FST dictionary the first time a query used it (34 MB of the JSON field per

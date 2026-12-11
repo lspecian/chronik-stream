@@ -2104,6 +2104,15 @@ enum FieldTarget {
     LegacyFullText(tantivy::schema::Field),
 }
 
+/// The column of `field_name` when it is a path in the record's JSON value
+/// (`_json.Timestamp`), as fast fields and column bounds name it.
+pub(crate) fn json_path_column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
+    match resolve_target(schema, field_name).ok()? {
+        FieldTarget::JsonPath(json, path) => Some(format!("{}.{}", schema.get_field_name(json), path)),
+        _ => None,
+    }
+}
+
 /// Resolve a query's field name against one index's schema.
 ///
 /// Order: an exact (or underscore-aliased) schema field wins, so `value`,
@@ -2129,10 +2138,10 @@ fn resolve_target(
 }
 
 /// The columns (fast fields) a query reads besides postings, as Tantivy names
-/// them (`_json.level`, `_ts`): an exact `x.keyword` term's raw column and,
-/// with `ranges`, a range's. A warm-up fetches them ahead on archives read by range
+/// them (`_json.level`, `_ts`): an exact `x.keyword` term's raw column and a
+/// range's. A count's warm-up fetches them ahead on archives read by range
 /// (`crate::warmup`).
-pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema, ranges: bool) -> Vec<String> {
+pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema) -> Vec<String> {
     fn column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
         match resolve_target(schema, field_name).ok()? {
             FieldTarget::Schema(f) => {
@@ -2145,24 +2154,24 @@ pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema, ra
             FieldTarget::LegacyFullText(_) => None,
         }
     }
-    fn visit(q: &QueryDsl, schema: &tantivy::schema::Schema, ranges: bool, out: &mut Vec<String>) {
+    fn visit(q: &QueryDsl, schema: &tantivy::schema::Schema, out: &mut Vec<String>) {
         match q {
             QueryDsl::Term(t) => {
                 out.extend(t.field_value.keys().filter_map(|k| k.strip_suffix(".keyword")).filter_map(|b| column(schema, b)))
             }
-            QueryDsl::Range(r) if ranges => out.extend(
+            QueryDsl::Range(r) => out.extend(
                 r.field_range.keys().filter_map(|k| column(schema, k.strip_suffix(".keyword").unwrap_or(k))),
             ),
             QueryDsl::Bool(b) => {
                 for q in b.must.iter().chain(&b.should).chain(&b.must_not).chain(&b.filter) {
-                    visit(q, schema, ranges, out);
+                    visit(q, schema, out);
                 }
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
-    visit(dsl, schema, ranges, &mut out);
+    visit(dsl, schema, &mut out);
     out.sort();
     out.dedup();
     out
@@ -2245,7 +2254,7 @@ fn terms_query(terms: Vec<Term>, occur: Occur) -> Box<dyn TantivyQuery> {
 /// Epoch milliseconds of a date as Elasticsearch's default date format takes
 /// it: RFC 3339 (`2025-09-23T06:00:00Z`, `...+02:00`, fractions), the same
 /// without a zone (UTC), with a space for the `T`, or a bare `2025-09-23`.
-fn parse_es_date_millis(s: &str) -> Option<i64> {
+pub(crate) fn parse_es_date_millis(s: &str) -> Option<i64> {
     use chrono::{DateTime, NaiveDate, NaiveDateTime};
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.timestamp_millis());
@@ -2724,6 +2733,123 @@ fn pattern_query(
     })
 }
 
+/// A `range` query on one field (see `build_tantivy_query`).
+fn build_range(range_query: &crate::api::RangeQueryDsl, schema: &tantivy::schema::Schema) -> Result<Box<dyn TantivyQuery>> {
+    let (field_name, range_clause) = range_query.field_range.iter().next()
+        .ok_or_else(|| Error::InvalidInput("Range query must specify a field".to_string()))?;
+
+    let field = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(field) => field,
+        // Tantivy runs a range over a JSON path only when the JSON
+        // field is fast (columnar). Indexes written since it is
+        // (json_index::json_field_options) answer; older archives are
+        // refused here, so that source contributes nothing rather
+        // than failing inside the search.
+        FieldTarget::JsonPath(json, path) => {
+            if !schema.get_field_entry(json).field_type().is_fast() {
+                return Err(Error::InvalidInput(format!(
+                    "Range queries on JSON fields ({}) need an index written with JSON columns",
+                    path
+                )));
+            }
+            let string_term = |s: &str| {
+                let mut term = Term::from_field_json_path(json, &path, true);
+                term.append_type_and_str(s);
+                term
+            };
+            // Dates, as Elasticsearch takes them for a date field: a
+            // bound that is a date also matches the epoch
+            // milliseconds it stands for (a timestamp held as a
+            // number); when every bound is a date, the strings in
+            // the range match too (a timestamp held as ISO text).
+            if range_has_date_bound(range_clause) {
+                let (lower, upper) = range_bounds(range_clause, |v| match v {
+                    serde_json::Value::Number(n) => json_number_term(json, &path, n),
+                    serde_json::Value::String(s) => match parse_es_date_millis(s) {
+                        Some(ms) => json_number_term(json, &path, &ms.into()),
+                        None => Err(Error::InvalidInput(format!(
+                            "Range bound {s:?} mixes a date with a non-date"
+                        ))),
+                    },
+                    other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
+                })?;
+                let millis: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                if !range_all_date_strings(range_clause) {
+                    return Ok(millis);
+                }
+                let (lower, upper) = range_bounds(range_clause, |v| {
+                    Ok(string_term(v.as_str().expect("checked: date strings")))
+                })?;
+                let text: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                // An RFC 3339 string in the JSON is indexed as a typed date.
+                let (lower, upper) = range_bounds(range_clause, |v| {
+                    let ms = parse_es_date_millis(v.as_str().expect("checked: date strings"))
+                        .expect("checked: dates");
+                    let mut term = Term::from_field_json_path(json, &path, true);
+                    term.append_type_and_fast_value(tantivy::DateTime::from_timestamp_millis(ms));
+                    Ok(term)
+                })?;
+                return Ok(Box::new(BooleanQuery::new(vec![
+                    (Occur::Should, millis),
+                    (Occur::Should, text),
+                    (Occur::Should, Box::new(RangeQuery::new(lower, upper))),
+                ])));
+            }
+            let (lower, upper) = range_bounds(range_clause, |v| match v {
+                serde_json::Value::Number(n) => json_number_term(json, &path, n),
+                serde_json::Value::String(s) => Ok(string_term(s)),
+                other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
+            })?;
+            return Ok(Box::new(RangeQuery::new(lower, upper)));
+        }
+        FieldTarget::LegacyFullText(_) => {
+            return Err(Error::InvalidInput(format!(
+                "Field {} is not indexed by field in this index",
+                field_name
+            )));
+        }
+    };
+
+    let field_type = schema.get_field_entry(field).field_type();
+    match field_type {
+        FieldType::I64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_i64()
+                    .map(|i| Term::from_field_i64(field, i))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be an integer".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        FieldType::U64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_u64()
+                    .map(|u| Term::from_field_u64(field, u))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be a non-negative integer".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        FieldType::F64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_f64()
+                    .map(|f| Term::from_field_f64(field, f))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be a number".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        // The record timestamp (`timestamp` -> `_ts`): epoch millis.
+        FieldType::Date(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(parse_es_date_millis))
+                    .map(|ms| Term::from_field_date(field, tantivy::DateTime::from_timestamp_millis(ms)))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds or a date".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        _ => Err(Error::InvalidInput("Range queries only supported for numeric fields".to_string())),
+    }
+}
+
 /// Build Tantivy query from Elasticsearch query DSL.
 ///
 /// Exposed crate-wide so the hot text index can build structured queries
@@ -2922,119 +3048,8 @@ pub(crate) fn build_tantivy_query(
         },
         
         QueryDsl::Range(range_query) => {
-            let (field_name, range_clause) = range_query.field_range.iter().next()
-                .ok_or_else(|| Error::InvalidInput("Range query must specify a field".to_string()))?;
-
-            let field = match resolve_target(schema, field_name)? {
-                FieldTarget::Schema(field) => field,
-                // Tantivy runs a range over a JSON path only when the JSON
-                // field is fast (columnar). Indexes written since it is
-                // (json_index::json_field_options) answer; older archives are
-                // refused here, so that source contributes nothing rather
-                // than failing inside the search.
-                FieldTarget::JsonPath(json, path) => {
-                    if !schema.get_field_entry(json).field_type().is_fast() {
-                        return Err(Error::InvalidInput(format!(
-                            "Range queries on JSON fields ({}) need an index written with JSON columns",
-                            path
-                        )));
-                    }
-                    let string_term = |s: &str| {
-                        let mut term = Term::from_field_json_path(json, &path, true);
-                        term.append_type_and_str(s);
-                        term
-                    };
-                    // Dates, as Elasticsearch takes them for a date field: a
-                    // bound that is a date also matches the epoch
-                    // milliseconds it stands for (a timestamp held as a
-                    // number); when every bound is a date, the strings in
-                    // the range match too (a timestamp held as ISO text).
-                    if range_has_date_bound(range_clause) {
-                        let (lower, upper) = range_bounds(range_clause, |v| match v {
-                            serde_json::Value::Number(n) => json_number_term(json, &path, n),
-                            serde_json::Value::String(s) => match parse_es_date_millis(s) {
-                                Some(ms) => json_number_term(json, &path, &ms.into()),
-                                None => Err(Error::InvalidInput(format!(
-                                    "Range bound {s:?} mixes a date with a non-date"
-                                ))),
-                            },
-                            other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
-                        })?;
-                        let millis: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
-                        if !range_all_date_strings(range_clause) {
-                            return Ok(millis);
-                        }
-                        let (lower, upper) = range_bounds(range_clause, |v| {
-                            Ok(string_term(v.as_str().expect("checked: date strings")))
-                        })?;
-                        let text: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
-                        // An RFC 3339 string in the JSON is indexed as a typed date.
-                        let (lower, upper) = range_bounds(range_clause, |v| {
-                            let ms = parse_es_date_millis(v.as_str().expect("checked: date strings"))
-                                .expect("checked: dates");
-                            let mut term = Term::from_field_json_path(json, &path, true);
-                            term.append_type_and_fast_value(tantivy::DateTime::from_timestamp_millis(ms));
-                            Ok(term)
-                        })?;
-                        return Ok(Box::new(BooleanQuery::new(vec![
-                            (Occur::Should, millis),
-                            (Occur::Should, text),
-                            (Occur::Should, Box::new(RangeQuery::new(lower, upper))),
-                        ])));
-                    }
-                    let (lower, upper) = range_bounds(range_clause, |v| match v {
-                        serde_json::Value::Number(n) => json_number_term(json, &path, n),
-                        serde_json::Value::String(s) => Ok(string_term(s)),
-                        other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
-                    })?;
-                    return Ok(Box::new(RangeQuery::new(lower, upper)));
-                }
-                FieldTarget::LegacyFullText(_) => {
-                    return Err(Error::InvalidInput(format!(
-                        "Field {} is not indexed by field in this index",
-                        field_name
-                    )));
-                }
-            };
-
-            let field_type = schema.get_field_entry(field).field_type();
-            match field_type {
-                FieldType::I64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_i64()
-                            .map(|i| Term::from_field_i64(field, i))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be an integer".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                FieldType::U64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_u64()
-                            .map(|u| Term::from_field_u64(field, u))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be a non-negative integer".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                FieldType::F64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_f64()
-                            .map(|f| Term::from_field_f64(field, f))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be a number".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                // The record timestamp (`timestamp` -> `_ts`): epoch millis.
-                FieldType::Date(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(parse_es_date_millis))
-                            .map(|ms| Term::from_field_date(field, tantivy::DateTime::from_timestamp_millis(ms)))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds or a date".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                _ => Err(Error::InvalidInput("Range queries only supported for numeric fields".to_string())),
-            }
+            let query = build_range(range_query, schema)?;
+            Ok(crate::range_filter::bounded(query, range_query, schema))
         },
         
         QueryDsl::Bool(bool_query) => {

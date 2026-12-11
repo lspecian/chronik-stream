@@ -31,9 +31,11 @@ const CONCURRENCY: usize = 32;
 /// read there.
 #[derive(Clone, Copy)]
 pub enum Purpose<'a> {
-    /// A page of hits. A range filter is checked only for the documents the
-    /// scoring clauses let through, and a sort reads a block or two of its
-    /// column, so range columns are left to the query's own reads.
+    /// A page of hits. Filters (ranges, `x.keyword` terms) are checked only
+    /// for the documents the scoring clauses let through and the page stops
+    /// once full; a sort reads a block or two of its column. Columns are left
+    /// to the query's own reads: fetched whole, a service filter's column
+    /// was gigabytes across a 1B-record topic for a page of 100.
     Hits,
     /// A count, and the aggregations when set. Every match is visited: a
     /// range filter's column is read for all of them, and so are the
@@ -56,12 +58,14 @@ pub fn warm_request(
         return;
     }
     let schema = reader.index().schema();
-    let ranges = matches!(purpose, Purpose::Count(_));
-    let mut columns = dsl.map(|d| crate::handlers::query_columns(d, &schema, ranges)).unwrap_or_default();
-    if let Purpose::Count(Some(aggs)) = purpose {
-        columns.extend(tantivy::aggregation::agg_req::get_fast_field_names(aggs));
-        columns.sort();
-        columns.dedup();
+    let mut columns = Vec::new();
+    if let Purpose::Count(aggs) = purpose {
+        columns = dsl.map(|d| crate::handlers::query_columns(d, &schema)).unwrap_or_default();
+        if let Some(aggs) = aggs {
+            columns.extend(tantivy::aggregation::agg_req::get_fast_field_names(aggs));
+            columns.sort();
+            columns.dedup();
+        }
     }
     let postings = !matches!(purpose, Purpose::Count(None));
     warm(reader, searcher, query, &columns, postings);
@@ -254,19 +258,51 @@ mod tests {
         assert_eq!(read, warmed, "reading the hits fetched blocks the warm-up did not");
     }
 
-    /// A page of hits checks a range filter only for the documents its
-    /// scoring clauses let through: its column is not fetched whole. A count
-    /// visits every match and has it fetched.
-    #[test]
-    fn range_columns_are_warmed_for_counts_only() {
-        let (_dir, tars) = crate::test_archives::archive_files(1, 100, |o| json!({ "Body": "x", "ms": o }));
-        let reader = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
-        let schema = reader.index().schema();
-        let dsl: crate::api::QueryDsl = serde_json::from_value(
-            json!({"bool":{"must":[{"match":{"Body":"x"}}],"filter":[{"range":{"ms":{"gte":5}}}]}}),
-        )
-        .unwrap();
-        assert!(crate::handlers::query_columns(&dsl, &schema, false).is_empty());
-        assert_eq!(crate::handlers::query_columns(&dsl, &schema, true), vec!["_json.ms".to_string()]);
+    /// A page of hits fetches no column ahead: its filters (a keyword term, a
+    /// range) are checked only for the documents its scoring clauses let
+    /// through and it stops once full, so it fetches what the words alone
+    /// would. A count visits every match and has the filters' columns fetched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_are_warmed_for_counts_only() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 20_000, |o| {
+            let level = ["INFO", "WARN", "ERROR"][o as usize % 3];
+            json!({ "Body": format!("request {o} done"), "level": level, "ms": o * 7 % 1000 })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let words = json!({"match":{"Body":"request"}});
+        let filtered = json!({"bool":{"must":[{"match":{"Body":"request"}}],"filter":[{"term":{"level.keyword":"ERROR"}},{"range":{"ms":{"gte":500}}}]}});
+        let mut fetched = Vec::new();
+        for (dsl, count) in [(words.clone(), false), (filtered.clone(), false), (words, true), (filtered, true)] {
+            let cache = Arc::new(RangeCache::new(1 << 30));
+            let files = remote_archive::open(store.clone(), "a.tar", cache.clone()).await.unwrap().expect("a hotcache");
+            let dsl: crate::api::QueryDsl = serde_json::from_value(dsl).unwrap();
+            fetched.push(
+                tokio::task::spawn_blocking(move || {
+                    let reader = TantivySegmentReader::open_remote(&files).unwrap();
+                    let query = crate::handlers::build_tantivy_query(&dsl, &reader.index().schema(), Some(reader.index())).unwrap();
+                    let searcher = reader.searcher();
+                    let opened = cache.stats().0;
+                    let purpose = if count { Purpose::Count(None) } else { Purpose::Hits };
+                    warm_request(&reader, &searcher, &*query, Some(&dsl), purpose);
+                    cache.stats().0 - opened
+                })
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(fetched[1], fetched[0], "a page of hits fetched its filters' columns");
+        assert!(fetched[3] > fetched[2], "a count did not fetch its filters' columns ({fetched:?})");
     }
 }
