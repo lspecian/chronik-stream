@@ -124,6 +124,14 @@ pub fn warm(
     futures::executor::block_on(stream::iter(reads).buffer_unordered(CONCURRENCY).for_each(|_| async {}));
 }
 
+/// Fetch the stored documents of a page of hits at once, from an archive read
+/// by range: read one after another, each document's block waited for its own
+/// GET. Errors are left for the reads that build the hits to report.
+pub fn warm_docs(searcher: &Searcher, addrs: impl Iterator<Item = tantivy::DocAddress>) {
+    let reads = addrs.map(|addr| searcher.doc_async::<tantivy::TantivyDocument>(addr));
+    futures::executor::block_on(stream::iter(reads).buffer_unordered(CONCURRENCY).for_each(|_| async {}));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +205,53 @@ mod tests {
                 assert_eq!(warmed, opened, "{label}: a count of one term fetched postings");
             }
         }
+    }
+
+    /// A page of hits spread over an archive read by range has its documents
+    /// fetched at once: reading them afterwards, one by one as the hits are
+    /// built, fetches nothing more (before, each waited for its own GET).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_hits_has_its_documents_fetched_at_once() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 40_000, |o| {
+            json!({ "Body": format!("request {o} took {} ms on host-{}", o * 7 % 1000, o % 13) })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let cache = Arc::new(RangeCache::new(1 << 30));
+        let files = remote_archive::open(store.clone(), "a.tar", cache.clone()).await.unwrap().expect("a hotcache");
+        let (opened, warmed, read) = tokio::task::spawn_blocking(move || {
+            let reader = TantivySegmentReader::open_remote(&files).unwrap();
+            let searcher = reader.searcher();
+            let addrs: Vec<_> = searcher
+                .segment_readers()
+                .iter()
+                .enumerate()
+                .flat_map(|(s, r)| (0..r.max_doc()).step_by(800).map(move |d| tantivy::DocAddress::new(s as u32, d)))
+                .collect();
+            assert!(addrs.len() >= 40);
+            let opened = cache.stats().0;
+            warm_docs(&searcher, addrs.iter().copied());
+            let warmed = cache.stats().0;
+            for addr in &addrs {
+                searcher.doc::<tantivy::TantivyDocument>(*addr).unwrap();
+            }
+            (opened, warmed, cache.stats().0)
+        })
+        .await
+        .unwrap();
+        assert!(warmed > opened, "the documents were fetched ({opened} -> {warmed})");
+        assert_eq!(read, warmed, "reading the hits fetched blocks the warm-up did not");
     }
 
     /// A page of hits checks a range filter only for the documents its

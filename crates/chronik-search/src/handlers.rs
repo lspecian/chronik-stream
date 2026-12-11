@@ -938,7 +938,10 @@ async fn search_cold_segments(
             };
             tokio::task::spawn_blocking(move || {
                 let searcher = reader.searcher();
-                if reader.is_remote() {
+                // A page sorted by a number reads a few blocks of each match
+                // list; fetching them whole (300 MB for a common word) cost more.
+                let by_block = sort.as_deref().is_some_and(|s| crate::sort::reads_by_block(s, &searcher));
+                if reader.is_remote() && !by_block {
                     if let Some(query) = index_query(&seg.topic, reader.index(), &request) {
                         crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits);
                     }
@@ -967,7 +970,7 @@ async fn search_cold_segments(
                     }
                 }
                 let sort_floor = *sort_floor.lock().unwrap();
-                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor)?;
+                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor, reader.is_remote())?;
                 for h in &mut hits {
                     h._index = seg.topic.clone();
                 }
@@ -1447,7 +1450,7 @@ fn read_candidates(candidates: Vec<Candidate>) -> Vec<Hit> {
     }
     let mut hits = Vec::new();
     for (source, docs) in by_source {
-        match hits_of_docs(&source.topic, source.reader.index(), &source.searcher, docs) {
+        match hits_of_docs(&source.topic, source.reader.index(), &source.searcher, docs, source.reader.is_remote()) {
             Ok(found) => hits.extend(found.into_iter().map(|mut h| {
                 h._index = source.topic.clone();
                 h
@@ -1664,18 +1667,20 @@ fn search_tantivy_index(
     searcher: &tantivy::Searcher,
     request: &SearchRequest,
 ) -> Result<Vec<Hit>> {
-    search_tantivy_index_within(index_name, index, searcher, request, None)
+    search_tantivy_index_within(index_name, index, searcher, request, None, false)
 }
 
 /// [`search_tantivy_index`] for a source whose sorted hits merge with a page
 /// other sources hold: `sort_floor` is the first sort key of that page's
-/// worst hit (`crate::sort::top_sorted_within`).
+/// worst hit (`crate::sort::top_sorted_within`). `remote`: an archive read by range
+/// (its hits' documents are fetched at once).
 fn search_tantivy_index_within(
     index_name: &str,
     index: &tantivy::Index,
     searcher: &tantivy::Searcher,
     request: &SearchRequest,
     sort_floor: Option<f64>,
+    remote: bool,
 ) -> Result<Vec<Hit>> {
     // Handle size=0: return empty hits (caller just wants count)
     // Tantivy's TopDocs collector panics if limit is 0
@@ -1693,11 +1698,11 @@ fn search_tantivy_index_within(
     if let Some(spec) = crate::sort::SortSpec::of(request.sort.as_deref()) {
         let sorted = crate::sort::top_sorted_within(searcher, &*query, &spec, window, None, sort_floor)
             .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
-        return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs));
+        return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs, remote));
     }
     let top_docs = crate::ranking::top_docs(searcher, &*query, window)
         .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
-    hits_of_docs(index_name, index, searcher, top_docs)
+    hits_of_docs(index_name, index, searcher, top_docs, remote)
 }
 
 /// Hits for sorted documents (crate::sort), each with its sort values:
@@ -1751,7 +1756,14 @@ fn hits_of_docs(
     index: &tantivy::Index,
     searcher: &tantivy::Searcher,
     top_docs: impl IntoIterator<Item = (tantivy::Score, tantivy::DocAddress)>,
+    remote: bool,
 ) -> Result<Vec<Hit>> {
+    let top_docs: Vec<(tantivy::Score, tantivy::DocAddress)> = top_docs.into_iter().collect();
+    if remote {
+        // Read one at a time below, each a GET of its block: fetch them all
+        // at once first.
+        crate::warmup::warm_docs(searcher, top_docs.iter().map(|(_, addr)| *addr));
+    }
     let schema = index.schema();
     // Collect results
     let mut hits = Vec::new();

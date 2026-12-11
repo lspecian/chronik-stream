@@ -472,6 +472,11 @@ where
 pub struct RangeCache {
     budget: u64,
     state: Mutex<CacheState>,
+    /// Blocks an async read is fetching, so another wanting one waits for
+    /// that fetch instead of making its own: a page of hits read at once
+    /// often has several documents in one block. The sender, held by the
+    /// fetching read ([`Claim`]), closes when its fetch ends either way.
+    pending: Mutex<HashMap<(u64, u64), tokio::sync::watch::Receiver<()>>>,
 }
 
 #[derive(Default)]
@@ -483,7 +488,7 @@ struct CacheState {
 
 impl RangeCache {
     pub fn new(budget: u64) -> Self {
-        Self { budget, state: Mutex::default() }
+        Self { budget, state: Mutex::default(), pending: Mutex::default() }
     }
 
     /// The node's cache, sized from `CHRONIK_SEARCH_REMOTE_CACHE_BYTES`.
@@ -538,10 +543,54 @@ impl RangeCache {
         }
     }
 
+    /// Of the blocks `keys`, claim those no read is fetching (returned, with
+    /// the claim releasing them) and return the fetches to wait for of the
+    /// others. A claimed block is cached by its fetch; a waited one is read
+    /// from the cache once its fetch ends (and fetched again if it is absent,
+    /// its fetch having failed or the cache evicted it).
+    fn claim(self: &Arc<Self>, keys: &[(u64, u64)]) -> (Claim, Vec<tokio::sync::watch::Receiver<()>>) {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let mut pending = self.pending.lock().unwrap();
+        let mut claimed = Vec::new();
+        let mut waits: Vec<tokio::sync::watch::Receiver<()>> = Vec::new();
+        for key in keys {
+            match pending.get(key) {
+                Some(other) => {
+                    if !waits.iter().any(|w| w.same_channel(other)) {
+                        waits.push(other.clone());
+                    }
+                }
+                None => {
+                    pending.insert(*key, rx.clone());
+                    claimed.push(*key);
+                }
+            }
+        }
+        (Claim { cache: self.clone(), keys: claimed, _done: tx }, waits)
+    }
+
     /// (blocks held, bytes held)
     pub fn stats(&self) -> (usize, u64) {
         let s = self.state.lock().unwrap();
         (s.blocks.len(), s.bytes)
+    }
+}
+
+/// Blocks one async read is fetching ([`RangeCache::claim`]). Dropped when
+/// its fetch ends, filled or failed: the blocks are released and the reads
+/// waiting on them wake (their receivers see the sender close).
+struct Claim {
+    cache: Arc<RangeCache>,
+    keys: Vec<(u64, u64)>,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut pending = self.cache.pending.lock().unwrap();
+        for key in &self.keys {
+            pending.remove(key);
+        }
     }
 }
 
@@ -552,6 +601,8 @@ pub struct RemoteArchive {
     size: u64,
     id: u64,
     cache: Arc<RangeCache>,
+    /// Ranged GETs made for this archive.
+    requests: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for RemoteArchive {
@@ -587,16 +638,46 @@ impl RemoteArchive {
     /// The bytes `range` of the archive, fetching what is not cached without
     /// blocking a thread: warm-ups read the ranges a query will need this
     /// way, all at once, before the query reads them synchronously.
+    ///
+    /// A block another async read is fetching is not fetched twice: this one
+    /// waits for that fetch and takes the block from the cache.
     async fn read_async(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
         let mut plan = self.plan(range);
-        if !plan.requests.is_empty() {
-            let fetched = io_runtime()
-                .spawn(self.fetch(std::mem::take(&mut plan.requests)))
-                .await
-                .map_err(|e| io::Error::other(format!("range read task: {e}")))?;
-            self.fill(&mut plan, fetched)?;
+        if plan.requests.is_empty() {
+            return self.assemble(plan);
+        }
+        let missing: Vec<(u64, u64)> =
+            (0..plan.blocks.len()).filter(|i| plan.blocks[*i].is_none()).map(|i| (self.id, plan.first + i as u64)).collect();
+        let (claim, waits) = self.cache.claim(&missing);
+        let claimed: std::collections::HashSet<u64> = claim.keys.iter().map(|(_, b)| *b).collect();
+        let requests = runs(plan.first, &plan.blocks, |b| claimed.contains(&b));
+        if !requests.is_empty() {
+            self.fetch_into(&mut plan, requests).await?;
+        }
+        drop(claim);
+        for mut other in waits {
+            let _ = other.changed().await; // its sender closes when that fetch ends
+        }
+        for (i, block) in plan.blocks.iter_mut().enumerate() {
+            if block.is_none() {
+                *block = self.cache.get((self.id, plan.first + i as u64));
+            }
+        }
+        // Absent still: that fetch failed, or the cache dropped the block.
+        let rest = runs(plan.first, &plan.blocks, |_| true);
+        if !rest.is_empty() {
+            self.fetch_into(&mut plan, rest).await?;
         }
         self.assemble(plan)
+    }
+
+    /// Fetch `requests` on the range-read runtime, without blocking a thread.
+    async fn fetch_into(&self, plan: &mut Plan, requests: Vec<(u64, u64)>) -> io::Result<()> {
+        let fetched = io_runtime()
+            .spawn(self.fetch(requests))
+            .await
+            .map_err(|e| io::Error::other(format!("range read task: {e}")))?;
+        self.fill(plan, fetched)
     }
 
     fn plan(&self, range: Range<u64>) -> Plan {
@@ -607,25 +688,13 @@ impl RemoteArchive {
         let first = range.start / BLOCK;
         let last = (end - 1) / BLOCK;
         let blocks: Vec<Option<bytes::Bytes>> = (first..=last).map(|b| self.cache.get((self.id, b))).collect();
-        // Runs of missing blocks, cut into parts.
-        let mut requests: Vec<(u64, u64)> = Vec::new();
-        let mut i = 0;
-        while i < blocks.len() {
-            if blocks[i].is_some() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < blocks.len() && blocks[i].is_none() && ((i - start + 1) as u64) * BLOCK <= PART {
-                i += 1;
-            }
-            requests.push((first + start as u64, (i - start) as u64));
-        }
+        let requests = runs(first, &blocks, |_| true);
         Plan { start: range.start, end, first, blocks, requests }
     }
 
     /// Fetch the runs of blocks `requests` names, at once.
     fn fetch(&self, requests: Vec<(u64, u64)>) -> impl std::future::Future<Output = Fetched> + Send + 'static {
+        self.requests.fetch_add(requests.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let (store, key, size) = (self.store.clone(), self.key.clone(), self.size);
         async move {
             let reads = requests.into_iter().map(|(b, n)| {
@@ -681,6 +750,26 @@ impl RemoteArchive {
         }
         Ok(bytes::Bytes::from(out))
     }
+}
+
+/// Runs of the missing blocks of `blocks` (the first being block `first`)
+/// that `include` accepts, as (first block, count), each at most [`PART`].
+fn runs(first: u64, blocks: &[Option<bytes::Bytes>], include: impl Fn(u64) -> bool) -> Vec<(u64, u64)> {
+    let wanted = |i: usize| blocks[i].is_none() && include(first + i as u64);
+    let mut requests = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        if !wanted(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < blocks.len() && wanted(i) && ((i - start + 1) as u64) * BLOCK <= PART {
+            i += 1;
+        }
+        requests.push((first + start as u64, (i - start) as u64));
+    }
+    requests
 }
 
 fn short(key: &str) -> io::Error {
@@ -789,7 +878,7 @@ pub async fn open(
         (key, size).hash(&mut h);
         h.finish()
     };
-    let archive = Arc::new(RemoteArchive { store, key: key.to_string(), size, id, cache });
+    let archive = Arc::new(RemoteArchive { store, key: key.to_string(), size, id, cache, requests: Default::default() });
     let mut files: HashMap<String, Arc<dyn FileHandle>> = HashMap::new();
     for f in hotcache.files {
         if f.start + f.len > size {
@@ -981,6 +1070,46 @@ mod tests {
         eprintln!("{} terms; read {read} of a {dict}-byte term dictionary", inv.terms().num_terms());
         assert!(inv.terms().num_terms() > 10_000, "enough terms for a dictionary of many blocks");
         assert!(read * 20 < dict, "read {read} bytes of a {dict}-byte term dictionary");
+    }
+
+    /// Reads of one block at once fetch it once: the documents of a page of
+    /// hits, read together, are often neighbours in one block, and each read
+    /// fetched it for itself. A read waiting on another's fetch still gets
+    /// its bytes, and one whose block that fetch did not cache fetches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_reads_of_a_block_fetch_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&batch(3000)).unwrap();
+        let (tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+        let bytes = std::fs::read(&tar).unwrap();
+        store.put("a.tar", bytes::Bytes::from(bytes.clone())).await.unwrap();
+        let archive = |cache| RemoteArchive {
+            store: store.clone(),
+            key: "a.tar".into(),
+            size: bytes.len() as u64,
+            id: 7,
+            cache,
+            requests: Default::default(),
+        };
+        let range = 70_000u64..90_000; // one block, the second
+        let want = &bytes[70_000..90_000];
+
+        let shared = archive(Arc::new(RangeCache::new(1 << 30)));
+        let reads = futures::future::join_all((0..8).map(|_| shared.read_async(range.clone()))).await;
+        for r in reads {
+            assert_eq!(r.unwrap().as_ref(), want);
+        }
+        assert_eq!(shared.requests.load(std::sync::atomic::Ordering::Relaxed), 1, "eight reads, one GET");
+
+        // With no cache the waiting reads find nothing cached and fetch it
+        // themselves: right bytes, just not shared.
+        let uncached = archive(Arc::new(RangeCache::new(0)));
+        let reads = futures::future::join_all((0..3).map(|_| uncached.read_async(range.clone()))).await;
+        for r in reads {
+            assert_eq!(r.unwrap().as_ref(), want);
+        }
     }
 
     #[tokio::test]

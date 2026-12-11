@@ -630,6 +630,23 @@ fn json_number(x: f64) -> Value {
     }
 }
 
+/// Whether a sorted search of `searcher` reads its matches block by block in
+/// every segment (its first key is a numeric column, which has bounds): it
+/// then seeks to the few blocks that can place and reads only their
+/// postings. A string or score key reads every match.
+pub fn reads_by_block(spec: &SortSpec, searcher: &Searcher) -> bool {
+    if !matches!(spec.keys[0].field, SortField::Field(_)) {
+        return false;
+    }
+    let schema = searcher.schema();
+    searcher.segment_readers().iter().all(|segment| {
+        matches!(
+            accessor(segment, schema, &spec.keys[0]).0,
+            Accessor::I64(_) | Accessor::U64(_) | Accessor::F64(_) | Accessor::Date(_) | Accessor::Bool(_)
+        )
+    })
+}
+
 /// The top `limit` documents of `query` in `spec` order, with each one's sort
 /// values (and its score, when a key needs scores), the best first.
 pub fn top_sorted(
@@ -968,5 +985,20 @@ mod tests {
                 assert_eq!(first, want, "{sort}");
             }
         }
+    }
+
+    /// A number key is read block by block (the warm-up leaves its match lists
+    /// alone); a string key reads every match.
+    #[test]
+    fn number_keys_read_by_block() {
+        let (_dir, readers) = crate::test_archives::archives(1, 2_000, |o| {
+            let level = ["a", "b"][(o % 2) as usize];
+            json!({"ms": o, "level": level})
+        });
+        let searcher = readers[0].searcher();
+        assert!(reads_by_block(&spec(json!([{"ms": "desc"}])).unwrap(), &searcher));
+        assert!(reads_by_block(&spec(json!(["timestamp"])).unwrap(), &searcher));
+        assert!(!reads_by_block(&spec(json!(["level.keyword"])).unwrap(), &searcher));
+        assert!(!reads_by_block(&spec(json!([{"_score": "asc"}])).unwrap(), &searcher));
     }
 }

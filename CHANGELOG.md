@@ -140,6 +140,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   phrases and multi-word matches about 2x faster (Q12 430 → 192 ms), hot
   queries unchanged (22–23 ms). Merging matters more: the same data in 156
   unmerged archives took 2.04 s. Local archives are not affected.
+  A page of hits then fetches its hits' documents at once (each waited for
+  its own GET, 100 one after another), a page sorted by a number fetches
+  nothing ahead (it reads a few blocks of each match list; fetching them
+  whole was 300 MB for a common word), and reads of one block running
+  together fetch it once: geomean 262 → 237 ms, top-100 pages 1.3–1.7 →
+  0.7–1.1 s, answers identical.
 
 - **The hot index merges only small segments.** Every commit closes a segment
   and Tantivy's default policy merged them up to millions of documents, so
