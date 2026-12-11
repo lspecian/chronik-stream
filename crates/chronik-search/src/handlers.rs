@@ -1472,8 +1472,8 @@ struct ColdSearch {
     /// or older than a page another source already filled): not in
     /// `searched`.
     pruned: usize,
-    /// Archives that could not be searched: damaged, of an older format awaiting
-    /// their rebuild, or unreadable from the store. Their records are missing
+    /// Archives that could not be searched: damaged, or unreadable from the
+    /// store. Their records are missing
     /// from the answer, which is then partial (`gte`, `_shards.failed`).
     failed: usize,
     /// The time limit stopped the search before every segment was searched.

@@ -3,8 +3,7 @@
 #
 # Usage: run_all.sh <binary> <label>
 # Needs: KAFKA_HOME (a Kafka distribution), LEGACY_BIN (a v2.17.0 binary, for
-# search_after_archive), SETUP_BIN (a v2.16.7 binary, for
-# straddle's setup), PREV_BIN (the previous release, for tantivy_cross_version),
+# columnar_catchup), SETUP_BIN (a v2.16.7 binary, for straddle's setup),
 # FORMAT_OLD_BIN (a v2.19.x binary, for raw_segment_compression and reindex: it
 # must write plain raw segments and archives without JSON columns, which no
 # v2.20 release does; those checks refuse a newer one), STREAM_OLD_BIN (a v2.19.3
@@ -24,8 +23,7 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 E2E="$REPO/tests/cluster/e2e"
 export KAFKA_BIN="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin" CHRONIK_BIN=$BIN
 : "${SETUP_BIN:?set SETUP_BIN to a v2.16.7 chronik-server (straddle setup)}"
-: "${LEGACY_BIN:?set LEGACY_BIN to a v2.17.0 chronik-server (search_after_archive upgrade case)}"
-: "${PREV_BIN:?set PREV_BIN to the chronik-server of the previous release (tantivy_cross_version)}"
+: "${LEGACY_BIN:?set LEGACY_BIN to a v2.17.0 chronik-server (columnar_catchup)}"
 : "${FORMAT_OLD_BIN:?set FORMAT_OLD_BIN to a v2.19.x chronik-server (raw_segment_compression, reindex: plain raw segments, archives without JSON columns)}"
 : "${STREAM_OLD_BIN:?set STREAM_OLD_BIN to a v2.19.3..v2.20.11 chronik-server (raw_segment_chunks: one-stream zstd raw segments)}"
 : "${GROUPS_OLD_BIN:?set GROUPS_OLD_BIN to a v2.18.x chronik-server (group_upgrade: an upgrade from before catalog group offsets)}"
@@ -64,9 +62,6 @@ run legacy_index_retirement "$E2E/legacy_index_retirement.sh" "$BIN" "$LABEL"
 run archive_merge "$E2E/archive_merge.sh" "$BIN" "$LABEL"
 run archive_merge_crash "$E2E/archive_merge_crash.sh" "$BIN" "$LABEL"
 run archive_merge_tiers "$E2E/archive_merge_tiers.sh" "$BIN" "$LABEL"
-run archive_upgrade "$E2E/archive_upgrade.sh" "$BIN" "$LABEL"
-run tantivy_cross_version_up "$E2E/tantivy_cross_version.sh" "$PREV_BIN" "$BIN" "$LABEL-up"
-run tantivy_cross_version_down "$E2E/tantivy_cross_version.sh" "$BIN" "$PREV_BIN" "$LABEL-down"
 run raw_segment_compression "$E2E/raw_segment_compression.sh" "$BIN" "$FORMAT_OLD_BIN" "$LABEL"
 run raw_segment_chunks "$E2E/raw_segment_chunks.sh" "$BIN" "$STREAM_OLD_BIN" "$LABEL"
 run epoch_without_history "$E2E/epoch_without_history.sh" "$BIN" "$LABEL"

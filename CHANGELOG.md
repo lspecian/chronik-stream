@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A search missing an archive says its answer is partial.** A page of
-  hits skipped an archive it could not search (damaged, written in an older
-  format and awaiting its rebuild, or unreadable from the store) and still
+  hits skipped an archive it could not search (damaged, or unreadable from
+  the store) and still
   answered with an exact total (`"relation": "eq"`): a search whose matches
   were all in that archive answered "0 hits, exact". Only counts and
   aggregations knew they were partial. Such an answer now says `gte` and
@@ -111,25 +111,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Archives' term dictionaries are sstables; archives written with the FST
-  are rebuilt.** Tantivy read a field's whole FST dictionary the first time a
-  query used it (34 MB of the JSON field per 1B-record archive), which on S3
-  had to be fetched before the first posting. An sstable dictionary reads one
+- **Archives' term dictionaries are sstables.** Tantivy read a field's whole
+  FST dictionary the first time a query used it (34 MB of the JSON field per
+  1B-record archive), which on S3 had to be fetched before the first posting. An sstable dictionary reads one
   block per term looked up (a lookup read 0.9% of a test dictionary; the FST
   read 16%). 100M records on SeaweedFS, cold queries after a restart and a
   page-cache drop: geomean 2.86 s → 2.04 s, 67 of 77 queries faster. On local
   disk it costs: cold 131 → 165 ms, hot 46 → 70 ms, many-word matches,
-  phrases and regexps up to 6x slower hot. **Older archives cannot be read**:
-  Tantivy records the dictionary format nowhere, and a binary of the other
-  format found no terms and answered every query with 0 hits and no error.
-  Archives now say which they hold (`term_dictionary` in `metadata.json`);
-  one written with the FST (up to v2.22.x) is refused when opened, skipped by
-  searches (answers `gte`), counted under `chronik_archives_damaged` and
-  rebuilt from the raw tier by the repair task (100M records, 306 archives:
-  all rebuilt 14 minutes after the first search, answers exact again); a plain
-  `POST /admin/reindex` rewrites them too. An archive whose records the raw
-  tier no longer holds stays unsearchable. Older binaries cannot read the new
-  archives.
+  phrases and regexps up to 6x slower hot. **Older archives cannot be read**
+  and are not detected (a binary of the other format finds no terms and
+  answers 0 hits): rebuild them from the raw tier with
+  `POST /admin/reindex {"force": true}` on each node. Older binaries cannot
+  read the new archives.
 
 - **Searches over archives on a remote store fetch what they will read ahead,
   all at once.** Tantivy reads synchronously: on an archive read by range

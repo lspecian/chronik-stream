@@ -149,53 +149,6 @@ pub struct SegmentMetadata {
     pub max_timestamp: i64,
     pub created_at: i64,
     pub compression: CompressionType,
-    /// How the archive's term dictionaries are laid out. Absent in archives
-    /// written before sstable dictionaries (see [`TermDictionary`]).
-    #[serde(default)]
-    pub term_dictionary: TermDictionary,
-}
-
-/// The format of an archive's term dictionaries.
-///
-/// Tantivy chooses it when it is built (the `quickwit` feature: sstable) and
-/// records it nowhere, so a binary reading the other format finds no terms
-/// and answers nothing, without an error. Archives say which they hold, and
-/// one of another format is refused ([`TantivySegmentReader`] opens fail with
-/// [`OUTDATED_TERM_DICTIONARY`]), kept out of searches and rebuilt from the
-/// raw tier (`archive_health`).
-///
-/// sstable reads one block of a field's dictionary per term looked up; the
-/// FST was read whole on a field's first use (34 MB of the JSON field per
-/// 1B-record archive), which on S3 was fetched before the first posting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TermDictionary {
-    /// Written up to v2.22.x (an archive without the field).
-    #[default]
-    Fst,
-    Sstable,
-}
-
-/// The dictionary format this binary reads and writes.
-pub const TERM_DICTIONARY: TermDictionary = TermDictionary::Sstable;
-
-/// Start of the error an archive of another dictionary format is refused with.
-pub const OUTDATED_TERM_DICTIONARY: &str = "archive written with another term dictionary format";
-
-/// Whether `e` refused an archive written with another dictionary format.
-pub fn is_outdated(e: &Error) -> bool {
-    e.to_string().contains(OUTDATED_TERM_DICTIONARY)
-}
-
-/// Refuse an archive whose dictionaries this binary cannot read.
-fn readable(metadata: &SegmentMetadata) -> Result<()> {
-    if metadata.term_dictionary == TERM_DICTIONARY {
-        return Ok(());
-    }
-    Err(Error::Storage(format!(
-        "{OUTDATED_TERM_DICTIONARY} ({:?}; this version reads {:?}): it is rebuilt from the raw tier",
-        metadata.term_dictionary, TERM_DICTIONARY
-    )))
 }
 
 /// Indexing threads of an archive writer (see `with_index`).
@@ -358,7 +311,6 @@ impl TantivySegmentWriter {
             max_timestamp: i64::MIN,
             created_at: chrono::Utc::now().timestamp(),
             compression: CompressionType::None,
-            term_dictionary: TERM_DICTIONARY,
         };
 
         Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: true, _count_guard: WriterCountGuard })
@@ -817,7 +769,6 @@ pub struct TantivySegmentReader {
 
 impl TantivySegmentReader {
     pub fn open(index_path: &Path, metadata: SegmentMetadata) -> Result<Self> {
-        readable(&metadata)?;
         let (_schema, schema_fields) = SchemaFields::build_schema();
         let index = Index::open_in_dir(index_path)
             .map_err(|e| Error::Internal(format!("Failed to open index: {}", e)))?;
@@ -896,7 +847,6 @@ impl TantivySegmentReader {
             .map_err(|e| Error::Internal(format!("Failed to read metadata: {}", e)))?;
         let metadata: SegmentMetadata = serde_json::from_str(&metadata_content)
             .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
-        readable(&metadata)?;
 
         // Open index
         let index_path = temp_dir.path().join("index");
@@ -931,7 +881,6 @@ impl TantivySegmentReader {
             .map_err(|e| Error::Internal(format!("Failed to read metadata: {}", e)))?;
         let metadata: SegmentMetadata = serde_json::from_str(&metadata_content)
             .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
-        readable(&metadata)?;
 
         // Open index
         let index_path = temp_dir.path().join("index");
@@ -979,7 +928,6 @@ impl TantivySegmentReader {
     }
 
     fn open_directory(directory: crate::tar_directory::TarDirectory, metadata: SegmentMetadata) -> Result<Self> {
-        readable(&metadata)?;
         let index = Index::open(directory)
             .map_err(|e| Error::Internal(format!("Failed to open index: {}", e)))?;
         text_analysis::register_analyzer(&index);
@@ -1153,38 +1101,6 @@ impl TantivySegmentReader {
 mod tests {
     use super::*;
     use crate::canonical_record::TimestampType;
-
-    /// An archive that does not say it holds sstable dictionaries (written up
-    /// to v2.22.x with the FST) is refused, in every way an archive opens,
-    /// instead of answering every query with nothing.
-    #[test]
-    fn an_archive_of_another_term_dictionary_format_is_refused() {
-        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
-        w.write_batch(&create_test_canonical_record(0, 50)).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let (path, _) = w.commit_and_serialize(out.path()).unwrap();
-        let unpacked = out.path().join("unpacked");
-        tar::Archive::new(File::open(&path).unwrap()).unpack(&unpacked).unwrap();
-        let meta_path = unpacked.join("metadata.json");
-        let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-        assert_eq!(meta["term_dictionary"], "sstable", "new archives say so");
-
-        meta.as_object_mut().unwrap().remove("term_dictionary");
-        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
-        let old = out.path().join("old.tar");
-        TantivySegmentWriter::write_archive(&old, &unpacked.join("index"), &meta_path).unwrap();
-
-        let refused = |r: Result<TantivySegmentReader>| match r {
-            Ok(_) => panic!("an archive without the field opened"),
-            Err(e) => assert!(is_outdated(&e), "{e}"),
-        };
-        refused(TantivySegmentReader::open_archive_file(&old));
-        refused(TantivySegmentReader::from_archive_bytes(Bytes::from(fs::read(&old).unwrap())));
-        let metadata: SegmentMetadata = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-        assert_eq!(metadata.term_dictionary, TermDictionary::Fst);
-        refused(TantivySegmentReader::open(&unpacked.join("index"), metadata));
-        assert!(TantivySegmentReader::open_archive_file(&path).is_ok(), "the archive as written opens");
-    }
 
     /// A byte flipped inside an index file of an archive is caught by
     /// `verify`; the intact archive passes.

@@ -45,20 +45,6 @@ pub fn mark_damaged(key: &str, reason: &str) {
     }
 }
 
-/// Record an archive that failed to open: one written with a term dictionary
-/// this binary cannot read (`tantivy_segment::TermDictionary`) is handled as
-/// damaged (skipped by searches and merges, rebuilt from the raw tier), and
-/// logged once as what it is. Other open errors are left to the caller.
-pub fn note_open_error(key: &str, e: &chronik_common::Error) {
-    if !crate::tantivy_segment::is_outdated(e) {
-        return;
-    }
-    let first = damaged().lock().unwrap().insert(key.to_string(), e.to_string()).is_none();
-    if first {
-        warn!(archive = key, "archive was written with an older term dictionary format; searches skip it until it is rebuilt from the raw tier");
-    }
-}
-
 /// Whether the archive at `key` is known to be damaged.
 pub fn is_damaged(key: &str) -> bool {
     damaged().lock().unwrap().contains_key(key)
@@ -147,11 +133,7 @@ pub async fn scrub_pass(indexer: &WalIndexer) -> (usize, usize) {
                 // Still catalogued? A merge may have replaced it meanwhile.
                 if store.local_path(&key).is_some_and(|p| p.is_file()) {
                     bad += 1;
-                    if crate::tantivy_segment::is_outdated(&e) {
-                        note_open_error(&key, &e);
-                    } else {
-                        mark_damaged(&key, &e.to_string());
-                    }
+                    mark_damaged(&key, &e.to_string());
                 }
             }
             Err(e) => warn!(archive = %key, "scrub task failed: {}", e),
