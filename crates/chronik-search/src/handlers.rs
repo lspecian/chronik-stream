@@ -380,11 +380,13 @@ pub async fn search_all(
     let stats = search_stats(&api, segments.as_deref().unwrap_or_default(), &hot_topics, &request, deadline).await;
     let hot_hits = if hot_enabled { Some(search_hot_all(&api, &request, &stats).await) } else { None };
     let seed = hot_hits.as_deref().and_then(|h| floor_of(h, request.from.saturating_add(request.size)));
+    let mut unsearched = 0;
     if let Some(segments) = segments {
         let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         timed_out = cold.timed_out;
         _segments = Some(cold.stats());
         all_hits.extend(cold.hits);
+        unsearched = cold.failed;
     }
 
     // Filter by index/topic name if specified in request body
@@ -411,14 +413,14 @@ pub async fn search_all(
         timed_out,
         _shards: ShardInfo {
             total: total_shards,
-            successful: total_shards,
+            successful: total_shards.saturating_sub(u32::from(unsearched > 0)),
             skipped: 0,
-            failed: 0,
+            failed: u32::from(unsearched > 0),
         },
         hits: HitsInfo {
             total: TotalHits {
                 value: found as u64,
-                relation: total_relation(found, request.from + request.size, timed_out).to_string(),
+                relation: total_relation(found, request.from + request.size, timed_out || unsearched > 0).to_string(),
             },
             max_score: all_hits.first().and_then(|h| h._score),
             hits: all_hits,
@@ -546,6 +548,7 @@ pub async fn search_index(
     let seed = hot_hits.as_deref().and_then(|h| floor_of(h, request.from.saturating_add(request.size)));
     let mut timed_out = false;
     let mut _segments = None;
+    let mut unsearched = 0;
     if let Some(segments) = segments {
         let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         // Archived segments exist: the topic is known even when none of them
@@ -558,6 +561,7 @@ pub async fn search_index(
         timed_out = cold.timed_out;
         _segments = Some(cold.stats());
         cold_hits.extend(cold.hits);
+        unsearched = cold.failed;
     }
 
     // If no cold source was found AND the hot path is off, preserve the
@@ -579,7 +583,7 @@ pub async fn search_index(
     // through the REST document API answers its own, above).
     let mut total = TotalHits {
         value: found as u64,
-        relation: total_relation(found, request.from + request.size, timed_out).to_string(),
+        relation: total_relation(found, request.from + request.size, timed_out || unsearched > 0).to_string(),
     };
     let mut partial = None;
     let topic_aggs_req = request.aggs.as_ref().or(request.aggregations.as_ref());
@@ -591,6 +595,10 @@ pub async fn search_index(
             Err(e) => return Err(error_response("illegal_argument_exception", &e.to_string(), StatusCode::BAD_REQUEST)),
         };
         let (counted, complete) = count_and_aggregate(&api, &index, &request, prepared.as_ref(), deadline).await;
+        // An archive the count could not read leaves the answer partial, as in the hits.
+        if !complete && tokio::time::Instant::now() < deadline {
+            unsearched = unsearched.max(1);
+        }
         timed_out |= !complete && tokio::time::Instant::now() >= deadline;
         if request._chronik_partial {
             partial = Some(counted);
@@ -614,9 +622,9 @@ pub async fn search_index(
         timed_out,
         _shards: ShardInfo {
             total: 1,
-            successful: 1,
+            successful: u32::from(unsearched == 0),
             skipped: 0,
-            failed: 0,
+            failed: u32::from(unsearched > 0),
         },
         hits: HitsInfo {
             total,
@@ -1015,7 +1023,10 @@ async fn search_cold_segments(
                         }
                     }
                     Ok(None) => out.skipped += 1,
-                    Err(e) => debug!("cold segment skipped: {}", e),
+                    Err(e) => {
+                        debug!("cold segment skipped: {}", e);
+                        out.failed += 1;
+                    }
                 }
                 out.searched += 1;
                 // Only the top `window` can reach the page; keep a margin for
@@ -1461,6 +1472,10 @@ struct ColdSearch {
     /// or older than a page another source already filled): not in
     /// `searched`.
     pruned: usize,
+    /// Archives that could not be searched: damaged, of an older format awaiting
+    /// their rebuild, or unreadable from the store. Their records are missing
+    /// from the answer, which is then partial (`gte`, `_shards.failed`).
+    failed: usize,
     /// The time limit stopped the search before every segment was searched.
     timed_out: bool,
 }

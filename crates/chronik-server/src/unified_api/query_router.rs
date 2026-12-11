@@ -568,6 +568,8 @@ pub fn note_unanswered_peers(resp: &mut chronik_search::api::SearchResponse, una
     let missing = unanswered as u32;
     resp._shards.total = resp._shards.total.saturating_add(missing);
     resp._shards.failed = resp._shards.failed.saturating_add(missing);
+    // The missing nodes' records are not in the total either.
+    resp.hits.total.relation = "gte".to_string();
 }
 
 // ============================================================================
@@ -3617,7 +3619,7 @@ pub fn merge_search_responses(
     let window = from.saturating_add(size);
     let (all_hits, found) = chronik_search::ranking::page(all_hits, from, size, sort);
     let total_value = found as u64;
-    let total_relation = if found < window && !timed_out { "eq" } else { "gte" };
+    let total_relation = if found < window && !timed_out && shards_failed == 0 { "eq" } else { "gte" };
 
     let max_score = all_hits.first().and_then(|h| h._score);
 
@@ -4289,6 +4291,8 @@ mod fan_out_completeness_tests {
             partial._shards.total, 4,
             "and total must count the shards that were supposed to answer"
         );
+        assert_eq!(complete.hits.total.relation, "eq");
+        assert_eq!(partial.hits.total.relation, "gte", "the missing nodes' records are not counted");
     }
 
     /// With RF=3 every node holds every record and answers with it. The hits
@@ -4348,6 +4352,15 @@ mod fan_out_completeness_tests {
         assert!(merged.timed_out, "a peer's timed_out must survive the merge");
         assert_eq!(merged.hits.total.value, 2);
         assert_eq!(merged.hits.total.relation, "gte");
+        // A node that could not search an archive (damaged, awaiting its
+        // rebuild) answers partially, in `_shards.failed`: the merged total is
+        // a lower bound too, though it recounts the hits itself.
+        let mut missing_archive = resp(&["1-7"]);
+        missing_archive._shards.failed = 1;
+        let merged = merge_search_responses(resp(&["0-1"]), vec![missing_archive], 0, 10, None);
+        assert_eq!(merged.hits.total.value, 2);
+        assert_eq!(merged.hits.total.relation, "gte", "a node's failed shard must survive the merge");
+        assert_eq!(merged._shards.failed, 1);
         // Paging happens once, on the merged list: three nodes each hold their
         // top `from + size`; page 2 is the merged list's hits 3-4, and pages
         // tile it with no repeats. (Each node skipping `from` itself lost them.)

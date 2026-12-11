@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A search missing an archive says its answer is partial.** A page of
+  hits skipped an archive it could not search (damaged, written in an older
+  format and awaiting its rebuild, or unreadable from the store) and still
+  answered with an exact total (`"relation": "eq"`): a search whose matches
+  were all in that archive answered "0 hits, exact". Only counts and
+  aggregations knew they were partial. Such an answer now says `gte` and
+  `_shards.failed: 1`, Elasticsearch's mark of a partial result, on one node
+  and through the cluster merge, which recounted the total and dropped the
+  mark. A cluster search missing a whole node counted it in `_shards.failed`
+  and now also answers `gte`. Test: `tests/cluster/e2e/archive_damage.sh`.
+
 - **A produce batch that does not fit in the produce-memory budget waits
   for room instead of being refused.** The broker refused it at once with
   `KAFKA_STORAGE_ERROR`, logged at ERROR, and the client backed off and
