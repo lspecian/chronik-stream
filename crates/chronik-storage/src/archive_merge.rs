@@ -697,6 +697,18 @@ pub fn archives_added() {
 /// (default 300), then every `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` (default 900),
 /// or [`WAKE_DEBOUNCE`] after the indexer created archives, if sooner.
 /// `CHRONIK_ARCHIVE_MERGE=false` turns it off.
+/// The policy's sizes from settings read by `bytes` (`8GB`, `512MB` or bytes).
+/// Up to v2.22.2 they were parsed as plain integers and `8GB` was ignored
+/// without a word.
+fn sizes_from(policy: &mut MergePolicy, bytes: impl Fn(&str) -> Option<u64>) {
+    if let Some(t) = bytes("CHRONIK_ARCHIVE_MERGE_TARGET_BYTES") {
+        policy.target_bytes = t;
+    }
+    if let Some(t) = bytes("CHRONIK_ARCHIVE_MERGE_TIER_BASE_BYTES") {
+        policy.tier_base_bytes = t;
+    }
+}
+
 pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
     if matches!(env("CHRONIK_ARCHIVE_MERGE").as_deref(), Some("false" | "0" | "off" | "no")) {
@@ -704,12 +716,7 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
     }
     let secs = |name: &str, default: u64| env(name).and_then(|v| v.parse().ok()).unwrap_or(default);
     let mut policy = MergePolicy::default();
-    if let Some(t) = env("CHRONIK_ARCHIVE_MERGE_TARGET_BYTES").and_then(|v| v.parse().ok()) {
-        policy.target_bytes = t;
-    }
-    if let Some(t) = env("CHRONIK_ARCHIVE_MERGE_TIER_BASE_BYTES").and_then(|v| v.parse().ok()) {
-        policy.tier_base_bytes = t;
-    }
+    sizes_from(&mut policy, chronik_common::env::bytes);
     policy.grace = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_GRACE_SECS", 60));
     if let Some(n) = env("CHRONIK_ARCHIVE_MERGE_CONCURRENCY").and_then(|v| v.parse::<usize>().ok()) {
         policy.concurrency = n.max(1);
@@ -775,6 +782,17 @@ mod tests {
 
     fn spans(runs: &[Vec<SegmentMetadata>]) -> Vec<(i64, i64)> {
         runs.iter().map(|r| (r[0].min_offset, r.last().unwrap().max_offset)).collect()
+    }
+
+    #[test]
+    fn merge_sizes_take_units() {
+        let set = |raw: &'static str| move |name: &str| name.ends_with("TARGET_BYTES").then(|| chronik_common::env::parse_bytes(raw)).flatten();
+        let mut p = MergePolicy::default();
+        sizes_from(&mut p, set("8GB"));
+        assert_eq!(p.target_bytes, 8 << 30);
+        sizes_from(&mut p, set("1073741824"));
+        assert_eq!(p.target_bytes, 1 << 30);
+        assert_eq!(p.tier_base_bytes, MergePolicy::default().tier_base_bytes);
     }
 
     #[test]
