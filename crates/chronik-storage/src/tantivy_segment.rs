@@ -756,6 +756,38 @@ fn archived_reader(index: &Index) -> tantivy::Result<IndexReader> {
         .try_into()
 }
 
+/// Segments of archives open by range from a remote store, with how many
+/// readers hold each ([`is_remote_segment`]).
+fn remote_segments() -> &'static std::sync::Mutex<std::collections::HashMap<tantivy::index::SegmentId, usize>> {
+    static REMOTE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<tantivy::index::SegmentId, usize>>> =
+        std::sync::OnceLock::new();
+    REMOTE.get_or_init(Default::default)
+}
+
+/// Whether `segment` belongs to an archive read by range from a remote store,
+/// where reading a file costs a fetch: a query that has a cheaper way than
+/// reading a whole sidecar file takes it there.
+pub fn is_remote_segment(segment: tantivy::index::SegmentId) -> bool {
+    remote_segments().lock().unwrap().contains_key(&segment)
+}
+
+impl Drop for TantivySegmentReader {
+    fn drop(&mut self) {
+        if !self.remote {
+            return;
+        }
+        let mut remote = remote_segments().lock().unwrap();
+        for id in self.index.searchable_segment_ids().unwrap_or_default() {
+            if let Some(n) = remote.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    remote.remove(&id);
+                }
+            }
+        }
+    }
+}
+
 /// Reader for querying Tantivy segments
 pub struct TantivySegmentReader {
     index: Index,
@@ -924,6 +956,11 @@ impl TantivySegmentReader {
             .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
         let mut reader = Self::open_directory(crate::tar_directory::TarDirectory::from_handles(files, "index"), metadata)?;
         reader.remote = true;
+        let mut remote = remote_segments().lock().unwrap();
+        for id in reader.index.searchable_segment_ids().unwrap_or_default() {
+            *remote.entry(id).or_insert(0) += 1;
+        }
+        drop(remote);
         Ok(reader)
     }
 

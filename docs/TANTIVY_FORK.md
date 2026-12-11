@@ -36,8 +36,9 @@ upstream releases it.
 |---|---|---|
 | Block-WAND bounds without fieldnorms (15 commits, cherry-picked) | issue #3230, PR #3236 (open) | Fields without fieldnorms, JSON fields among them, store zero block maxima; Block-WAND then skipped blocks holding real hits (a 50K-document repro visited 8 of 5,000 matches). Missing bounds are now worked out at query time, so existing archives are fixed without a reindex. Also fixes a panic in conjunctions on JSON numeric postings. |
 | Exact phrases pruned from skip entries (2 commits, Chronik's own) | none yet | `PhraseWeight` had no `for_each_pruning`: a ranked phrase matched and scored every document even when none could beat the page. On fields without norms (the JSON field) a phrase's count is at most each term's frequency, which skip entries bound per block, so stretches that cannot place are passed without decoding. SearchBench top-100 `match_phrase` over 100M records: 84 → 11 ms. Query-time only. |
+| Decoded sstable blocks kept between lookups (3 commits, Chronik's own) | none yet | A term lookup in an sstable dictionary decompresses its block (zstd) and decodes every key and value up to its own: about half the CPU of a repeated term query over Chronik's archives. `tantivy_sstable::set_block_cache_bytes` (off by default; Chronik sets `CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES`, 256 MB) keeps a block decoded once a third lookup reads it, in one process-wide cache, and `get`, `term_ord`, `term_ord_or_next`, `ord_to_term`, `term_info_from_ord` binary-search it. Third use, not first: a query reads its terms' blocks about twice, and decoding whole blocks inside a cold query cost it 5%. 100M records on local disk: hot geomean 69 → 61 ms, cold 172 → 167 ms. Query-time only; the fork's test `cached_lookups_answer_as_uncached` compares every lookup with the uncached path. |
 
-Chronik relies on both in `RankCollector::collect_segment`
+Chronik relies on the first two in `RankCollector::collect_segment`
 (`crates/chronik-search/src/ranking.rs`), which prunes with
 `Weight::for_each_pruning`. `score_gated_ranking_matches_ranking_every_document`
 covers JSON-field queries and fails against upstream 0.27.0

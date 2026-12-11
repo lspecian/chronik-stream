@@ -143,10 +143,15 @@ pub struct TermPatternQuery {
     /// For a JSON path: the term-dictionary bytes every string term at that
     /// path starts with.
     json_prefix: Option<Box<[u8]>>,
-    /// For a pattern on a JSON path with no fixed start: the longest literal
-    /// every match contains (possibly empty), to match it against an archive's
-    /// pattern term lists instead of walking the dictionary.
+    /// For a pattern on a JSON path that the lists prune better than the
+    /// walk ([`list_needle`]): the longest literal every match contains
+    /// (possibly empty), to match it against an archive's pattern term lists
+    /// instead of walking the dictionary.
     list_needle: Option<Box<[u8]>>,
+    /// The pattern has a fixed start, so the walk prunes too: on an archive
+    /// read by range, where the list is fetched whole and the walk reads a
+    /// few dictionary blocks, it walks.
+    fixed_start: bool,
 }
 
 impl TermPatternQuery {
@@ -158,7 +163,7 @@ impl TermPatternQuery {
 
     /// `pattern` against the terms of a schema field.
     pub fn on_field(field: Field, pattern: &str) -> Result<Self> {
-        Ok(Self { field, regex: Self::compile(pattern)?, json_prefix: None, list_needle: None })
+        Ok(Self { field, regex: Self::compile(pattern)?, json_prefix: None, list_needle: None, fixed_start: false })
     }
 
     /// `pattern` against the string terms at `path` of a JSON field.
@@ -169,21 +174,53 @@ impl TermPatternQuery {
             field: json_field,
             regex: Self::compile(pattern)?,
             json_prefix: Some(term.serialized_value_bytes().into()),
-            list_needle: (!has_fixed_start(pattern)).then(|| required_literal(pattern).into_bytes().into()),
+            list_needle: list_needle(pattern),
+            fixed_start: !fixed_start(pattern).is_empty(),
         })
     }
 }
 
-/// Whether the regex starts with a literal character, so the dictionary walk
-/// prunes from its first byte. Only a matter of speed: both ways of matching
-/// give the same terms.
-fn has_fixed_start(pattern: &str) -> bool {
-    let mut chars = pattern.chars();
-    match chars.next() {
-        None => false,
-        Some('\\') => chars.next().is_some_and(|c| REGEX_META.contains(&c)),
-        Some(c) => !REGEX_META.contains(&c),
+/// The literal to match `pattern` against an archive's pattern term lists
+/// with, when that prunes more than walking the dictionary: the walk prunes
+/// by the pattern's fixed start (`c` of `c.che`: every term from `c`), the
+/// list by the longest literal every match contains (`che`). A pattern with
+/// no fixed start always takes the list (the walk would decode every term at
+/// the path); one whose fixed start is that literal (`conn.*`) walks. Only a
+/// matter of speed: both give the same terms.
+fn list_needle(pattern: &str) -> Option<Box<[u8]>> {
+    let start = fixed_start(pattern).chars().count();
+    let needle = required_literal(pattern);
+    (start == 0 || needle.chars().count() > start).then(|| needle.into_bytes().into())
+}
+
+/// The literal characters every match of the regex starts with (`c` of
+/// `c.che`, `ab` of `ab+c`, `a` of `ab*c`), `""` when it starts otherwise.
+fn fixed_start(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut start = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (c, next) = match chars[i] {
+            '\\' => match chars.get(i + 1) {
+                Some(&c) if REGEX_META.contains(&c) => (c, i + 2),
+                _ => break,
+            },
+            c if REGEX_META.contains(&c) => break,
+            c => (c, i + 1),
+        };
+        match chars.get(next) {
+            Some('*') | Some('?') | Some('{') => break,
+            Some('+') => {
+                start.push(c);
+                break;
+            }
+            _ => {
+                start.push(c);
+                i = next;
+            }
+        }
     }
+    start
 }
 
 /// The longest run of literal characters every match of the regex contains,
@@ -252,6 +289,7 @@ impl Query for TermPatternQuery {
                 field: self.field,
                 prefix: prefix.clone(),
                 needle: needle.clone(),
+                fixed_start: self.fixed_start,
                 regex: self.regex.clone(),
                 directory: searcher.index().directory().clone(),
                 walk,
@@ -267,6 +305,8 @@ struct PatternListWeight {
     field: Field,
     prefix: Box<[u8]>,
     needle: Box<[u8]>,
+    /// See [`TermPatternQuery::fixed_start`].
+    fixed_start: bool,
     regex: Arc<Regex>,
     /// The index's files, where the segments' lists are.
     directory: ManagedDirectory,
@@ -277,6 +317,9 @@ impl PatternListWeight {
     /// The segment's matching documents from its list; `None` when it has no
     /// usable list.
     fn from_list(&self, reader: &SegmentReader) -> tantivy::Result<Option<BitSet>> {
+        if self.fixed_start && chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id()) {
+            return Ok(None);
+        }
         let Some(bytes) = chronik_storage::segment_files::read(&self.directory, reader.segment_id(), pattern_terms::EXTENSION) else {
             return Ok(None);
         };
@@ -485,12 +528,28 @@ mod tests {
         ] {
             assert_eq!(required_literal(pattern), want, "{pattern}");
         }
-        assert!(has_fixed_start("conn.*"));
-        assert!(has_fixed_start(r"\.x.*"));
-        assert!(!has_fixed_start(".*tion"));
-        assert!(!has_fixed_start("[ab]c"));
-        assert!(!has_fixed_start(r"\d"));
-        assert!(!has_fixed_start(""));
+        for (pattern, want) in [
+            ("conn.*", "conn"),
+            (r"\.x.*", ".x"),
+            ("c.che", "c"),
+            ("ab+c", "ab"),
+            ("ab*c", "a"),
+            ("ab{2}", "a"),
+            ("abc", "abc"),
+            (".*tion", ""),
+            ("[ab]c", ""),
+            (r"\d", ""),
+            ("", ""),
+        ] {
+            assert_eq!(fixed_start(pattern), want, "{pattern}");
+        }
+        // The list where the literal every match holds is longer than the
+        // fixed start.
+        assert!(list_needle("c.che").is_some());
+        assert!(list_needle(".*tion").is_some());
+        assert!(list_needle(".*").is_some());
+        assert!(list_needle("conn.*").is_none());
+        assert!(list_needle("ord.*").is_none());
     }
 
     /// Archives whose JSON `Body` holds many distinct terms.
@@ -528,8 +587,15 @@ mod tests {
                 ("Body", "[a-c].*".to_string(), true),
                 ("svc", wildcard_regex("*1"), true),
                 ("missing", wildcard_regex("*a*"), true),
-                // A fixed start walks the dictionary, which prunes.
+                // A fixed start shorter than the literal every match holds:
+                // the list prunes more.
+                ("Body", "c.nnection.*".to_string(), true),
+                ("Body", "r.*used".to_string(), true),
+                ("Body", wildcard_regex("i?0012*"), true),
+                // A fixed start that is that literal walks the dictionary,
+                // which prunes as much.
                 ("Body", wildcard_regex("conn*"), false),
+                ("Body", "refused".to_string(), false),
             ] {
                 let query = TermPatternQuery::on_json_path(json, path, &pattern).unwrap();
                 let walk = TermPatternQuery { list_needle: None, ..query.clone() };
@@ -549,6 +615,63 @@ mod tests {
             let ids = (base..base + 3000).filter(|o| format!("id{o:06}x").contains("0012")).count();
             assert_eq!(count("*0012*"), ids);
         }
+    }
+
+    /// On an archive read by range a pattern with a fixed start walks the
+    /// dictionary (a few blocks) instead of fetching the whole list; one with
+    /// no fixed start still takes the list. Same answers as the local archive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_archives_walk_patterns_with_a_fixed_start() {
+        use chronik_storage::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
+        use chronik_storage::remote_archive::{self, RangeCache};
+        let (dir, tars) = crate::test_archives::archive_files(1, 3000, |o| {
+            serde_json::json!({"Body": format!("id{o:06}x connection{} refused tion{}", o % 13, o % 5)})
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let files = remote_archive::open(store, "a.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
+        let local = chronik_storage::TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        tokio::task::spawn_blocking(move || {
+            // The same archive: its segment ids are the same, so the local
+            // reader is queried before the remote one opens (a node reads an
+            // archive one way only).
+            let patterns = [("c.nnection.*", false), (".*nnec.*", true)];
+            let mut answers = Vec::new();
+            let mut run = |reader: &chronik_storage::TantivySegmentReader, remote: bool| {
+                for (pattern, listed_remotely) in patterns {
+                    let searcher = reader.searcher();
+                    let json = searcher.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+                    let query = TermPatternQuery::on_json_path(json, "Body", pattern).unwrap();
+                    LIST_SEGMENTS.with(|n| n.set(0));
+                    let found = docs(&searcher, &query).len();
+                    let listed = LIST_SEGMENTS.with(|n| n.get()) == searcher.segment_readers().len();
+                    assert_eq!(listed, !remote || listed_remotely, "{pattern}, remote {remote}");
+                    assert!(found > 0, "{pattern}");
+                    answers.push(found);
+                }
+            };
+            run(&local, false);
+            let remote = chronik_storage::TantivySegmentReader::open_remote(&files).unwrap();
+            run(&remote, true);
+            assert_eq!(answers[..2], answers[2..], "remote answers as local");
+            // Closed, its segments are no longer counted as remote.
+            let ids = remote.index().searchable_segment_ids().unwrap();
+            drop(remote);
+            assert!(ids.iter().all(|id| !chronik_storage::tantivy_segment::is_remote_segment(*id)));
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

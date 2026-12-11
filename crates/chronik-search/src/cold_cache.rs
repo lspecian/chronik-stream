@@ -133,9 +133,14 @@ impl ColdSegmentCache {
         if let Err(e) = std::fs::create_dir_all(&root) {
             warn!(dir = %root.display(), "could not create the search cache: {}", e);
         }
+        // Decoded term dictionary blocks, for every index of the process:
+        // a lookup otherwise decompresses and decodes its block each time.
+        let term_blocks = chronik_common::env::bytes("CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES").unwrap_or(256 * 1024 * 1024) as usize;
+        tantivy_sstable::set_block_cache_bytes(term_blocks);
         info!(
             dir = %root.display(),
             budget_mb = budget_bytes / (1024 * 1024),
+            term_block_cache_mb = term_blocks / (1024 * 1024),
             max_open,
             "search cache for archived segments"
         );
@@ -497,6 +502,7 @@ impl Drop for PublishRemoteReads {
         let (reads, bytes) = chronik_storage::remote_archive::remote_read_stats();
         let cache = chronik_storage::remote_archive::RangeCache::shared().stats().1;
         chronik_monitoring::MetricsRecorder::set_search_remote_reads(reads, bytes, cache);
+        chronik_monitoring::MetricsRecorder::set_search_term_block_cache_bytes(tantivy_sstable::block_cache_used_bytes() as u64);
     }
 }
 

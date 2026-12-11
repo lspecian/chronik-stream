@@ -123,6 +123,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers 0 hits): rebuild them from the raw tier with
   `POST /admin/reindex {"force": true}` on each node. Older binaries cannot
   read the new archives.
+  Decoded dictionary blocks are now kept between lookups (Tantivy fork,
+  `CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES`, default 256 MB): a lookup
+  decompressed its block and decoded every term up to its own, half the CPU
+  of a repeated term query. A block is kept once a third lookup reads it (a
+  query reads its terms' blocks about twice; keeping them on the second cost
+  cold queries 5%). A pattern on a JSON path whose fixed start is shorter
+  than the literal every match holds (`c.che`) is matched against the
+  pattern term lists instead of walking from its start, except on an archive
+  read by range, where the list is fetched whole. Local disk, 100M records:
+  hot geomean 69 → 61 ms, cold 172 → 167 ms, `c.che` 2.5x faster; on
+  SeaweedFS unchanged (cold 238–247 → 235–243 ms, hot 23 ms); answers
+  identical.
 
 - **Searches over archives on a remote store fetch what they will read ahead,
   all at once.** Tantivy reads synchronously: on an archive read by range
