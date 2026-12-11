@@ -810,6 +810,9 @@ pub struct TantivySegmentReader {
     reader: IndexReader,
     schema_fields: SchemaFields,
     metadata: SegmentMetadata,
+    /// Read by range from a remote store (`open_remote`): searches warm the
+    /// ranges a query needs first (`chronik_search::warmup`).
+    remote: bool,
 }
 
 impl TantivySegmentReader {
@@ -822,7 +825,7 @@ impl TantivySegmentReader {
         let reader = archived_reader(&index)
             .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
 
-        Ok(Self { index, reader, schema_fields, metadata })
+        Ok(Self { index, reader, schema_fields, metadata, remote: false })
     }
 
     /// Borrow the underlying Tantivy index — used by the search layer to run
@@ -859,6 +862,11 @@ impl TantivySegmentReader {
     /// A searcher over the segment, from the reader opened with it.
     pub fn searcher(&self) -> tantivy::Searcher {
         self.reader.searcher()
+    }
+
+    /// Whether the archive is read by range from a remote store.
+    pub fn is_remote(&self) -> bool {
+        self.remote
     }
 
     /// Segment metadata (topic, partition, offset range, record count).
@@ -899,7 +907,7 @@ impl TantivySegmentReader {
         let reader = archived_reader(&index)
             .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
 
-        Ok(Self { index, reader, schema_fields, metadata })
+        Ok(Self { index, reader, schema_fields, metadata, remote: false })
     }
 
     /// Deserialize a segment from tar.gz bytes (in-memory)
@@ -934,7 +942,7 @@ impl TantivySegmentReader {
         let reader = archived_reader(&index)
             .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
 
-        Ok(Self { index, reader, schema_fields, metadata })
+        Ok(Self { index, reader, schema_fields, metadata, remote: false })
     }
 
     /// Open an archive written as a plain tar, in place: the index files are
@@ -965,7 +973,9 @@ impl TantivySegmentReader {
             .map_err(|e| Error::Internal(format!("Failed to read archive: {}", e)))?;
         let metadata: SegmentMetadata = serde_json::from_slice(metadata_bytes.as_slice())
             .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
-        Self::open_directory(crate::tar_directory::TarDirectory::from_handles(files, "index"), metadata)
+        let mut reader = Self::open_directory(crate::tar_directory::TarDirectory::from_handles(files, "index"), metadata)?;
+        reader.remote = true;
+        Ok(reader)
     }
 
     fn open_directory(directory: crate::tar_directory::TarDirectory, metadata: SegmentMetadata) -> Result<Self> {
@@ -976,7 +986,7 @@ impl TantivySegmentReader {
         let reader = archived_reader(&index)
             .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
         let (_schema, schema_fields) = SchemaFields::build_schema();
-        Ok(Self { index, reader, schema_fields, metadata })
+        Ok(Self { index, reader, schema_fields, metadata, remote: false })
     }
 
     /// Open an archive from its downloaded bytes, whichever format it is in: a
@@ -1593,6 +1603,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         // Query for offset range 10-20
@@ -1622,6 +1633,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         // Test exact boundaries
@@ -1656,6 +1668,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         let results = test_reader.query_by_offset_range(0, 5).unwrap();
@@ -1686,6 +1699,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         let results = test_reader.query_by_offset_range(0, 5).unwrap();
@@ -1715,6 +1729,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         // Query all records
@@ -1753,6 +1768,7 @@ mod tests {
             reader,
             schema_fields,
             metadata,
+            remote: false,
         };
 
         // Query across batch boundaries

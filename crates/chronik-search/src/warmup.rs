@@ -1,0 +1,217 @@
+//! Warm-up of archives read by range from a remote store.
+//!
+//! Tantivy reads synchronously: a query over a remote archive reads a range,
+//! waits for it, and only then learns the next one it needs (a term's
+//! dictionary block, then its postings, then its positions), so a cold query
+//! was a chain of round trips per segment and term. On SeaweedFS next to the
+//! node, 77 cold SearchBench queries over 100M records made 173K GETs at
+//! 100 MB/s: waiting, not transferring.
+//!
+//! Before a query runs on an archive read by range, its terms' postings (and
+//! positions, where the query needs them) are fetched into the block cache
+//! all at once, across every segment, without blocking a thread per read
+//! (`FileHandle::read_bytes_async`, `remote_archive`). The query then finds
+//! them cached. A term a query would have stopped reading early (ranked
+//! pruning) is fetched whole: more bytes in one round trip instead of a few
+//! in several.
+
+use futures::future::{BoxFuture, FutureExt};
+use futures::stream::{self, StreamExt};
+use tantivy::query::Query;
+use tantivy::{Searcher, Term};
+
+use chronik_storage::tantivy_segment::TantivySegmentReader;
+
+use crate::api::QueryDsl;
+
+/// Reads in flight per archive warm-up.
+const CONCURRENCY: usize = 32;
+
+/// What a request does with an archive, which decides what its query will
+/// read there.
+#[derive(Clone, Copy)]
+pub enum Purpose<'a> {
+    /// A page of hits. A range filter is checked only for the documents the
+    /// scoring clauses let through, and a sort reads a block or two of its
+    /// column, so range columns are left to the query's own reads.
+    Hits,
+    /// A count, and the aggregations when set. Every match is visited: a
+    /// range filter's column is read for all of them, and so are the
+    /// aggregations' columns. A count of a single term is its document
+    /// frequency, read from the dictionary, so its postings are not fetched
+    /// unless a column is read too.
+    Count(Option<&'a tantivy::aggregation::agg_req::Aggregations>),
+}
+
+/// The request's query for one archive, warmed: [`warm`] with the columns it
+/// will read for `purpose` (`handlers::query_columns`, the aggregations').
+pub fn warm_request(
+    reader: &TantivySegmentReader,
+    searcher: &Searcher,
+    query: &dyn Query,
+    dsl: Option<&QueryDsl>,
+    purpose: Purpose<'_>,
+) {
+    if !reader.is_remote() {
+        return;
+    }
+    let schema = reader.index().schema();
+    let ranges = matches!(purpose, Purpose::Count(_));
+    let mut columns = dsl.map(|d| crate::handlers::query_columns(d, &schema, ranges)).unwrap_or_default();
+    if let Purpose::Count(Some(aggs)) = purpose {
+        columns.extend(tantivy::aggregation::agg_req::get_fast_field_names(aggs));
+        columns.sort();
+        columns.dedup();
+    }
+    let postings = !matches!(purpose, Purpose::Count(None));
+    warm(reader, searcher, query, &columns, postings);
+}
+
+/// Fetch what `query` will read from `reader`, if it is read by range: its
+/// terms' postings (and positions where it needs them) and the whole of each
+/// of `columns` (fast fields by Tantivy name). With `single_term_postings`
+/// false, a query of one term without positions and no column has none
+/// fetched (a count answers it from the dictionary; with a column, a filter
+/// or keyword check visits every match). Called on a blocking thread, before the
+/// query runs there; errors are left for the query's own reads to report.
+pub fn warm(
+    reader: &TantivySegmentReader,
+    searcher: &Searcher,
+    query: &dyn Query,
+    columns: &[String],
+    single_term_postings: bool,
+) {
+    if !reader.is_remote() {
+        return;
+    }
+    let mut terms: Vec<(Term, bool)> = Vec::new();
+    query.query_terms(&mut |term, positions| match terms.iter_mut().find(|(t, _)| t == term) {
+        Some((_, p)) => *p |= positions,
+        None => terms.push((term.clone(), positions)),
+    });
+    if !single_term_postings && columns.is_empty() && matches!(terms.as_slice(), [(_, false)]) {
+        terms.clear();
+    }
+    if terms.is_empty() && columns.is_empty() {
+        return;
+    }
+    let mut reads: Vec<BoxFuture<'_, ()>> = Vec::new();
+    for segment in searcher.segment_readers() {
+        for (term, positions) in &terms {
+            // Opening a field's inverted index reads its dictionary's index,
+            // held by the archive's hotcache.
+            let Ok(inverted) = segment.inverted_index(term.field()) else { continue };
+            let positions = *positions;
+            reads.push(
+                async move {
+                    let _ = inverted.warm_postings(term, positions).await;
+                }
+                .boxed(),
+            );
+        }
+        for name in columns {
+            reads.push(
+                async move {
+                    let Ok(handles) = segment.fast_fields().list_dynamic_column_handles(name).await else { return };
+                    for handle in handles {
+                        let _ = handle.file_slice().read_bytes_async().await;
+                    }
+                }
+                .boxed(),
+            );
+        }
+    }
+    futures::executor::block_on(stream::iter(reads).buffer_unordered(CONCURRENCY).for_each(|_| async {}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use chronik_storage::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
+    use chronik_storage::remote_archive::{self, RangeCache};
+    use serde_json::json;
+
+    /// After a warm-up, a count over an archive read by range reads nothing
+    /// more: a phrase's postings and positions, a term filter's column, a
+    /// range filter's column and an aggregation's column were fetched ahead.
+    /// Without it each read waited for its own fetch. A count of one term is
+    /// its document frequency: nothing is fetched for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warmed_archive_answers_from_the_block_cache() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 40_000, |o| {
+            let level = ["INFO", "WARN", "ERROR"][o as usize % 3];
+            let body = format!("request {o} failed on host-{} after {} ms", o % 13, o * 7 % 1000);
+            json!({ "Body": body, "level": level, "ms": o * 7 % 1000 })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+
+        let terms_by_level = json!({ "by_level": { "terms": { "field": "level" } } });
+        let cases = [
+            (json!({"match_phrase":{"Body":"failed on host"}}), None, true),
+            (json!({"bool":{"must":[{"match":{"Body":"request"}}],"filter":[{"term":{"level.keyword":"ERROR"}}]}}), None, true),
+            (json!({"bool":{"must":[{"match":{"Body":"request"}}],"filter":[{"range":{"ms":{"gte":500}}}]}}), None, true),
+            (json!({"match":{"Body":"request"}}), Some(terms_by_level), true),
+            (json!({"match":{"Body":"request"}}), None, false),
+        ];
+        for (dsl, aggs, fetches) in cases {
+            let cache = Arc::new(RangeCache::new(1 << 30));
+            let files = remote_archive::open(store.clone(), "a.tar", cache.clone()).await.unwrap().expect("a hotcache");
+            let label = format!("{dsl} aggs {aggs:?}");
+            let dsl: crate::api::QueryDsl = serde_json::from_value(dsl).unwrap();
+            let aggs = aggs.map(|a| crate::topic_aggs::TopicAggs::prepare(&a).unwrap());
+            let (opened, warmed, counted, count) = tokio::task::spawn_blocking(move || {
+                let reader = TantivySegmentReader::open_remote(&files).unwrap();
+                assert!(reader.is_remote());
+                let index = reader.index();
+                let schema = index.schema();
+                let query = crate::handlers::build_tantivy_query(&dsl, &schema, Some(index)).unwrap();
+                let aggs = aggs.map(|a| a.for_schema(&schema).unwrap());
+                let searcher = reader.searcher();
+                let opened = cache.stats().0;
+                warm_request(&reader, &searcher, &*query, Some(&dsl), Purpose::Count(aggs.as_ref()));
+                let warmed = cache.stats().0;
+                let part = crate::topic_aggs::collect(&searcher, &*query, aggs).unwrap();
+                (opened, warmed, cache.stats().0, part.count)
+            })
+            .await
+            .unwrap();
+            assert!(count > 0, "{label}: {count} matches");
+            if fetches {
+                assert!(warmed > opened, "{label}: the warm-up fetched blocks ({opened} -> {warmed})");
+                assert_eq!(counted, warmed, "{label}: the query fetched blocks the warm-up did not");
+            } else {
+                assert_eq!(warmed, opened, "{label}: a count of one term fetched postings");
+            }
+        }
+    }
+
+    /// A page of hits checks a range filter only for the documents its
+    /// scoring clauses let through: its column is not fetched whole. A count
+    /// visits every match and has it fetched.
+    #[test]
+    fn range_columns_are_warmed_for_counts_only() {
+        let (_dir, tars) = crate::test_archives::archive_files(1, 100, |o| json!({ "Body": "x", "ms": o }));
+        let reader = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let schema = reader.index().schema();
+        let dsl: crate::api::QueryDsl = serde_json::from_value(
+            json!({"bool":{"must":[{"match":{"Body":"x"}}],"filter":[{"range":{"ms":{"gte":5}}}]}}),
+        )
+        .unwrap();
+        assert!(crate::handlers::query_columns(&dsl, &schema, false).is_empty());
+        assert_eq!(crate::handlers::query_columns(&dsl, &schema, true), vec!["_json.ms".to_string()]);
+    }
+}

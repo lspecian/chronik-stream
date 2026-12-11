@@ -930,6 +930,11 @@ async fn search_cold_segments(
             };
             tokio::task::spawn_blocking(move || {
                 let searcher = reader.searcher();
+                if reader.is_remote() {
+                    if let Some(query) = index_query(&seg.topic, reader.index(), &request) {
+                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits);
+                    }
+                }
                 if two_phase {
                     let Some(query) = index_query(&seg.topic, reader.index(), &request) else {
                         return Ok(Some(Found::Hits(Vec::new())));
@@ -1194,7 +1199,9 @@ async fn count_and_aggregate(
                             None => Box::new(AllQuery),
                         };
                         let aggs = aggs.map(|a| a.for_schema(&schema)).transpose()?;
-                        collect(&reader.searcher(), &*query, aggs)
+                        let searcher = reader.searcher();
+                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Count(aggs.as_ref()));
+                        collect(&searcher, &*query, aggs)
                     })
                     .await
                     .map_err(|e| Error::Internal(format!("count task failed: {}", e)))?;
@@ -2092,6 +2099,46 @@ fn resolve_target(
         }
     }
     Err(Error::InvalidInput(format!("Field {} not found", field_name)))
+}
+
+/// The columns (fast fields) a query reads besides postings, as Tantivy names
+/// them (`_json.level`, `_ts`): an exact `x.keyword` term's raw column and,
+/// with `ranges`, a range's. A warm-up fetches them ahead on archives read by range
+/// (`crate::warmup`).
+pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema, ranges: bool) -> Vec<String> {
+    fn column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
+        match resolve_target(schema, field_name).ok()? {
+            FieldTarget::Schema(f) => {
+                schema.get_field_entry(f).is_fast().then(|| schema.get_field_name(f).to_string())
+            }
+            FieldTarget::JsonPath(json, path) => schema
+                .get_field_entry(json)
+                .is_fast()
+                .then(|| format!("{}.{}", schema.get_field_name(json), path)),
+            FieldTarget::LegacyFullText(_) => None,
+        }
+    }
+    fn visit(q: &QueryDsl, schema: &tantivy::schema::Schema, ranges: bool, out: &mut Vec<String>) {
+        match q {
+            QueryDsl::Term(t) => {
+                out.extend(t.field_value.keys().filter_map(|k| k.strip_suffix(".keyword")).filter_map(|b| column(schema, b)))
+            }
+            QueryDsl::Range(r) if ranges => out.extend(
+                r.field_range.keys().filter_map(|k| column(schema, k.strip_suffix(".keyword").unwrap_or(k))),
+            ),
+            QueryDsl::Bool(b) => {
+                for q in b.must.iter().chain(&b.should).chain(&b.must_not).chain(&b.filter) {
+                    visit(q, schema, ranges, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(dsl, schema, ranges, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Analyze `text` with the tokenizer `field` is indexed with.
@@ -4443,9 +4490,16 @@ mod keyword_plan_tests {
                 crate::keyword_query::tests::PLANS.with(|p| p.borrow_mut().clear());
                 assert_eq!(offsets(q.as_ref()), expected, "archive {s}, {value}");
                 if value == "frontend" {
+                    // Per segment: the archive's writer indexes on two threads,
+                    // so a small archive is sometimes two segments, and one
+                    // holding no "frontend" (archive 3: only "Frontend")
+                    // rightly answers nothing.
                     let want = ["Words", "Checked", "Nothing", "Checked", "Nothing"][s];
                     let plans = crate::keyword_query::tests::PLANS.with(|p| p.borrow().clone());
-                    assert!(!plans.is_empty() && plans.iter().all(|p| p == want), "archive {s}: {plans:?}, want {want}");
+                    assert!(
+                        plans.iter().any(|p| p == want) && plans.iter().all(|p| p == want || p == "Nothing"),
+                        "archive {s}: {plans:?}, want {want}"
+                    );
                 }
                 assert_eq!(q.count(&searcher).unwrap(), expected.len(), "archive {s}, {value}");
                 // Beside a text clause, as SearchBench's Q31.

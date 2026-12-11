@@ -120,6 +120,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tier no longer holds stays unsearchable. Older binaries cannot read the new
   archives.
 
+- **Searches over archives on a remote store fetch what they will read ahead,
+  all at once.** Tantivy reads synchronously: on an archive read by range
+  each read waited for its own GET and only then learned the next (a term's
+  dictionary block, its postings, its positions), so a cold query was a chain
+  of round trips per segment and term (77 cold SearchBench queries made 173K
+  GETs moving 100 MB/s). Before a query runs on such an archive, its terms'
+  postings (and positions where it needs them) and the columns it reads (an
+  exact `x.keyword` term's; for counts and aggregations also range filters'
+  and the aggregations' fields) are fetched concurrently into the block cache
+  (`warmup.rs`). A count of a single term is its document frequency and
+  fetches nothing; a page of hits leaves range columns to the query, which
+  reads a block or two of them. 100M records on SeaweedFS with archives
+  merged (16), cold queries after a restart: geomean 290–300 → 259 ms,
+  phrases and multi-word matches about 2x faster (Q12 430 → 192 ms), hot
+  queries unchanged (22–23 ms). Merging matters more: the same data in 156
+  unmerged archives took 2.04 s. Local archives are not affected.
+
 - **The hot index merges only small segments.** Every commit closes a segment
   and Tantivy's default policy merged them up to millions of documents, so
   records the hot index trims after about 100,000 were rewritten several times

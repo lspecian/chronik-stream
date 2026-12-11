@@ -560,18 +560,55 @@ impl std::fmt::Debug for RemoteArchive {
     }
 }
 
+/// A read of an archive range: the blocks it covers, those the cache held,
+/// and the runs of missing ones to fetch.
+struct Plan {
+    start: u64,
+    end: u64,
+    first: u64,
+    blocks: Vec<Option<bytes::Bytes>>,
+    /// (first block, block count), each at most [`PART`].
+    requests: Vec<(u64, u64)>,
+}
+
+type Fetched = Vec<Result<(u64, bytes::Bytes), crate::object_store::ObjectStoreError>>;
+
 impl RemoteArchive {
     /// The bytes `range` of the archive, waiting here for whatever is not cached.
     fn read(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
+        let mut plan = self.plan(range);
+        if !plan.requests.is_empty() {
+            let fetched = wait(self.fetch(std::mem::take(&mut plan.requests)))?;
+            self.fill(&mut plan, fetched)?;
+        }
+        self.assemble(plan)
+    }
+
+    /// The bytes `range` of the archive, fetching what is not cached without
+    /// blocking a thread: warm-ups read the ranges a query will need this
+    /// way, all at once, before the query reads them synchronously.
+    async fn read_async(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
+        let mut plan = self.plan(range);
+        if !plan.requests.is_empty() {
+            let fetched = io_runtime()
+                .spawn(self.fetch(std::mem::take(&mut plan.requests)))
+                .await
+                .map_err(|e| io::Error::other(format!("range read task: {e}")))?;
+            self.fill(&mut plan, fetched)?;
+        }
+        self.assemble(plan)
+    }
+
+    fn plan(&self, range: Range<u64>) -> Plan {
         let end = range.end.min(self.size);
         if range.start >= end {
-            return Ok(bytes::Bytes::new());
+            return Plan { start: range.start, end: range.start, first: 0, blocks: Vec::new(), requests: Vec::new() };
         }
         let first = range.start / BLOCK;
         let last = (end - 1) / BLOCK;
-        let mut blocks: Vec<Option<bytes::Bytes>> = (first..=last).map(|b| self.cache.get((self.id, b))).collect();
+        let blocks: Vec<Option<bytes::Bytes>> = (first..=last).map(|b| self.cache.get((self.id, b))).collect();
         // Runs of missing blocks, cut into parts.
-        let mut requests: Vec<(u64, u64)> = Vec::new(); // (first block, block count)
+        let mut requests: Vec<(u64, u64)> = Vec::new();
         let mut i = 0;
         while i < blocks.len() {
             if blocks[i].is_some() {
@@ -584,42 +621,56 @@ impl RemoteArchive {
             }
             requests.push((first + start as u64, (i - start) as u64));
         }
-        if !requests.is_empty() {
-            let (store, key, size) = (self.store.clone(), self.key.clone(), self.size);
-            let fetched = wait(async move {
-                let reads = requests.into_iter().map(|(b, n)| {
-                    let (store, key) = (store.clone(), key.clone());
-                    async move {
-                        let offset = b * BLOCK;
-                        let len = (n * BLOCK).min(size - offset);
-                        let bytes = store.get_range(&key, offset, len).await?;
-                        Ok::<_, crate::object_store::ObjectStoreError>((b, bytes))
-                    }
-                });
-                futures::future::join_all(reads).await
-            })?;
-            for result in fetched {
-                let (b, bytes) = result.map_err(|e| io::Error::other(format!("reading {}: {e}", self.key)))?;
-                count_read(bytes.len());
-                let mut at = 0usize;
-                let mut block = b;
-                while at < bytes.len() {
-                    let piece = bytes.slice(at..(at + BLOCK as usize).min(bytes.len()));
-                    at += piece.len();
-                    self.cache.put((self.id, block), piece.clone());
-                    blocks[(block - first) as usize] = Some(piece);
-                    block += 1;
+        Plan { start: range.start, end, first, blocks, requests }
+    }
+
+    /// Fetch the runs of blocks `requests` names, at once.
+    fn fetch(&self, requests: Vec<(u64, u64)>) -> impl std::future::Future<Output = Fetched> + Send + 'static {
+        let (store, key, size) = (self.store.clone(), self.key.clone(), self.size);
+        async move {
+            let reads = requests.into_iter().map(|(b, n)| {
+                let (store, key) = (store.clone(), key.clone());
+                async move {
+                    let offset = b * BLOCK;
+                    let len = (n * BLOCK).min(size - offset);
+                    let bytes = store.get_range(&key, offset, len).await?;
+                    Ok((b, bytes))
                 }
+            });
+            futures::future::join_all(reads).await
+        }
+    }
+
+    /// Cache the fetched blocks and put them in the plan.
+    fn fill(&self, plan: &mut Plan, fetched: Fetched) -> io::Result<()> {
+        for result in fetched {
+            let (b, bytes) = result.map_err(|e| io::Error::other(format!("reading {}: {e}", self.key)))?;
+            count_read(bytes.len());
+            let mut at = 0usize;
+            let mut block = b;
+            while at < bytes.len() {
+                let piece = bytes.slice(at..(at + BLOCK as usize).min(bytes.len()));
+                at += piece.len();
+                self.cache.put((self.id, block), piece.clone());
+                plan.blocks[(block - plan.first) as usize] = Some(piece);
+                block += 1;
             }
         }
-        let offset_in_first = (range.start - first * BLOCK) as usize;
-        let want = (end - range.start) as usize;
-        if blocks.len() == 1 {
-            let b = blocks.pop().flatten().ok_or_else(|| short(&self.key))?;
+        Ok(())
+    }
+
+    fn assemble(&self, mut plan: Plan) -> io::Result<bytes::Bytes> {
+        if plan.start >= plan.end {
+            return Ok(bytes::Bytes::new());
+        }
+        let offset_in_first = (plan.start - plan.first * BLOCK) as usize;
+        let want = (plan.end - plan.start) as usize;
+        if plan.blocks.len() == 1 {
+            let b = plan.blocks.pop().flatten().ok_or_else(|| short(&self.key))?;
             return b.get(offset_in_first..offset_in_first + want).map(|_| b.slice(offset_in_first..offset_in_first + want)).ok_or_else(|| short(&self.key));
         }
         let mut out = Vec::with_capacity(want);
-        for (n, b) in blocks.into_iter().enumerate() {
+        for (n, b) in plan.blocks.into_iter().enumerate() {
             let b = b.ok_or_else(|| short(&self.key))?;
             let from = if n == 0 { offset_in_first } else { 0 };
             let take = (b.len() - from.min(b.len())).min(want - out.len());
@@ -657,10 +708,11 @@ impl HasLen for RemoteFile {
     }
 }
 
-impl FileHandle for RemoteFile {
-    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+impl RemoteFile {
+    /// `Ok(Some)` when the range is empty or a hot slice holds it.
+    fn held_in_memory(&self, range: &Range<usize>) -> io::Result<Option<OwnedBytes>> {
         if range.start >= range.end {
-            return Ok(OwnedBytes::empty());
+            return Ok(Some(OwnedBytes::empty()));
         }
         if range.end > self.len {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("read {range:?} past a {}-byte file", self.len)));
@@ -670,14 +722,40 @@ impl FileHandle for RemoteFile {
         if i > 0 {
             let (offset, bytes) = &self.hot[i - 1];
             if range.end <= offset + bytes.len() {
-                return Ok(bytes.slice(range.start - offset..range.end - offset));
+                return Ok(Some(bytes.slice(range.start - offset..range.end - offset)));
             }
         }
-        let bytes = self.archive.read(self.start + range.start as u64..self.start + range.end as u64)?;
+        Ok(None)
+    }
+
+    fn in_archive(&self, range: &Range<usize>) -> Range<u64> {
+        self.start + range.start as u64..self.start + range.end as u64
+    }
+
+    fn checked(&self, range: &Range<usize>, bytes: bytes::Bytes) -> io::Result<OwnedBytes> {
         if bytes.len() != range.len() {
             return Err(short(&self.archive.key));
         }
         Ok(crate::tar_directory::owned(bytes))
+    }
+}
+
+#[async_trait::async_trait]
+impl FileHandle for RemoteFile {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        if let Some(bytes) = self.held_in_memory(&range)? {
+            return Ok(bytes);
+        }
+        let bytes = self.archive.read(self.in_archive(&range))?;
+        self.checked(&range, bytes)
+    }
+
+    async fn read_bytes_async(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        if let Some(bytes) = self.held_in_memory(&range)? {
+            return Ok(bytes);
+        }
+        let bytes = self.archive.read_async(self.in_archive(&range)).await?;
+        self.checked(&range, bytes)
     }
 }
 

@@ -11,8 +11,26 @@ pub(crate) fn archives(
     per: i64,
     value: impl Fn(i64) -> serde_json::Value,
 ) -> (tempfile::TempDir, Vec<TantivySegmentReader>) {
+    let (dir, tars) = archive_files(segments, per, value);
+    let readers = tars
+        .iter()
+        .map(|tar| {
+            let reader = TantivySegmentReader::open_tar_file(tar).unwrap().unwrap();
+            reader.verify().unwrap();
+            reader
+        })
+        .collect();
+    (dir, readers)
+}
+
+/// The archives of [`archives`], as tar files.
+pub(crate) fn archive_files(
+    segments: i64,
+    per: i64,
+    value: impl Fn(i64) -> serde_json::Value,
+) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
-    let mut readers = Vec::new();
+    let mut tars = Vec::new();
     for s in 0..segments {
         let base = s * per;
         let records = (base..base + per)
@@ -46,9 +64,7 @@ pub(crate) fn archives(
         w.write_batch(&batch).unwrap();
         let out = dir.path().join(format!("out-{s}"));
         let (tar, _) = w.commit_and_serialize(&out).unwrap();
-        let reader = TantivySegmentReader::open_tar_file(&tar).unwrap().unwrap();
-        reader.verify().unwrap();
-        readers.push(reader);
+        tars.push(tar);
     }
-    (dir, readers)
+    (dir, tars)
 }

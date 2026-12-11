@@ -85,6 +85,12 @@ impl Query for KeywordQuery {
             checked: self.checked.weight(scoring)?,
         }))
     }
+
+    /// The words' terms (both plans read their postings), so a warm-up of an
+    /// archive read by range fetches them ahead (`crate::warmup`).
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a tantivy::Term, bool)) {
+        self.by_words.query_terms(visitor);
+    }
 }
 
 struct KeywordWeight {
