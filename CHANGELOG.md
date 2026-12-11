@@ -71,6 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`fuzzy` queries** (`{"fuzzy": {"Body": {"value": "connection",
+  "fuzziness": 1}}}`): terms within 0, 1 or 2 edits, or `AUTO`, a
+  transposition counting one unless `transpositions: false`. They were
+  refused with 422: six of SearchBench's 83 queries failed. The value is
+  analyzed like the field (`connection` is `connect`), so it is compared
+  with indexed terms as `match` compares words; several words must each
+  match. Every term within the distance counts (Elasticsearch stops at
+  `max_expansions`), matches score alike, and `prefix_length` is refused.
+
 - **`chronik_search_remote_read_file_bytes_total{kind}`**: bytes of ranged
   archive reads by the kind of file they fell in (`idx` postings, `pos`
   positions, `term` dictionaries, `store` documents, `fast` columns, ours:
@@ -122,6 +131,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indexed after it is set. The SearchBench adapter sets it.
 
 ### Changed
+
+- **Columns of archives on a remote store are read by row, not whole.**
+  Tantivy read a fast-field column in full when it opened it: a ranked
+  search over 1B records on S3 fetched every segment's timestamp and offset
+  columns (1.2 GB of the 1.5 GB one term read), and a keyword filter its
+  whole column. The Tantivy fork now fetches the 64 KB chunks of a column
+  the rows read fall in, keeping them for the rest of the query (see
+  docs/TANTIVY_FORK.md). 1B records on SeaweedFS, SearchBench's 77
+  answered queries cold: 115.5 → 57.5 GB read, ranked and keyword queries
+  3–8x fewer bytes and up to 30% faster (Q80 6.3 → 4.5 s); aggregations
+  still read their columns whole. Local archives are unchanged.
 
 - **Ranges on JSON numbers are decided from the archive's column bounds.**
   Tantivy answers a range on a fast field by opening its column, which

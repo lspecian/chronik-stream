@@ -2733,6 +2733,113 @@ fn pattern_query(
     })
 }
 
+/// A `fuzzy` query: `{"field": "word"}` or `{"field": {"value": "word",
+/// "fuzziness": 0 | 1 | 2 | "AUTO" | "AUTO:low,high", "transpositions": bool}}`
+/// (Elasticsearch's defaults: `AUTO`, transpositions counting one edit).
+///
+/// The value is analyzed as the field is (lowercased and stemmed:
+/// `connection` is `connect`), as the terms it is compared with were; an
+/// indexed term within the distance of it matches, and with several words
+/// each must. Every term within the distance counts (Elasticsearch stops at
+/// `max_expansions`, 50 by default) and matches score alike, so equal
+/// scores rank newest first. `prefix_length` other than 0 is refused.
+fn fuzzy_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    q: &crate::api::MatchQuery,
+) -> Result<Box<dyn TantivyQuery>> {
+    let (field_name, raw) =
+        q.field_value.iter().next().ok_or_else(|| Error::InvalidInput("fuzzy must specify a field".to_string()))?;
+    let (value, fuzziness, transpositions) = match raw {
+        serde_json::Value::String(s) => (s.clone(), None, true),
+        serde_json::Value::Object(o) => {
+            let value = o
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::InvalidInput("fuzzy needs a string value".to_string()))?;
+            match o.get("prefix_length").map(|p| p.as_u64()) {
+                None | Some(Some(0)) => {}
+                Some(_) => return Err(Error::InvalidInput("fuzzy prefix_length is not supported".to_string())),
+            }
+            let transpositions = match o.get("transpositions") {
+                None => true,
+                Some(t) => t
+                    .as_bool()
+                    .ok_or_else(|| Error::InvalidInput(format!("fuzzy transpositions must be true or false, got {}", t)))?,
+            };
+            (value.to_string(), o.get("fuzziness").cloned(), transpositions)
+        }
+        other => return Err(Error::InvalidInput(format!("fuzzy value must be a string, got {}", other))),
+    };
+    let (field, path) = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("fuzzy needs a text field, {} is not", field_name)));
+            }
+            (f, None)
+        }
+        FieldTarget::JsonPath(json, path) => (json, Some(path)),
+    };
+    let tokens = with_query_index(schema, index, |idx| analyzed_tokens(idx, field, &value))?;
+    let mut clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let distance = fuzzy_distance(fuzziness.as_ref(), &token)?;
+        let term = match &path {
+            Some(path) => {
+                let mut term = Term::from_field_json_path(field, path, true);
+                term.append_type_and_str(&token);
+                term
+            }
+            None => Term::from_field_text(field, &token),
+        };
+        clauses.push((Occur::Must, Box::new(tantivy::query::FuzzyTermQuery::new(term, distance, transpositions))));
+    }
+    Ok(match clauses.len() {
+        0 => Box::new(tantivy::query::EmptyQuery),
+        1 => clauses.pop().unwrap().1,
+        _ => Box::new(BooleanQuery::new(clauses)),
+    })
+}
+
+/// The edit distance of a fuzzy `fuzziness` for `word`: 0, 1 or 2, given
+/// as a number or a string, or `AUTO[:low,high]` (Elasticsearch's: 0 below
+/// `low` characters, 1 below `high`, else 2; 3 and 6 by default).
+fn fuzzy_distance(fuzziness: Option<&serde_json::Value>, word: &str) -> Result<u8> {
+    let bad = |f: &serde_json::Value| Error::InvalidInput(format!("fuzzy fuzziness must be 0, 1, 2 or AUTO, got {}", f));
+    let auto = |low: usize, high: usize| {
+        let len = word.chars().count();
+        if len < low {
+            0
+        } else if len < high {
+            1
+        } else {
+            2
+        }
+    };
+    let Some(f) = fuzziness else { return Ok(auto(3, 6)) };
+    let text = match f {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        _ => return Err(bad(f)),
+    };
+    if let Some(rest) = text.strip_prefix("AUTO").or_else(|| text.strip_prefix("auto")) {
+        if rest.is_empty() {
+            return Ok(auto(3, 6));
+        }
+        let (low, high) = rest
+            .strip_prefix(':')
+            .and_then(|r| r.split_once(','))
+            .and_then(|(l, h)| Some((l.trim().parse::<usize>().ok()?, h.trim().parse::<usize>().ok()?)))
+            .filter(|(l, h)| l <= h)
+            .ok_or_else(|| bad(f))?;
+        return Ok(auto(low, high));
+    }
+    match text.parse::<f64>() {
+        Ok(d) if d == 0.0 || d == 1.0 || d == 2.0 => Ok(d as u8),
+        _ => Err(bad(f)),
+    }
+}
+
 /// A `range` query on one field (see `build_tantivy_query`).
 fn build_range(range_query: &crate::api::RangeQueryDsl, schema: &tantivy::schema::Schema) -> Result<Box<dyn TantivyQuery>> {
     let (field_name, range_clause) = range_query.field_range.iter().next()
@@ -3003,6 +3110,8 @@ pub(crate) fn build_tantivy_query(
             let pattern = if case_insensitive { format!("(?i){}", value) } else { value };
             pattern_query(schema, &field_name, &pattern)
         }
+
+        QueryDsl::Fuzzy(q) => fuzzy_query(schema, index, q),
         
         QueryDsl::Term(term_query) => {
             let (field_name, value) = term_query.field_value.iter().next()
@@ -4129,6 +4238,43 @@ mod query_dsl_tests {
         assert_eq!(hits(&idx, json!({"prefix": {"value": "charg"}})), vec![2]);
         assert!(build(&idx, json!({"regexp": {"Body": "(unclosed"}})).is_err());
         assert!(build(&idx, json!({"prefix": {"offset": "1"}})).is_err());
+    }
+
+    /// `fuzzy` compares the analyzed word (`connection` is `connect`) with
+    /// indexed terms within the distance, as SearchBench's Q22–Q24 use it.
+    #[test]
+    fn fuzzy_matches_terms_within_the_distance() {
+        let idx = index(false);
+        let none = Vec::<i64>::new();
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": "connection"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection", "fuzziness": 1}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection", "fuzziness": 0}}})), none);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "ordr", "fuzziness": "1"}}})), vec![0, 1, 3]);
+        // A transposition is one edit unless turned off.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "odrer", "fuzziness": 1}}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "odrer", "fuzziness": 1, "transpositions": false}}})), none);
+        // AUTO: one edit from 3 characters, none below `low`.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "cad", "fuzziness": "AUTO"}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "cad", "fuzziness": "AUTO:4,7"}}})), none);
+        // Several words: each within the distance.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection refusd", "fuzziness": 1}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection ordr", "fuzziness": 1}}})), none);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"ServiceName": {"value": "frontnd", "fuzziness": 1}}})), vec![0, 1, 4]);
+        // Q24: inside a bool with a prefix.
+        let q = json!({"bool": {"must": [{"fuzzy": {"Body": {"value": "connection", "fuzziness": 2}}}, {"prefix": {"Body": "conn"}}]}});
+        assert_eq!(hits(&idx, q), vec![4]);
+        for bad in [
+            json!({"fuzzy": {"Body": {"value": "x", "fuzziness": 3}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "fuzziness": "AUTO:7,3"}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "prefix_length": 2}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "transpositions": "yes"}}}),
+            json!({"fuzzy": {"Body": {"value": 7}}}),
+            json!({"fuzzy": {"offset": "1"}}),
+        ] {
+            assert!(build(&idx, bad.clone()).is_err(), "{bad}");
+        }
+        // Archives from before field-level indexing: the whole record's text.
+        assert_eq!(hits(&index(true), json!({"fuzzy": {"Body": {"value": "ordr", "fuzziness": 1}}})), vec![0, 1, 3, 5]);
     }
 
     /// Archives from before field-level indexing answer phrase and pattern

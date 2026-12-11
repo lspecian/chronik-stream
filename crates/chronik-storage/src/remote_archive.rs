@@ -885,6 +885,13 @@ impl FileHandle for RemoteFile {
         let bytes = self.archive.read_async(self.in_archive(&range)).await?;
         self.checked(&range, bytes)
     }
+
+    /// Columns of a remote archive fetch the rows read, not the whole column
+    /// (Tantivy fork: a ranked search read every segment's timestamp and
+    /// offset columns whole).
+    fn reads_by_range(&self) -> bool {
+        true
+    }
 }
 
 /// Open the archive at `key` for ranged reads: its files by tar name, or
@@ -1138,6 +1145,44 @@ mod tests {
         let counted = remote_read_bytes_by_kind()[store_kind].1 - before;
         // Whole blocks are fetched: at least the file, at most a block either side.
         assert!(counted >= len as u64 && counted <= len as u64 + 2 * BLOCK, "{name}: {counted} of {len}");
+    }
+
+    /// Opening a column of a remote archive and reading a few rows fetches a
+    /// few blocks of it, not the whole column.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_read_by_range_fetches_the_rows_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+        let n = 400_000i64;
+        let mut b = batch(n);
+        for (i, r) in b.records.iter_mut().enumerate() {
+            // Seconds scattered over ~30 years: a column of ~30 bits a row.
+            r.timestamp = 1_700_000_000_000 + ((i as u64).wrapping_mul(2_654_435_761) % 1_000_000_007) as i64 * 1000;
+        }
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&b).unwrap();
+        let (tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+        store.put("k.tar", bytes::Bytes::from(std::fs::read(&tar).unwrap())).await.unwrap();
+        let files = open(store, "k.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
+        let fast = READ_KINDS.iter().position(|k| *k == "fast").unwrap();
+        let (fetched, column) = tokio::task::spawn_blocking(move || {
+            let reader = TantivySegmentReader::open_remote(&files).unwrap();
+            let searcher = reader.searcher();
+            let segment = searcher.segment_reader(0);
+            let fast_fields = segment.fast_fields();
+            let column_bytes = fast_fields.dynamic_column_handles("_ts").unwrap()[0].num_bytes().get_bytes();
+            let before = remote_read_bytes_by_kind()[fast].1;
+            let ts = fast_fields.date("_ts").unwrap();
+            let rows = segment.max_doc();
+            for row in [0, rows / 2, rows - 1] {
+                assert!(ts.first(row).is_some());
+            }
+            (remote_read_bytes_by_kind()[fast].1 - before, column_bytes)
+        })
+        .await
+        .unwrap();
+        assert!(column > 10 * BLOCK, "a column of {column} bytes");
+        assert!(fetched <= 5 * BLOCK, "fetched {fetched} of a {column}-byte column");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

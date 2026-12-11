@@ -172,6 +172,10 @@ pub enum QueryDsl {
     /// `{"field": "conn.*"}`: an indexed term the whole of which matches the
     /// regular expression.
     Regexp(MatchQuery),
+    /// `{"field": "word"}` or `{"field": {"value": "word", "fuzziness": 1}}`:
+    /// an indexed term within `fuzziness` edits (0, 1, 2 or `AUTO`) of the
+    /// word as the field analyzes it (see `handlers::fuzzy_query`).
+    Fuzzy(MatchQuery),
     Term(TermQueryDsl),
     Range(RangeQueryDsl),
     Bool(BoolQuery),
