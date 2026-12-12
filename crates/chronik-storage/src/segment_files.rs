@@ -20,7 +20,7 @@ use tantivy::index::SegmentId;
 use tantivy::Index;
 
 /// Every extension written, for [`verify`].
-const EXTENSIONS: [&str; 2] = [crate::pattern_terms::EXTENSION, crate::column_bounds::EXTENSION];
+pub(crate) const EXTENSIONS: [&str; 2] = [crate::pattern_terms::EXTENSION, crate::column_bounds::EXTENSION];
 
 /// The file of `segment` with this extension.
 pub fn file_name(segment: SegmentId, extension: &str) -> String {

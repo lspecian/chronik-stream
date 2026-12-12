@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fuzzy, wildcard and regexp queries on remote archives fetch ahead.**
+  Their walk of the term dictionary read each dictionary block and posting
+  list synchronously, each waiting for its own GET: a `fuzzy` query at
+  distance 2 over 1B records merged into 16 archives did not finish in
+  10 s, at under half a core. They now fetch the dictionary blocks their
+  automaton can reach and the matching postings first, concurrently, and
+  then walk (6.6 s). A pattern answered from an archive's pattern list
+  fetches its matching terms' postings at once too. Archives written from
+  this version also record opening the pattern list and column bounds files
+  in their hotcache (three waits per archive and query before).
+
 - **Warm-ups of remote archives no longer evict each other.** A count or
   aggregation over archives on a remote store fetches each archive's
   columns and postings into the block cache before its query runs there.

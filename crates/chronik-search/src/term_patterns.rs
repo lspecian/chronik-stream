@@ -31,6 +31,8 @@ use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{BitSet, DocId, Score, TantivyError, Term};
 use tantivy_fst::{Automaton, Regex};
 
+use crate::warmup::WarmedAutomatonWeight;
+
 use chronik_common::{Error, Result};
 
 /// Characters with a meaning in the regex syntax the term automaton accepts.
@@ -277,13 +279,13 @@ fn required_literal(pattern: &str) -> String {
 impl Query for TermPatternQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let Some(prefix) = &self.json_prefix else {
-            return Ok(Box::new(AutomatonWeight::<Regex>::new(self.field, self.regex.clone())));
+            return Ok(Box::new(WarmedAutomatonWeight::new(self.field, AutomatonWeight::<Regex>::new(self.field, self.regex.clone()))));
         };
-        let walk = AutomatonWeight::new_for_json_path(
+        let walk = WarmedAutomatonWeight::new(self.field, AutomatonWeight::new_for_json_path(
             self.field,
             PrefixedAutomaton { prefix: prefix.clone(), inner: RegexRef(self.regex.clone()) },
             prefix,
-        );
+        ));
         Ok(match (&self.list_needle, scoring.searcher()) {
             (Some(needle), Some(searcher)) => Box::new(PatternListWeight {
                 field: self.field,
@@ -310,7 +312,7 @@ struct PatternListWeight {
     regex: Arc<Regex>,
     /// The index's files, where the segments' lists are.
     directory: ManagedDirectory,
-    walk: AutomatonWeight<PrefixedAutomaton<RegexRef>>,
+    walk: WarmedAutomatonWeight<PrefixedAutomaton<RegexRef>>,
 }
 
 impl PatternListWeight {
@@ -351,6 +353,20 @@ impl PatternListWeight {
         // does not offer lookup by ordinal), which also proves the list agrees
         // with the dictionary: a term it does not hold sends the segment back
         // to the walk.
+        if chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id()) {
+            // Looked up and fetched at once first: one after another, each
+            // lookup and posting list waited for its own GET (`*tion` matches
+            // thousands of terms per archive; 16 archives of 62M records did
+            // not finish in 10 s, at under half a core).
+            use futures::stream::{self, StreamExt};
+            let terms: Vec<Term> = matched
+                .iter()
+                .map(|text| Term::from_field_bytes(self.field, &[&self.prefix[..], text].concat()))
+                .collect();
+            chronik_storage::remote_archive::block_on_reads(
+                stream::iter(&terms).map(|t| inverted.warm_postings(t, false)).buffer_unordered(32).for_each(|_| async {}),
+            );
+        }
         let mut term = self.prefix.to_vec();
         for text in matched {
             term.truncate(self.prefix.len());

@@ -19,10 +19,13 @@ use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
 use tantivy::HasLen;
-use tantivy::query::Query;
+use tantivy::query::{AutomatonWeight, EnableScoring, Explanation, FuzzyTermQuery, Query, Scorer, Weight};
+use tantivy::schema::Field;
+use tantivy::{DocId, Score, SegmentReader};
+use tantivy_fst::Automaton;
 use tantivy::{Searcher, Term};
 
-use chronik_storage::remote_archive::{Pins, RangeCache};
+use chronik_storage::remote_archive::{block_on_reads, Pins, RangeCache};
 use chronik_storage::tantivy_segment::TantivySegmentReader;
 
 use crate::api::QueryDsl;
@@ -178,6 +181,64 @@ pub fn warm(
     })
 }
 
+/// The weight of a query walking the term dictionary with an automaton
+/// (fuzzy, wildcard, regexp): on an archive read by range, it fetches what the
+/// walk reads first, without blocking, and then walks. Tantivy's walk reads
+/// synchronously, each dictionary block and posting list waiting for its own
+/// GET: a fuzzy query at distance 2 over 16 archives of 62M records made
+/// 5,890 GETs in a row each and did not finish in 10 s, at under half a core.
+pub struct WarmedAutomatonWeight<A> {
+    field: Field,
+    inner: AutomatonWeight<A>,
+}
+
+impl<A> WarmedAutomatonWeight<A> {
+    /// `inner`, over `field`.
+    pub fn new(field: Field, inner: AutomatonWeight<A>) -> Self {
+        Self { field, inner }
+    }
+}
+
+impl<A> Weight for WarmedAutomatonWeight<A>
+where
+    A: Automaton + Send + Sync + 'static,
+    A::State: Clone,
+{
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        if chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id()) {
+            // Opened here: it may read synchronously (see `warm`).
+            let inverted = reader.inverted_index(self.field)?;
+            // Errors are left for the walk's own reads to report.
+            let _ = self.inner.warm(&inverted, &|f| block_on_reads(f));
+        }
+        self.inner.scorer(reader, boost)
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        self.inner.explain(reader, doc)
+    }
+}
+
+/// [`FuzzyTermQuery`] with its walk warmed ([`WarmedAutomatonWeight`]).
+#[derive(Clone, Debug)]
+pub struct WarmedFuzzyQuery {
+    field: Field,
+    query: FuzzyTermQuery,
+}
+
+impl WarmedFuzzyQuery {
+    /// `query`, whose term is on `field`.
+    pub fn new(field: Field, query: FuzzyTermQuery) -> Self {
+        Self { field, query }
+    }
+}
+
+impl Query for WarmedFuzzyQuery {
+    fn weight(&self, _scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(WarmedAutomatonWeight::new(self.field, self.query.specialized_weight()?)))
+    }
+}
+
 /// Fetch the stored documents of a page of hits at once, from an archive read
 /// by range: read one after another, each document's block waited for its own
 /// GET. Errors are left for the reads that build the hits to report.
@@ -258,6 +319,100 @@ mod tests {
             } else {
                 assert_eq!(warmed, opened, "{label}: a count of one term fetched postings");
             }
+        }
+    }
+
+    /// Fuzzy queries and wildcards over an archive read by range fetch what
+    /// they read before walking: the walk then waits for no GET of its own.
+    /// Tantivy's walk waited for each dictionary block and posting list in
+    /// turn (the unwarmed fuzzy query here, the measure's control).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automaton_walks_wait_for_no_read_once_warmed() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 100_000, |o| {
+            let a = (o as u64).wrapping_mul(2_654_435_761) % 100_000_000;
+            json!({ "Body": format!("w{a:08} v{:08} common", (a * 7) % 100_000_000) })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+
+        let cases = [
+            (json!({"fuzzy":{"Body":{"value":"w00123456","fuzziness":2}}}), 0),
+            // Its pattern lists (no fixed start) are a read each, of the whole list.
+            (json!({"wildcard":{"Body":"*1234*"}}), 1),
+            (json!({"wildcard":{"Body":"w0012*"}}), 0),
+            (json!({"regexp":{"Body":"v00[0-4].*"}}), 0),
+        ];
+        // Answers from the local archive first (a node reads an archive one
+        // way only: same segment ids).
+        let counts: Vec<usize> = cases
+            .iter()
+            .map(|(c, _)| {
+                let dsl: crate::api::QueryDsl = serde_json::from_value(c.clone()).unwrap();
+                let q = crate::handlers::build_tantivy_query(&dsl, &local.index().schema(), Some(local.index())).unwrap();
+                local.searcher().search(&*q, &tantivy::collector::Count).unwrap()
+            })
+            .collect();
+        drop(local);
+        let run = |q: Option<serde_json::Value>, cache_bytes: u64| {
+            let store = store.clone();
+            async move {
+                let files = remote_archive::open(store, "a.tar", Arc::new(RangeCache::new(cache_bytes))).await.unwrap().expect("a hotcache");
+                tokio::task::spawn_blocking(move || {
+                    let reader = TantivySegmentReader::open_remote(&files).unwrap();
+                    let index = reader.index();
+                    let searcher = reader.searcher();
+                    let query: Box<dyn Query> = match q {
+                        Some(c) => {
+                            let dsl: crate::api::QueryDsl = serde_json::from_value(c).unwrap();
+                            crate::handlers::build_tantivy_query(&dsl, &index.schema(), Some(index)).unwrap()
+                        }
+                        None => {
+                            let json = index.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+                            let mut term = Term::from_field_json_path(json, "Body", true);
+                            term.append_type_and_str("w00123456");
+                            Box::new(FuzzyTermQuery::new(term, 2, true))
+                        }
+                    };
+                    // Opening the field (its dictionary's index) is not the walk.
+                    for segment in searcher.segment_readers() {
+                        let json = index.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+                        segment.inverted_index(json).unwrap();
+                    }
+                    let before = remote_archive::reads_waited_on_this_thread();
+                    let count = searcher.search(&*query, &tantivy::collector::Count).unwrap();
+                    (count, remote_archive::reads_waited_on_this_thread() - before, searcher.segment_readers().len() as u64)
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let (control_count, control, _) = run(None, 1 << 30).await;
+        assert_eq!(control_count, counts[0]);
+        assert!(control >= 4, "the unwarmed walk waited for {control} reads: too few to tell");
+        for ((case, expected), want) in cases.iter().zip(&counts) {
+            let (count, waited, segments) = run(Some(case.clone()), 1 << 30).await;
+            assert!(*want > 0, "{case}: nothing to find");
+            assert_eq!(count, *want, "{case}: remote answers as local");
+            assert_eq!(waited, expected * segments, "{case}: the walk waited for {waited} reads over {segments} segments (unwarmed fuzzy: {control})");
+        }
+        // A cache too small to keep what the warm-up fetched: the walk reads
+        // again what was evicted, synchronously (from inside the warm-up's
+        // executor, it panicked), and answers the same.
+        for ((case, _), want) in cases.iter().zip(&counts) {
+            let (count, _, _) = run(Some(case.clone()), 2 * 64 * 1024).await;
+            assert_eq!(count, *want, "{case}: with a small cache");
         }
     }
 

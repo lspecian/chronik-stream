@@ -293,6 +293,12 @@ fn warm(dir: &RecordingDirectory) -> tantivy::Result<()> {
     let reader: tantivy::IndexReader = index.reader_builder().reload_policy(tantivy::ReloadPolicy::Manual).try_into()?;
     let searcher = reader.searcher();
     for segment in searcher.segment_readers() {
+        // Chronik's own files of the segment (pattern lists, column bounds):
+        // opening one reads its footer, a wait per file per query otherwise.
+        for extension in crate::segment_files::EXTENSIONS {
+            let name = crate::segment_files::file_name(segment.segment_id(), extension);
+            let _ = index.directory().open_read(Path::new(&name));
+        }
         for (field, entry) in index.schema().fields() {
             if entry.is_indexed() {
                 segment.inverted_index(field)?;
@@ -482,6 +488,27 @@ where
         _ => join(),
     };
     out.map_err(|e| io::Error::other(format!("range read task: {e}")))
+}
+
+thread_local! {
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Synchronous reads of remote archives that fetched (waited for a GET) on
+/// this thread: what warm-ups exist to avoid.
+pub fn reads_waited_on_this_thread() -> u64 {
+    WAITED.with(|n| n.get())
+}
+
+/// Wait here for `f`, async reads of remote archives (warm-ups run from
+/// synchronous search code). Not from inside another executor: a synchronous
+/// read in `f` would nest one.
+pub fn block_on_reads<F: std::future::Future>(f: F) -> F::Output {
+    let run = || futures::executor::block_on(f);
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
+        _ => run(),
+    }
 }
 
 /// Blocks of remote archives read recently, within a byte budget
@@ -745,6 +772,7 @@ impl RemoteArchive {
     fn read(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
         let mut plan = self.plan(range);
         if !plan.requests.is_empty() {
+            WAITED.with(|n| n.set(n.get() + 1));
             let fetched = wait(self.fetch(std::mem::take(&mut plan.requests)))?;
             self.fill(&mut plan, fetched)?;
         }

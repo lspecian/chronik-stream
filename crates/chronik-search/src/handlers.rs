@@ -2794,7 +2794,8 @@ fn fuzzy_query(
             }
             None => Term::from_field_text(field, &token),
         };
-        clauses.push((Occur::Must, Box::new(tantivy::query::FuzzyTermQuery::new(term, distance, transpositions))));
+        let fuzzy = tantivy::query::FuzzyTermQuery::new(term, distance, transpositions);
+        clauses.push((Occur::Must, Box::new(crate::warmup::WarmedFuzzyQuery::new(field, fuzzy))));
     }
     Ok(match clauses.len() {
         0 => Box::new(tantivy::query::EmptyQuery),
