@@ -486,7 +486,8 @@ where
 
 /// Blocks of remote archives read recently, within a byte budget
 /// (`CHRONIK_SEARCH_REMOTE_CACHE_BYTES`, default 1GB; 0 keeps none). Least
-/// recently used go first.
+/// recently used go first, except blocks a warm-up has pinned for the query
+/// it warmed ([`RangeCache::reserve`]).
 pub struct RangeCache {
     budget: u64,
     state: Mutex<CacheState>,
@@ -495,6 +496,9 @@ pub struct RangeCache {
     /// often has several documents in one block. The sender, held by the
     /// fetching read ([`Claim`]), closes when its fetch ends either way.
     pending: Mutex<HashMap<(u64, u64), tokio::sync::watch::Receiver<()>>>,
+    /// Blocks warm-ups may hold pinned at once, three quarters of the budget.
+    pin_permits: Arc<tokio::sync::Semaphore>,
+    pin_limit: usize,
 }
 
 #[derive(Default)]
@@ -502,11 +506,57 @@ struct CacheState {
     blocks: HashMap<(u64, u64), (bytes::Bytes, u64)>,
     bytes: u64,
     clock: u64,
+    /// Pinned blocks and how many [`Pins`] hold each; eviction skips them.
+    /// A block may be pinned before it is fetched.
+    pinned: HashMap<(u64, u64), u32>,
 }
 
 impl RangeCache {
     pub fn new(budget: u64) -> Self {
-        Self { budget, state: Mutex::default(), pending: Mutex::default() }
+        let pin_limit = (budget / BLOCK / 4 * 3) as usize;
+        Self {
+            budget,
+            state: Mutex::default(),
+            pending: Mutex::default(),
+            pin_permits: Arc::new(tokio::sync::Semaphore::new(pin_limit)),
+            pin_limit,
+        }
+    }
+
+    /// Room to pin what a warm-up of `bytes` in `ranges` reads, waiting while
+    /// other warmed queries hold it: run the warm-up under [`Pins::scope`] and
+    /// keep the pins until the query it warmed is done. Warm-ups of archives
+    /// searched at once evicted each other's blocks before their queries read
+    /// them (16 archives of 62M records, a date histogram: 9,252 GETs and a
+    /// timeout instead of 268 GETs and 1.3 s). `None`, warming unpinned, when
+    /// it is larger than the pin budget.
+    pub async fn reserve(&self, bytes: u64, ranges: usize) -> Option<Arc<Pins>> {
+        // A range not starting on a block boundary covers one more.
+        let blocks = usize::try_from(bytes.div_ceil(BLOCK)).ok()?.checked_add(ranges)?;
+        if blocks == 0 || blocks > self.pin_limit {
+            return None;
+        }
+        let permit = self.pin_permits.clone().acquire_many_owned(u32::try_from(blocks).ok()?).await.ok()?;
+        Some(Arc::new(Pins { keys: Mutex::default(), _permit: permit }))
+    }
+
+    fn pin(&self, keys: impl Iterator<Item = (u64, u64)>) {
+        let mut s = self.state.lock().unwrap();
+        for key in keys {
+            *s.pinned.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn unpin(&self, keys: &[(u64, u64)]) {
+        let mut s = self.state.lock().unwrap();
+        for key in keys {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = s.pinned.entry(*key) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                }
+            }
+        }
     }
 
     /// The node's cache, sized from `CHRONIK_SEARCH_REMOTE_CACHE_BYTES`.
@@ -553,6 +603,9 @@ impl RangeCache {
             for (k, _) in by_age {
                 if s.bytes <= target {
                     break;
+                }
+                if s.pinned.contains_key(&k) {
+                    continue;
                 }
                 if let Some((b, _)) = s.blocks.remove(&k) {
                     s.bytes -= b.len() as u64;
@@ -612,6 +665,48 @@ impl Drop for Claim {
     }
 }
 
+tokio::task_local! {
+    static PINS: Arc<Pins>;
+}
+
+/// Blocks a warm-up read, pinned in their caches until dropped, with the room
+/// reserved for them ([`RangeCache::reserve`]).
+pub struct Pins {
+    keys: Mutex<Vec<(Arc<RangeCache>, Vec<(u64, u64)>)>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Pins {
+    /// Run `fut`, pinning every block an async read of a remote archive
+    /// (`FileHandle::read_bytes_async`) covers in it, cached or fetched.
+    pub async fn scope<F: std::future::Future>(pins: Option<Arc<Pins>>, fut: F) -> F::Output {
+        match pins {
+            Some(pins) => PINS.scope(pins, fut).await,
+            None => fut.await,
+        }
+    }
+
+    /// Pin `keys` in `cache` for the scope's [`Pins`], if any.
+    fn add(cache: &Arc<RangeCache>, keys: Vec<(u64, u64)>) {
+        let _ = PINS.try_with(|pins| {
+            cache.pin(keys.iter().copied());
+            let mut held = pins.keys.lock().unwrap();
+            match held.iter_mut().find(|(c, _)| Arc::ptr_eq(c, cache)) {
+                Some((_, k)) => k.extend(keys),
+                None => held.push((cache.clone(), keys)),
+            }
+        });
+    }
+}
+
+impl Drop for Pins {
+    fn drop(&mut self) {
+        for (cache, keys) in self.keys.get_mut().unwrap().drain(..) {
+            cache.unpin(&keys);
+        }
+    }
+}
+
 /// An archive on a remote store, read by range.
 pub struct RemoteArchive {
     store: Arc<dyn crate::object_store::ObjectStore>,
@@ -663,6 +758,12 @@ impl RemoteArchive {
     /// A block another async read is fetching is not fetched twice: this one
     /// waits for that fetch and takes the block from the cache.
     async fn read_async(&self, range: Range<u64>) -> io::Result<bytes::Bytes> {
+        // Pinned before the cache is looked at, so a block found cached is
+        // not evicted before the query reads it.
+        let end = range.end.min(self.size);
+        if range.start < end {
+            Pins::add(&self.cache, (range.start / BLOCK..=(end - 1) / BLOCK).map(|b| (self.id, b)).collect());
+        }
         let mut plan = self.plan(range);
         if plan.requests.is_empty() {
             return self.assemble(plan);
@@ -948,6 +1049,10 @@ mod tests {
     use crate::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
     use crate::tantivy_segment::{TantivySegmentReader, TantivySegmentWriter};
 
+    /// Held by every test reading remotely: some assert on the node-wide read
+    /// counters, which the others would add to.
+    static TOTAL_READS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn local_store(dir: &Path) -> Arc<dyn ObjectStore> {
         let config = ObjectStoreConfig {
             backend: StorageBackend::Local { path: dir.to_string_lossy().to_string() },
@@ -1033,6 +1138,7 @@ mod tests {
     /// read by range exactly as the tar holds them, and search the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn archives_are_read_by_range_exactly_as_the_tar_holds_them() {
+        let _alone = TOTAL_READS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(&dir.path().join("store")).await;
 
@@ -1084,6 +1190,7 @@ mod tests {
     /// 451 KB read); sstable reads under 1%.
     #[test]
     fn a_term_lookup_reads_a_small_part_of_the_term_dictionary() {
+        let _alone = TOTAL_READS.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
         w.write_batch(&batch(30_000)).unwrap();
@@ -1129,6 +1236,7 @@ mod tests {
     /// Fetched bytes are counted against the kind of file they lie in.
     #[tokio::test]
     async fn fetched_bytes_are_counted_by_file_kind() {
+        let _alone = TOTAL_READS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(&dir.path().join("store")).await;
         let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
@@ -1151,6 +1259,7 @@ mod tests {
     /// few blocks of it, not the whole column.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_column_read_by_range_fetches_the_rows_read() {
+        let _alone = TOTAL_READS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(&dir.path().join("store")).await;
         let n = 400_000i64;
@@ -1186,7 +1295,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warmed_blocks_stay_cached_until_their_pins_drop() {
+        let _alone = TOTAL_READS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+        let bytes: Vec<u8> = (0..64 * BLOCK).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        store.put("a.tar", bytes::Bytes::from(bytes.clone())).await.unwrap();
+        // 16 blocks, of which 12 may be pinned.
+        let cache = Arc::new(RangeCache::new(16 * BLOCK));
+        let archive = RemoteArchive {
+            store: store.clone(),
+            key: "a.tar".into(),
+            size: bytes.len() as u64,
+            id: 7,
+            cache: cache.clone(),
+            requests: Default::default(),
+            layout: Default::default(),
+        };
+        let cached = |b: u64| cache.get((7, b)).is_some();
+
+        assert!(cache.reserve(12 * BLOCK, 1).await.is_none(), "13 blocks are more than may be pinned");
+        let pins = cache.reserve(4 * BLOCK, 1).await.expect("room for 5 blocks");
+        let warmed = Pins::scope(Some(pins.clone()), archive.read_async(100..4 * BLOCK)).await.unwrap();
+        assert_eq!(&warmed[..], &bytes[100..4 * BLOCK as usize]);
+
+        // Other reads, three times the cache, unpinned.
+        for b in (10..58).step_by(4) {
+            archive.read_async(b * BLOCK..(b + 4) * BLOCK).await.unwrap();
+        }
+        assert!((0..4).all(cached), "a warmed block was evicted before its query read it");
+        let requests = archive.requests.load(std::sync::atomic::Ordering::Relaxed);
+        archive.read_async(100..4 * BLOCK).await.unwrap();
+        assert_eq!(archive.requests.load(std::sync::atomic::Ordering::Relaxed), requests, "a warmed block was fetched again");
+
+        // A warm-up waits for room while others hold it.
+        let waiting = cache.reserve(8 * BLOCK, 1);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut waiting).await.is_err(), "9 blocks with 5 pinned");
+        drop(pins);
+        assert!(waiting.await.is_some());
+
+        // Unpinned, they are evicted like any other.
+        for b in (10..58).step_by(4) {
+            archive.read_async(b * BLOCK..(b + 4) * BLOCK).await.unwrap();
+        }
+        assert!(!(0..4).any(cached), "unpinned blocks stayed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_reads_of_a_block_fetch_it_once() {
+        let _alone = TOTAL_READS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(&dir.path().join("store")).await;
         let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
@@ -1224,6 +1382,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_archive_without_a_hotcache_is_not_opened_by_range() {
+        let _alone = TOTAL_READS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         // A plain tar as written before hotcaches: no trailer.

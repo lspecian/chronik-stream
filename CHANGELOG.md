@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Warm-ups of remote archives no longer evict each other.** A count or
+  aggregation over archives on a remote store fetches each archive's
+  columns and postings into the block cache before its query runs there.
+  Archives searched at once evicted each other's blocks before their
+  queries read them, so each query fetched them again, one GET at a time.
+  This happened once archives were large: on 1B records merged into 16
+  archives, a date histogram made 9,252 GETs and hit the 10 s timeout. A
+  warm-up now looks up the size of what it will fetch, reserves that much
+  of the cache (three quarters of `CHRONIK_SEARCH_REMOTE_CACHE_BYTES` for
+  all warm-ups; it waits while others hold it), and keeps the blocks until
+  its query is done. The same histogram now takes 277 GETs and 1.6 s.
+
 - **`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` and `_TIER_BASE_BYTES` take sizes
   (`8GB`, `16MB`).** They were read as plain byte counts, and a value with a
   unit was ignored without a warning: merges ran at the 1 GB default. They

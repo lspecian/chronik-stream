@@ -941,11 +941,13 @@ async fn search_cold_segments(
                 // A page sorted by a number reads a few blocks of each match
                 // list; fetching them whole (300 MB for a common word) cost more.
                 let by_block = sort.as_deref().is_some_and(|s| crate::sort::reads_by_block(s, &searcher));
-                if reader.is_remote() && !by_block {
-                    if let Some(query) = index_query(&seg.topic, reader.index(), &request) {
-                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits);
-                    }
-                }
+                // Held until this archive's search is done.
+                let _warmed = (reader.is_remote() && !by_block)
+                    .then(|| index_query(&seg.topic, reader.index(), &request))
+                    .flatten()
+                    .map(|query| {
+                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits)
+                    });
                 if two_phase {
                     let Some(query) = index_query(&seg.topic, reader.index(), &request) else {
                         return Ok(Some(Found::Hits(Vec::new())));
@@ -1214,7 +1216,7 @@ async fn count_and_aggregate(
                         };
                         let aggs = aggs.map(|a| a.for_schema(&schema)).transpose()?;
                         let searcher = reader.searcher();
-                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Count(aggs.as_ref()));
+                        let _warmed = crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Count(aggs.as_ref()));
                         collect(&searcher, &*query, aggs)
                     })
                     .await

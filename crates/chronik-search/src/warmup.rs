@@ -17,9 +17,12 @@
 
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, StreamExt};
+use std::sync::Arc;
+use tantivy::HasLen;
 use tantivy::query::Query;
 use tantivy::{Searcher, Term};
 
+use chronik_storage::remote_archive::{Pins, RangeCache};
 use chronik_storage::tantivy_segment::TantivySegmentReader;
 
 use crate::api::QueryDsl;
@@ -45,6 +48,13 @@ pub enum Purpose<'a> {
     Count(Option<&'a tantivy::aggregation::agg_req::Aggregations>),
 }
 
+/// What a warm-up fetched, pinned in the block cache until dropped: hold it
+/// until the query it warmed is done. Unpinned, the warm-ups of archives
+/// searched at once evicted each other's blocks before their queries read
+/// them, and each query then fetched them again one GET at a time.
+#[must_use = "the warmed blocks may be evicted once this is dropped"]
+pub struct Warmed(#[allow(dead_code)] Option<Arc<Pins>>);
+
 /// The request's query for one archive, warmed: [`warm`] with the columns it
 /// will read for `purpose` (`handlers::query_columns`, the aggregations').
 pub fn warm_request(
@@ -53,9 +63,9 @@ pub fn warm_request(
     query: &dyn Query,
     dsl: Option<&QueryDsl>,
     purpose: Purpose<'_>,
-) {
+) -> Warmed {
     if !reader.is_remote() {
-        return;
+        return Warmed(None);
     }
     let schema = reader.index().schema();
     let mut columns = Vec::new();
@@ -68,7 +78,7 @@ pub fn warm_request(
         }
     }
     let postings = !matches!(purpose, Purpose::Count(None));
-    warm(reader, searcher, query, &columns, postings);
+    warm(reader, searcher, query, &columns, postings)
 }
 
 /// Fetch what `query` will read from `reader`, if it is read by range: its
@@ -78,15 +88,19 @@ pub fn warm_request(
 /// fetched (a count answers it from the dictionary; with a column, a filter
 /// or keyword check visits every match). Called on a blocking thread, before the
 /// query runs there; errors are left for the query's own reads to report.
+///
+/// The sizes are looked up first (the terms' dictionary entries, the columns'
+/// lengths) and room to pin that much is reserved in the block cache, waiting
+/// while other warmed queries hold it ([`RangeCache::reserve`]).
 pub fn warm(
     reader: &TantivySegmentReader,
     searcher: &Searcher,
     query: &dyn Query,
     columns: &[String],
     single_term_postings: bool,
-) {
+) -> Warmed {
     if !reader.is_remote() {
-        return;
+        return Warmed(None);
     }
     let mut terms: Vec<(Term, bool)> = Vec::new();
     query.query_terms(&mut |term, positions| match terms.iter_mut().find(|(t, _)| t == term) {
@@ -97,35 +111,71 @@ pub fn warm(
         terms.clear();
     }
     if terms.is_empty() && columns.is_empty() {
-        return;
+        return Warmed(None);
     }
-    let mut reads: Vec<BoxFuture<'_, ()>> = Vec::new();
+    // Opening a field's inverted index reads its dictionary's index, held by
+    // the archive's hotcache, or synchronously (a read waiting on its own
+    // executor), so it is done here, not inside the one below.
+    let mut postings = Vec::new();
     for segment in searcher.segment_readers() {
         for (term, positions) in &terms {
-            // Opening a field's inverted index reads its dictionary's index,
-            // held by the archive's hotcache.
-            let Ok(inverted) = segment.inverted_index(term.field()) else { continue };
-            let positions = *positions;
-            reads.push(
-                async move {
-                    let _ = inverted.warm_postings(term, positions).await;
-                }
-                .boxed(),
-            );
-        }
-        for name in columns {
-            reads.push(
-                async move {
-                    let Ok(handles) = segment.fast_fields().list_dynamic_column_handles(name).await else { return };
-                    for handle in handles {
-                        let _ = handle.file_slice().read_bytes_async().await;
-                    }
-                }
-                .boxed(),
-            );
+            if let Ok(inverted) = segment.inverted_index(term.field()) {
+                postings.push((inverted, term, *positions));
+            }
         }
     }
-    futures::executor::block_on(stream::iter(reads).buffer_unordered(CONCURRENCY).for_each(|_| async {}));
+    futures::executor::block_on(async {
+        let mut handles = Vec::new();
+        for segment in searcher.segment_readers() {
+            for name in columns {
+                if let Ok(found) = segment.fast_fields().list_dynamic_column_handles(name).await {
+                    handles.extend(found);
+                }
+            }
+        }
+        let infos: Vec<_> = stream::iter(postings.iter().map(|(inverted, term, _)| inverted.terms().get_async(term.serialized_value_bytes())))
+            .buffered(CONCURRENCY)
+            .collect()
+            .await;
+        let (mut bytes, mut ranges) = (0u64, 0usize);
+        for ((_, _, positions), info) in postings.iter().zip(&infos) {
+            if let Ok(Some(info)) = info {
+                bytes += info.postings_range.len() as u64;
+                ranges += 1;
+                if *positions {
+                    bytes += info.positions_range.len() as u64;
+                    ranges += 1;
+                }
+            }
+        }
+        for handle in &handles {
+            bytes += handle.file_slice().len() as u64;
+            ranges += 1;
+        }
+        let pins = RangeCache::shared().reserve(bytes, ranges).await;
+        let mut reads: Vec<BoxFuture<'_, ()>> = Vec::new();
+        for ((inverted, term, positions), info) in postings.iter().zip(&infos) {
+            if matches!(info, Ok(None)) {
+                continue;
+            }
+            reads.push(
+                async move {
+                    let _ = inverted.warm_postings(term, *positions).await;
+                }
+                .boxed(),
+            );
+        }
+        for handle in &handles {
+            reads.push(
+                async move {
+                    let _ = handle.file_slice().read_bytes_async().await;
+                }
+                .boxed(),
+            );
+        }
+        Pins::scope(pins.clone(), stream::iter(reads).buffer_unordered(CONCURRENCY).for_each(|_| async {})).await;
+        Warmed(pins)
+    })
 }
 
 /// Fetch the stored documents of a page of hits at once, from an archive read
@@ -194,7 +244,7 @@ mod tests {
                 let aggs = aggs.map(|a| a.for_schema(&schema).unwrap());
                 let searcher = reader.searcher();
                 let opened = cache.stats().0;
-                warm_request(&reader, &searcher, &*query, Some(&dsl), Purpose::Count(aggs.as_ref()));
+                let _warmed = warm_request(&reader, &searcher, &*query, Some(&dsl), Purpose::Count(aggs.as_ref()));
                 let warmed = cache.stats().0;
                 let part = crate::topic_aggs::collect(&searcher, &*query, aggs).unwrap();
                 (opened, warmed, cache.stats().0, part.count)
@@ -295,7 +345,7 @@ mod tests {
                     let searcher = reader.searcher();
                     let opened = cache.stats().0;
                     let purpose = if count { Purpose::Count(None) } else { Purpose::Hits };
-                    warm_request(&reader, &searcher, &*query, Some(&dsl), purpose);
+                    let _warmed = warm_request(&reader, &searcher, &*query, Some(&dsl), purpose);
                     cache.stats().0 - opened
                 })
                 .await
