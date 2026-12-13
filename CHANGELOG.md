@@ -231,6 +231,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     written up to v2.22.x hold `CKB1`, which is not read (their ranges and
     sorts take the slow path): rebuild them with `POST /admin/reindex {"force": true}`.
 
+- **A count's time window over a whole archive fetches no column.** Before
+  a count runs on a remote archive, the columns its filters read are fetched
+  ahead; a range the archive's bounds decide (every record inside it, or
+  none) never reads its column, and it was fetched whole all the same: a
+  6-hour window over 1B records fetched the `Timestamp` column of all 16
+  archives, 1.6 GB per count. It is now left out; the words' postings are
+  still fetched. Cold on SeaweedFS, same answers: Q30 0.91 → 0.17 s (1.78 GB
+  → 140 MB), Q32 0.91 → 0.25 s, Q31 1.69 → 0.76 s; 83-query geomean 780 →
+  751 ms.
+
 - **Columns of archives on a remote store are read by row, not whole.**
   Tantivy read a fast-field column in full when it opened it: a ranked
   search over 1B records on S3 fetched every segment's timestamp and offset

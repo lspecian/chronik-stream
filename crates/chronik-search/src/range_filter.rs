@@ -95,12 +95,26 @@ impl BoundedRange {
     fn bounded_weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<BoundedWeight> {
         Ok(BoundedWeight {
             inner: self.inner.weight(enable_scoring)?,
-            column: self.column.clone(),
-            lower: self.lower,
-            upper: self.upper,
+            window: Window { column: self.column.clone(), lower: self.lower, upper: self.upper },
             directory: enable_scoring.searcher().map(|s| s.index().directory().clone()),
         })
     }
+}
+
+/// Whether the bounds of every segment of `searcher` decide `range` (it
+/// matches every document there, or none): the query then never reads its
+/// column, so a warm-up need not fetch it. A time window over a whole archive
+/// is decided so, and its `Timestamp` column was still fetched whole for every
+/// count (100 MB per archive of 62M records).
+pub(crate) fn decided_everywhere(range: &crate::api::RangeQueryDsl, searcher: &tantivy::Searcher) -> bool {
+    let schema = searcher.schema();
+    let mut fields = range.field_range.iter();
+    let (Some((field, clause)), None) = (fields.next(), fields.next()) else { return false };
+    let Some(column) = crate::handlers::json_path_column(schema, field) else { return false };
+    let Some((lower, upper)) = numeric_bounds(clause) else { return false };
+    let window = Window { column, lower, upper };
+    let directory = searcher.index().directory();
+    searcher.segment_readers().iter().all(|segment| window.decide(directory, segment) != Decision::Run)
 }
 
 impl Query for BoundedRange {
@@ -123,13 +137,27 @@ enum Decision {
 
 struct BoundedWeight {
     inner: Box<dyn Weight>,
-    column: String,
-    lower: Bound<f64>,
-    upper: Bound<f64>,
+    window: Window,
     directory: Option<ManagedDirectory>,
 }
 
 impl BoundedWeight {
+    fn decide(&self, reader: &SegmentReader) -> Decision {
+        match &self.directory {
+            Some(directory) => self.window.decide(directory, reader),
+            None => Decision::Run,
+        }
+    }
+}
+
+/// The range: JSON number path `column`, between `lower` and `upper`.
+struct Window {
+    column: String,
+    lower: Bound<f64>,
+    upper: Bound<f64>,
+}
+
+impl Window {
     fn above_lower(&self, v: f64) -> bool {
         match self.lower {
             Bound::Included(b) => v >= b,
@@ -146,8 +174,7 @@ impl BoundedWeight {
         }
     }
 
-    fn decide(&self, reader: &SegmentReader) -> Decision {
-        let Some(directory) = &self.directory else { return Decision::Run };
+    fn decide(&self, directory: &ManagedDirectory, reader: &SegmentReader) -> Decision {
         // The column dictionary only (held by an archive's hotcache).
         let Ok(handles) = reader.fast_fields().dynamic_column_handles(&self.column) else { return Decision::Run };
         if handles.is_empty() {

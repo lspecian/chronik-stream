@@ -1342,6 +1342,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(&dir.path().join("store")).await;
         let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        // One segment, so its bounds file is the one the test sizes.
+        w.set_single_segment(true);
         w.write_batch(&batch(700_000)).unwrap();
         let (tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
         store.put("k.tar", bytes::Bytes::from(std::fs::read(&tar).unwrap())).await.unwrap();

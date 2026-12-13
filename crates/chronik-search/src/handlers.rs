@@ -2155,9 +2155,14 @@ fn resolve_target(
 
 /// The columns (fast fields) a query reads besides postings, as Tantivy names
 /// them (`_json.level`, `_ts`): an exact `x.keyword` term's raw column and a
-/// range's. A count's warm-up fetches them ahead on archives read by range
-/// (`crate::warmup`).
-pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema) -> Vec<String> {
+/// range's, but not that of a range `decided` says is never read (its
+/// archive's bounds decide it). A count's warm-up fetches them ahead on
+/// archives read by range (`crate::warmup`).
+pub(crate) fn query_columns(
+    dsl: &QueryDsl,
+    schema: &tantivy::schema::Schema,
+    decided: &dyn Fn(&crate::api::RangeQueryDsl) -> bool,
+) -> Vec<String> {
     fn column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
         match resolve_target(schema, field_name).ok()? {
             FieldTarget::Schema(f) => {
@@ -2170,24 +2175,30 @@ pub(crate) fn query_columns(dsl: &QueryDsl, schema: &tantivy::schema::Schema) ->
             FieldTarget::LegacyFullText(_) => None,
         }
     }
-    fn visit(q: &QueryDsl, schema: &tantivy::schema::Schema, out: &mut Vec<String>) {
+    fn visit(
+        q: &QueryDsl,
+        schema: &tantivy::schema::Schema,
+        decided: &dyn Fn(&crate::api::RangeQueryDsl) -> bool,
+        out: &mut Vec<String>,
+    ) {
         match q {
             QueryDsl::Term(t) => {
                 out.extend(t.field_value.keys().filter_map(|k| k.strip_suffix(".keyword")).filter_map(|b| column(schema, b)))
             }
+            QueryDsl::Range(r) if decided(r) => {}
             QueryDsl::Range(r) => out.extend(
                 r.field_range.keys().filter_map(|k| column(schema, k.strip_suffix(".keyword").unwrap_or(k))),
             ),
             QueryDsl::Bool(b) => {
                 for q in b.must.iter().chain(&b.should).chain(&b.must_not).chain(&b.filter) {
-                    visit(q, schema, out);
+                    visit(q, schema, decided, out);
                 }
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
-    visit(dsl, schema, &mut out);
+    visit(dsl, schema, decided, &mut out);
     out.sort();
     out.dedup();
     out

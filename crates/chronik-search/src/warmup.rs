@@ -72,15 +72,22 @@ pub fn warm_request(
     }
     let schema = reader.index().schema();
     let mut columns = Vec::new();
+    // A count with a filter visits its terms' postings even when the archive's
+    // bounds decide the filter (its column is then never read): only a bare
+    // term is counted from the dictionary.
+    let mut filtered = false;
     if let Purpose::Count(aggs) = purpose {
-        columns = dsl.map(|d| crate::handlers::query_columns(d, &schema)).unwrap_or_default();
+        if let Some(d) = dsl {
+            filtered = !crate::handlers::query_columns(d, &schema, &|_| false).is_empty();
+            columns = crate::handlers::query_columns(d, &schema, &|r| crate::range_filter::decided_everywhere(r, searcher));
+        }
         if let Some(aggs) = aggs {
             columns.extend(tantivy::aggregation::agg_req::get_fast_field_names(aggs));
             columns.sort();
             columns.dedup();
         }
     }
-    let postings = !matches!(purpose, Purpose::Count(None));
+    let postings = !matches!(purpose, Purpose::Count(None)) || filtered;
     warm(reader, searcher, query, &columns, postings)
 }
 
@@ -589,5 +596,69 @@ mod tests {
         }
         assert_eq!(fetched[1], fetched[0], "a page of hits fetched its filters' columns");
         assert!(fetched[3] > fetched[2], "a count did not fetch its filters' columns ({fetched:?})");
+    }
+
+    /// A count whose range the archive's bounds decide (every document inside
+    /// it, or none) fetches its words' postings and not the range's column,
+    /// which the query never reads; and the query then reads nothing more. A
+    /// time window over a whole archive fetched its `Timestamp` column whole
+    /// for every count: 1.6 GB over 16 archives of 1B records.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_range_the_bounds_decide_has_no_column_fetched() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 200_000, |o| {
+            json!({ "Body": format!("request {o} done"), "ms": o * 7919 % 1_000_000 })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let filtered = |range: serde_json::Value| json!({"bool":{"must":[{"match":{"Body":"request"}}],"filter":[{"range":{"ms":range}}]}});
+        let half = (0..200_000u64).filter(|o| o * 7919 % 1_000_000 >= 500_000).count() as u64;
+        let cases = [
+            ("words, a page", json!({"match":{"Body":"request"}}), false, 200_000),
+            ("every value", filtered(json!({"gte":0,"lte":999_999})), true, 200_000),
+            ("no value", filtered(json!({"gte":2_000_000})), true, 0),
+            ("some values", filtered(json!({"gte":500_000})), true, half),
+        ];
+        let mut fetched = Vec::new();
+        for (label, dsl, count, expected) in cases {
+            let cache = Arc::new(RangeCache::new(1 << 30));
+            let files = remote_archive::open(store.clone(), "a.tar", cache.clone()).await.unwrap().expect("a hotcache");
+            let dsl: crate::api::QueryDsl = serde_json::from_value(dsl).unwrap();
+            let (warmed, after, matches) = tokio::task::spawn_blocking(move || {
+                let reader = TantivySegmentReader::open_remote(&files).unwrap();
+                let query = crate::handlers::build_tantivy_query(&dsl, &reader.index().schema(), Some(reader.index())).unwrap();
+                let searcher = reader.searcher();
+                let opened = cache.stats().0;
+                let purpose = if count { Purpose::Count(None) } else { Purpose::Hits };
+                let _warmed = warm_request(&reader, &searcher, &*query, Some(&dsl), purpose);
+                let warmed = cache.stats().0;
+                let matches = crate::topic_aggs::collect(&searcher, &*query, None).unwrap().count;
+                (warmed - opened, cache.stats().0 - warmed, matches)
+            })
+            .await
+            .unwrap();
+            assert_eq!(matches, expected, "{label}");
+            if count {
+                assert_eq!(after, 0, "{label}: the count fetched blocks the warm-up did not");
+            }
+            fetched.push(warmed);
+        }
+        // Deciding reads the bounds and the column's first byte (a few
+        // blocks); fetching the column reads all of its blocks.
+        let column = fetched[3] - fetched[0];
+        assert!(column > 8, "some values: the range's column was not fetched ({fetched:?})");
+        for (i, label) in [(1, "every value"), (2, "no value")] {
+            assert!(fetched[i] - fetched[0] < column / 2, "{label}: the range's column was fetched ({fetched:?})");
+        }
     }
 }
