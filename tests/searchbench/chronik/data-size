@@ -1,5 +1,38 @@
 #!/usr/bin/env bash
-# Bytes on disk: WAL, raw segments, search archives and metadata.
+# Bytes on disk: WAL, raw segments, search archives and metadata. On an S3
+# store (OBJECT_STORE_BACKEND=s3) the raw segments and archives are in the
+# bucket, so the objects under S3_PREFIX are counted too.
 set -euo pipefail
 cd "$(dirname "$0")"; . ./env.sh
-du -sb "$CHRONIK_DATA_DIR" | cut -f1
+local_bytes=$(du -sb "$CHRONIK_DATA_DIR" | cut -f1)
+[[ "${OBJECT_STORE_BACKEND:-}" == s3 ]] || { echo "$local_bytes"; exit 0; }
+
+region=${S3_REGION:-us-east-1}
+if [[ -n "${S3_ACCESS_KEY:-}" ]]; then
+    ak=$S3_ACCESS_KEY sk=$S3_SECRET_KEY token=
+else
+    # The instance role's credentials (IMDSv2).
+    imds=http://169.254.169.254/latest
+    t=$(curl -sf -X PUT "$imds/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+    role=$(curl -sf -H "X-aws-ec2-metadata-token: $t" "$imds/meta-data/iam/security-credentials/")
+    creds=$(curl -sf -H "X-aws-ec2-metadata-token: $t" "$imds/meta-data/iam/security-credentials/$role")
+    ak=$(jq -r .AccessKeyId <<<"$creds") sk=$(jq -r .SecretAccessKey <<<"$creds") token=$(jq -r .Token <<<"$creds")
+fi
+if [[ -n "${S3_ENDPOINT:-}" ]]; then
+    base="${S3_ENDPOINT%/}/$S3_BUCKET"
+else
+    base="https://$S3_BUCKET.s3.$region.amazonaws.com"
+fi
+prefix=$(jq -rn --arg p "${S3_PREFIX:+${S3_PREFIX%/}/}" '$p|@uri')
+
+total=0 next=
+while :; do
+    url="$base/?list-type=2&prefix=$prefix${next:+&continuation-token=$(jq -rn --arg t "$next" '$t|@uri')}"
+    page=$(curl -sf --aws-sigv4 "aws:amz:$region:s3" --user "$ak:$sk" \
+        ${token:+-H "x-amz-security-token: $token"} "$url")
+    sizes=$(grep -o '<Size>[0-9]*</Size>' <<<"$page" | tr -dc '0-9\n' || true)
+    for s in $sizes; do total=$((total + s)); done
+    grep -q '<IsTruncated>true</IsTruncated>' <<<"$page" || break
+    next=$(grep -o '<NextContinuationToken>[^<]*' <<<"$page" | cut -d'>' -f2)
+done
+echo $((local_bytes + total))
