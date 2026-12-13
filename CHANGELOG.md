@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Objects over 5 GB upload to S3.** Every upload was a single PUT, which
+  S3 refuses above 5 GB (`EntityTooLarge`), so an archive merge whose
+  result passed it (`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` above 5 GB, or a
+  reindex of a large archive) failed and was redone on every pass: on AWS
+  with 1B records, 16 merges of ~5.9 GB each were rebuilt and refused every
+  20 minutes for 5 hours. SeaweedFS accepted them. Objects above 16 MB now go
+  up in parts of 16 MB (more for very large ones, to stay within S3's 10,000
+  parts), 4 at once. An archive file is read part by part instead of whole
+  into memory first. A failed upload is aborted, so S3 does not keep its
+  parts.
+
 - **Leading-wildcard patterns read a few blocks of an archive's term list,
   not all of it.** A pattern with no fixed start (`*tion`, `*nnec*`) is
   matched against the archive's pattern term list, which was fetched whole

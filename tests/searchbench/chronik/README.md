@@ -13,7 +13,7 @@ cargo build --release --bin chronik-server
 cargo build --release -p chronik-bench --bin searchbench-load
 
 git clone https://github.com/quickwit-oss/searchbench
-ln -s "$PWD/tests/searchbench/chronik" searchbench/chronik
+cp -r tests/searchbench/chronik searchbench/chronik   # a copy: the scripts reach ../lib from where they are
 
 # The corpus: one 1B-row part (~40 GB). Smoke scales load its first rows.
 mkdir -p /data/sb/otel_logs_1b /data/sb/otel_logs_100m

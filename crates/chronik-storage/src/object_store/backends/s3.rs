@@ -127,6 +127,98 @@ impl S3Backend {
         })
     }
 
+    /// The part size an object of `size` bytes is uploaded in, or `None`
+    /// when one PUT takes it (`multipart_threshold` and below).
+    fn part_size(&self, size: u64) -> Option<u64> {
+        part_plan(
+            size,
+            self.config.performance.multipart_threshold,
+            self.config.performance.multipart_part_size,
+        )
+    }
+
+    /// Begin a multipart upload carrying the object's options: they are
+    /// declared when the upload is created, and its parts inherit them.
+    async fn create_upload(&self, key: &str, options: &PutOptions) -> ObjectStoreResult<MultipartUpload> {
+        let full_key = self.build_key(key);
+        let mut request = self.client.create_multipart_upload().bucket(&self.bucket).key(&full_key);
+        if let Some(v) = &options.content_type {
+            request = request.content_type(v);
+        }
+        if let Some(v) = &options.content_encoding {
+            request = request.content_encoding(v);
+        }
+        if let Some(v) = &options.cache_control {
+            request = request.cache_control(v);
+        }
+        if let Some(metadata) = &options.metadata {
+            for (k, v) in metadata {
+                request = request.metadata(k, v);
+            }
+        }
+        if let Some(storage_class) = &options.storage_class {
+            request = request.storage_class(storage_class.parse().map_err(|_| {
+                ObjectStoreError::InvalidConfiguration { message: format!("Invalid storage class: {}", storage_class) }
+            })?);
+        }
+        // SSE is declared when the upload is initiated; the individual UploadPart
+        // calls inherit it. Omitting it here would silently write large objects
+        // unencrypted while small ones were encrypted.
+        if let Some((algorithm, kms_key_id)) = self.resolve_encryption(options.encryption.as_deref())? {
+            request = request.server_side_encryption(algorithm);
+            if let Some(key_id) = kms_key_id {
+                request = request.ssekms_key_id(key_id);
+            }
+        }
+        let response = request.send().await.map_err(|e| self.convert_error(e.into(), key))?;
+        let upload_id = response.upload_id.ok_or_else(|| ObjectStoreError::MultipartUploadError {
+            message: "No upload ID returned".to_string(),
+        })?;
+        debug!("Started multipart upload: {} ({})", full_key, upload_id);
+        Ok(MultipartUpload { upload_id, key: key.to_string(), backend_data: HashMap::new() })
+    }
+
+    /// Upload `size` bytes as `key` in parts of `part` bytes, `read(offset,
+    /// len)` giving each, `max_concurrent_uploads` at once. One PUT takes at
+    /// most 5 GB, and a merged archive is larger. A failed upload is aborted,
+    /// so S3 does not keep (and bill) its parts.
+    async fn put_in_parts<F, Fut>(
+        &self,
+        key: &str,
+        size: u64,
+        part: u64,
+        options: &PutOptions,
+        read: F,
+    ) -> ObjectStoreResult<()>
+    where
+        F: Fn(u64, u64) -> Fut,
+        Fut: std::future::Future<Output = ObjectStoreResult<Bytes>>,
+    {
+        use futures::{StreamExt, TryStreamExt};
+        let upload = self.create_upload(key, options).await?;
+        let concurrency = self.config.performance.max_concurrent_uploads.max(1);
+        let result = async {
+            let parts: Vec<MultipartUploadPart> = futures::stream::iter(0..size.div_ceil(part))
+                .map(|i| {
+                    let (upload, read) = (&upload, &read);
+                    async move {
+                        let offset = i * part;
+                        let data = read(offset, part.min(size - offset)).await?;
+                        self.upload_part(upload, (i + 1) as u32, data).await
+                    }
+                })
+                .buffered(concurrency)
+                .try_collect()
+                .await?;
+            self.complete_multipart_upload(&upload, parts).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.abort_multipart_upload(&upload).await;
+        }
+        result
+    }
+
     /// Build the full key including prefix
     fn build_key(&self, key: &str) -> String {
         match &self.prefix {
@@ -242,6 +334,19 @@ impl ObjectStore for S3Backend {
         data: Bytes,
         options: PutOptions,
     ) -> ObjectStoreResult<()> {
+        // A whole-object checksum (Content-MD5) belongs to a single PUT.
+        if options.checksum.is_none() {
+            if let Some(part) = self.part_size(data.len() as u64) {
+                let size = data.len() as u64;
+                return self
+                    .put_in_parts(key, size, part, &options, |offset, len| {
+                        let slice = data.slice(offset as usize..(offset + len) as usize);
+                        async move { Ok(slice) }
+                    })
+                    .await;
+            }
+        }
+
         let full_key = self.build_key(key);
 
         let mut request = self
@@ -299,6 +404,33 @@ impl ObjectStore for S3Backend {
 
         debug!("Successfully put object: {}", full_key);
         Ok(())
+    }
+
+    /// Upload the file's bytes, in parts when it is large: read part by part
+    /// rather than whole into memory (a merged archive is gigabytes).
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> ObjectStoreResult<()> {
+        let size = tokio::fs::metadata(path).await.map_err(ObjectStoreError::Io)?.len();
+        let Some(part) = self.part_size(size) else {
+            let data = tokio::fs::read(path).await.map_err(ObjectStoreError::Io)?;
+            return self.put(key, Bytes::from(data)).await;
+        };
+        self.put_in_parts(key, size, part, &PutOptions::default(), |offset, len| {
+            let path = path.to_path_buf();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut file = std::fs::File::open(&path)?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut buf = vec![0u8; len as usize];
+                    file.read_exact(&mut buf)?;
+                    Ok(Bytes::from(buf))
+                })
+                .await
+                .map_err(|e| ObjectStoreError::Other(format!("read part: {e}")))?
+                .map_err(ObjectStoreError::Io)
+            }
+        })
+        .await
     }
 
     #[instrument(skip(self))]
@@ -553,40 +685,7 @@ impl ObjectStore for S3Backend {
 
     #[instrument(skip(self))]
     async fn start_multipart_upload(&self, key: &str) -> ObjectStoreResult<MultipartUpload> {
-        let full_key = self.build_key(key);
-
-        let mut request = self
-            .client
-            .create_multipart_upload()
-            .bucket(&self.bucket)
-            .key(&full_key);
-
-        // SSE is declared when the upload is initiated; the individual UploadPart
-        // calls inherit it. Omitting it here would silently write large objects
-        // (the segment/snapshot path) unencrypted while small ones were encrypted.
-        if let Some((algorithm, kms_key_id)) = self.resolve_encryption(None)? {
-            request = request.server_side_encryption(algorithm);
-            if let Some(key_id) = kms_key_id {
-                request = request.ssekms_key_id(key_id);
-            }
-        }
-
-        let response = request
-            .send()
-            .await
-            .map_err(|e| self.convert_error(e.into(), key))?;
-
-        let upload_id = response.upload_id.ok_or_else(|| ObjectStoreError::MultipartUploadError {
-            message: "No upload ID returned".to_string(),
-        })?;
-
-        debug!("Started multipart upload: {} ({})", full_key, upload_id);
-
-        Ok(MultipartUpload {
-            upload_id,
-            key: key.to_string(),
-            backend_data: HashMap::new(),
-        })
+        self.create_upload(key, &PutOptions::default()).await
     }
 
     #[instrument(skip(self, data))]
@@ -811,5 +910,96 @@ mod tests {
         // This would be: backend.build_key(key)
         let result = format!("{}/{}", config.prefix.as_ref().unwrap(), key);
         assert_eq!(result, expected);
+    }
+}
+/// S3 takes at most 10,000 parts in an upload, each at least 5 MiB but the last.
+const MAX_PARTS: u64 = 10_000;
+const MIN_PART: u64 = 5 * 1024 * 1024;
+
+/// The part size for an object of `size` bytes, or `None` when one PUT
+/// takes it: the configured part size, grown so the parts stay within S3's
+/// count.
+fn part_plan(size: u64, threshold: u64, part: u64) -> Option<u64> {
+    (size > threshold).then(|| part.max(MIN_PART).max(size.div_ceil(MAX_PARTS)))
+}
+
+#[cfg(test)]
+mod part_plan_tests {
+    use super::*;
+
+    const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn one_put_up_to_the_threshold() {
+        assert_eq!(part_plan(16 * MB, 16 * MB, 16 * MB), None);
+        assert_eq!(part_plan(16 * MB + 1, 16 * MB, 16 * MB), Some(16 * MB));
+    }
+
+    #[test]
+    fn a_merged_archive_goes_up_in_parts() {
+        // 5.9 GB: one PUT is refused (EntityTooLarge) above 5 GB.
+        let size = 5_900_000_000;
+        let part = part_plan(size, 16 * MB, 16 * MB).unwrap();
+        assert!(size.div_ceil(part) <= MAX_PARTS);
+        assert!(part <= 5 * 1024 * MB);
+    }
+
+    #[test]
+    fn parts_grow_to_stay_within_the_count() {
+        let size = 500 * 1024 * MB;
+        let part = part_plan(size, 16 * MB, 16 * MB).unwrap();
+        assert!(part > 16 * MB);
+        assert!(size.div_ceil(part) <= MAX_PARTS);
+        assert_eq!(part_plan(20 * MB, 6 * MB, 1), Some(MIN_PART));
+    }
+}
+
+/// Against a real bucket: `CHRONIK_S3_TEST_BUCKET` (and `S3_REGION`,
+/// optionally `S3_ENDPOINT`), credentials from the environment.
+/// `cargo test -p chronik-storage --lib large_objects_go_up_in_parts -- --ignored`
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::object_store::{auth::S3Credentials, config::ConnectionConfig};
+
+    #[tokio::test]
+    #[ignore]
+    async fn large_objects_go_up_in_parts() {
+        let bucket = std::env::var("CHRONIK_S3_TEST_BUCKET").expect("CHRONIK_S3_TEST_BUCKET");
+        let endpoint = std::env::var("S3_ENDPOINT").ok();
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::S3 {
+                region: std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+                force_path_style: endpoint.is_some(),
+                endpoint,
+                use_virtual_hosted_style: false,
+                signing_region: None,
+                disable_ssl: false,
+            },
+            bucket,
+            prefix: Some(format!("multipart-test-{}", uuid::Uuid::new_v4())),
+            auth: AuthConfig::S3(S3Credentials::FromEnvironment),
+            connection: ConnectionConfig::default(),
+            performance: crate::object_store::config::PerformanceConfig::default(),
+            retry: crate::object_store::config::RetryConfig::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store = S3Backend::new(config).await.unwrap();
+        // 40 MB and a ragged last part, above the 16 MB threshold.
+        let data: Vec<u8> = (0..40 * 1024 * 1024 + 12_345u64).map(|i| (i * 31 % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.tar");
+        std::fs::write(&path, &data).unwrap();
+
+        store.put_file("file.tar", &path).await.unwrap();
+        store.put("bytes.tar", Bytes::from(data.clone())).await.unwrap();
+        for key in ["file.tar", "bytes.tar"] {
+            // A multipart object's ETag is `<md5 of the parts' md5s>-<parts>`.
+            let etag = store.head(key).await.unwrap().etag.unwrap_or_default();
+            assert!(etag.trim_matches('"').ends_with("-3"), "{key}: one PUT (etag {etag})");
+            assert_eq!(store.get(key).await.unwrap().as_ref(), &data[..], "{key}");
+            store.delete(key).await.unwrap();
+        }
     }
 }
