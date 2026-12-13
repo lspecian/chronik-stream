@@ -196,6 +196,8 @@ pub struct TantivySegmentWriter {
     /// Index a JSON-object value as one text under `value` too (the topic's
     /// `searchable.value.index`); other values always are.
     value_text_for_json: bool,
+    /// Merge the index into one Tantivy segment before packing it.
+    single_segment: bool,
     _count_guard: WriterCountGuard,
 }
 
@@ -240,6 +242,21 @@ impl TantivySegmentWriter {
     /// by its fields only.
     pub fn set_value_text_for_json(&mut self, on: bool) {
         self.value_text_for_json = on;
+    }
+
+    /// Pack the index as one Tantivy segment (merging what the indexing
+    /// threads flushed), as an archive merge leaves it. A reindex rebuilds
+    /// merged archives: left as the threads flushed it, an archive of 62M
+    /// records came out as 6 segments, and every query on it read 6 term
+    /// dictionaries, columns and posting lists (5x the GETs on a remote
+    /// store), for good, as merges only join runs of archives.
+    /// Background merges are turned off: the one merge at the end rewrites
+    /// every record once.
+    pub fn set_single_segment(&mut self, on: bool) {
+        self.single_segment = on;
+        if on {
+            self.writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        }
     }
 
     /// A writer whose index is built on disk; finish with `commit_and_serialize`.
@@ -313,7 +330,7 @@ impl TantivySegmentWriter {
             compression: CompressionType::None,
         };
 
-        Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: true, _count_guard: WriterCountGuard })
+        Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: true, single_segment: false, _count_guard: WriterCountGuard })
     }
 
     pub fn write_batch(&mut self, canonical: &CanonicalRecord) -> Result<()> {
@@ -397,6 +414,15 @@ impl TantivySegmentWriter {
 
         self.writer.commit()
             .map_err(|e| Error::Internal(format!("Failed to commit the index: {}", e)))?;
+
+        if self.single_segment {
+            let segments = self.index.searchable_segment_ids()
+                .map_err(|e| Error::Internal(format!("Failed to list the index's segments: {}", e)))?;
+            if segments.len() > 1 {
+                self.writer.merge(&segments).wait()
+                    .map_err(|e| Error::Internal(format!("Failed to merge the index into one segment: {}", e)))?;
+            }
+        }
 
         // Join Tantivy's background merge threads before anything reads the
         // directory.
@@ -1169,6 +1195,28 @@ mod tests {
         damaged[pos + len / 2] ^= 0xff;
         let err = open(&damaged).verify().unwrap_err().to_string();
         assert!(err.contains("checksum"), "{err}");
+    }
+
+    /// A single-segment build (a reindex) packs one Tantivy segment holding
+    /// every record; a default build keeps what its indexing threads flushed.
+    #[test]
+    fn a_single_segment_build_packs_one_segment() {
+        let segments = |single: bool| {
+            let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+            w.set_single_segment(single);
+            for b in 0..40 {
+                w.write_batch(&create_test_canonical_record(b * 500, 500)).unwrap();
+            }
+            let out = tempfile::tempdir().unwrap();
+            let (path, metadata) = w.commit_and_serialize(out.path()).unwrap();
+            let reader = TantivySegmentReader::open_tar(crate::tar_directory::owned(bytes::Bytes::from(std::fs::read(&path).unwrap()))).unwrap();
+            assert_eq!(reader.searcher().num_docs(), 20_000);
+            assert_eq!(metadata.record_count, 20_000);
+            reader.verify().unwrap();
+            reader.index().searchable_segment_ids().unwrap().len()
+        };
+        assert!(segments(false) > 1, "the default build should have flushed more than one segment");
+        assert_eq!(segments(true), 1);
     }
 
     #[test]

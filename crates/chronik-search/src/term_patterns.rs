@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use chronik_storage::pattern_terms::{self, PatternTerms};
+use chronik_storage::pattern_terms::{self, PatternList};
 use tantivy::directory::ManagedDirectory;
 use tantivy::index::SegmentReader;
 use tantivy::query::{AutomatonWeight, BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
@@ -319,41 +319,39 @@ impl PatternListWeight {
     /// The segment's matching documents from its list; `None` when it has no
     /// usable list.
     fn from_list(&self, reader: &SegmentReader) -> tantivy::Result<Option<BitSet>> {
-        if self.fixed_start && chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id()) {
-            return Ok(None);
-        }
-        let Some(bytes) = chronik_storage::segment_files::read(&self.directory, reader.segment_id(), pattern_terms::EXTENSION) else {
+        let remote = chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id());
+        let Some(file) = chronik_storage::segment_files::open(&self.directory, reader.segment_id(), pattern_terms::EXTENSION) else {
             return Ok(None);
         };
-        let Ok(list) = PatternTerms::parse(bytes.as_slice()) else { return Ok(None) };
+        let Ok(list) = PatternList::open(file) else { return Ok(None) };
         let inverted = reader.inverted_index(self.field)?;
         let dict = inverted.terms();
         if list.dictionary_terms != dict.num_terms() as u64 || list.max_doc != reader.max_doc() {
             return Ok(None);
         }
         let mut docs = BitSet::with_max_value(reader.max_doc());
-        let section = match list.section(&self.prefix) {
-            Ok(Some(section)) => section,
-            Ok(None) => return Ok(Some(docs)), // no string term at this path
-            Err(_) => return Ok(None),
+        let Some(section) = list.section(&self.prefix) else {
+            return Ok(Some(docs)); // no string term at this path
         };
         if section.first_ord + section.terms as u64 > list.dictionary_terms {
             return Ok(None);
         }
-        let mut matched: Vec<&[u8]> = Vec::new();
-        let scanned = section.for_each_containing(&self.needle, |_, text| {
-            if matches(&self.regex, text) {
-                matched.push(text);
-            }
-        });
-        if scanned.is_err() {
-            return Ok(None);
-        }
+        // Through the list's trigram index when the needle has an indexed
+        // trigram. Otherwise the whole section is scanned, except on an
+        // archive read by range for a pattern with a fixed start: there the
+        // section would be fetched whole and the walk reads a few dictionary
+        // blocks, so it walks.
+        let scan = !(remote && self.fixed_start);
+        let found = chronik_storage::remote_archive::block_on_reads(list.matching(section, &self.needle, scan, |text| matches(&self.regex, text)));
+        let matched = match found {
+            Ok(Some(matched)) => matched,
+            Ok(None) | Err(_) => return Ok(None),
+        };
         // Each match is looked up by its term (Tantivy's dictionary wrapper
         // does not offer lookup by ordinal), which also proves the list agrees
         // with the dictionary: a term it does not hold sends the segment back
         // to the walk.
-        if chronik_storage::tantivy_segment::is_remote_segment(reader.segment_id()) {
+        if remote {
             // Looked up and fetched at once first: one after another, each
             // lookup and posting list waited for its own GET (`*tion` matches
             // thousands of terms per archive; 16 archives of 62M records did
@@ -361,7 +359,7 @@ impl PatternListWeight {
             use futures::stream::{self, StreamExt};
             let terms: Vec<Term> = matched
                 .iter()
-                .map(|text| Term::from_field_bytes(self.field, &[&self.prefix[..], text].concat()))
+                .map(|text| Term::from_field_bytes(self.field, &[&self.prefix[..], &text[..]].concat()))
                 .collect();
             chronik_storage::remote_archive::block_on_reads(
                 stream::iter(&terms).map(|t| inverted.warm_postings(t, false)).buffer_unordered(32).for_each(|_| async {}),
@@ -370,7 +368,7 @@ impl PatternListWeight {
         let mut term = self.prefix.to_vec();
         for text in matched {
             term.truncate(self.prefix.len());
-            term.extend_from_slice(text);
+            term.extend_from_slice(&text);
             let Some(info) = dict.get(&term)? else { return Ok(None) };
             let mut postings = inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
             loop {
@@ -633,11 +631,13 @@ mod tests {
         }
     }
 
-    /// On an archive read by range a pattern with a fixed start walks the
-    /// dictionary (a few blocks) instead of fetching the whole list; one with
-    /// no fixed start still takes the list. Same answers as the local archive.
+    /// On an archive read by range a pattern with a fixed start takes the list
+    /// when its literal has indexed trigrams (a few blocks of the list), and
+    /// walks the dictionary (a few blocks) when not, instead of fetching the
+    /// whole list; one with no fixed start always takes the list. Same answers
+    /// as the local archive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn remote_archives_walk_patterns_with_a_fixed_start() {
+    async fn remote_archives_walk_fixed_start_patterns_trigrams_cannot_narrow() {
         use chronik_storage::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
         use chronik_storage::remote_archive::{self, RangeCache};
         let (dir, tars) = crate::test_archives::archive_files(1, 3000, |o| {
@@ -662,7 +662,7 @@ mod tests {
             // The same archive: its segment ids are the same, so the local
             // reader is queried before the remote one opens (a node reads an
             // archive one way only).
-            let patterns = [("c.nnection.*", false), (".*nnec.*", true)];
+            let patterns = [("c.nnection.*", true), ("c.nn.*", false), (".*nnec.*", true), (".*nn.*", true)];
             let mut answers = Vec::new();
             let mut run = |reader: &chronik_storage::TantivySegmentReader, remote: bool| {
                 for (pattern, listed_remotely) in patterns {
@@ -680,7 +680,7 @@ mod tests {
             run(&local, false);
             let remote = chronik_storage::TantivySegmentReader::open_remote(&files).unwrap();
             run(&remote, true);
-            assert_eq!(answers[..2], answers[2..], "remote answers as local");
+            assert_eq!(answers[..patterns.len()], answers[patterns.len()..], "remote answers as local");
             // Closed, its segments are no longer counted as remote.
             let ids = remote.index().searchable_segment_ids().unwrap();
             drop(remote);

@@ -349,8 +349,8 @@ mod tests {
 
         let cases = [
             (json!({"fuzzy":{"Body":{"value":"w00123456","fuzziness":2}}}), 0),
-            // Its pattern lists (no fixed start) are a read each, of the whole list.
-            (json!({"wildcard":{"Body":"*1234*"}}), 1),
+            // No fixed start: its pattern lists, read by trigram, without waiting.
+            (json!({"wildcard":{"Body":"*1234*"}}), 0),
             (json!({"wildcard":{"Body":"w0012*"}}), 0),
             (json!({"regexp":{"Body":"v00[0-4].*"}}), 0),
         ];

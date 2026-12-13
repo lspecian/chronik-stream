@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Leading-wildcard patterns read a few blocks of an archive's term list,
+  not all of it.** A pattern with no fixed start (`*tion`, `*nnec*`) is
+  matched against the archive's pattern term list, which was fetched whole
+  from a remote store for every query: 319 MB per archive at `Body` with
+  62M log records, 5 GB for 16 archives, and both queries hit the 10 s
+  timeout. The list now carries a trigram index: a literal the pattern
+  requires is looked up by its trigrams and only the candidate terms' blocks
+  are read (`nnec`: 16 candidates of 18.75M terms). Trigrams are indexed
+  rarest first until their postings reach the path's term count, which
+  leaves out the very common ones (the hex digits of identifiers); a literal
+  made of those only, or shorter than three characters, scans the list as
+  before. On 1B records (16 archives) the two queries answer in 0.52 s and
+  0.48 s cold, reading 31 MB and 63 MB, with the same counts. On a remote
+  archive a pattern with a fixed start (`c.che`) now uses the list too when
+  its literal is indexed. Archives written before this version are searched by
+  walking the term dictionary until they are reindexed (`POST
+  /admin/reindex {"force": true}`).
+
+- **A reindexed archive is one Tantivy segment.** A reindex (and the
+  automatic repair of a damaged archive, which rebuilds it the same way)
+  packed the index as its indexing threads had flushed it: a merged archive
+  of 62M records, one segment before, came back as 6. Every query on it
+  then read 6 term dictionaries, columns and posting lists; on a remote
+  store a cold count made 5 times the GETs (1B records, 83 queries cold:
+  86,588 GETs and geomean 2.10 s; one segment: 40,306 GETs, 1.02 s), and it
+  stayed that way, as merges only join runs of archives. A rebuild now
+  merges its index into one segment before packing it (with background
+  merges off, so each record is rewritten once).
+
 - **Fuzzy, wildcard and regexp queries on remote archives fetch ahead.**
   Their walk of the term dictionary read each dictionary block and posting
   list synchronously, each waiting for its own GET: a `fuzzy` query at

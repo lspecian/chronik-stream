@@ -15,7 +15,7 @@ use std::path::Path;
 
 use chronik_common::{Error, Result};
 use tantivy::directory::error::OpenReadError;
-use tantivy::directory::{Directory as _, ManagedDirectory, OwnedBytes, TerminatingWrite as _};
+use tantivy::directory::{Directory as _, FileSlice, ManagedDirectory, OwnedBytes, TerminatingWrite as _};
 use tantivy::index::SegmentId;
 use tantivy::Index;
 
@@ -70,7 +70,13 @@ fn write(directory: &ManagedDirectory, name: &str, bytes: &[u8]) -> Result<()> {
 /// A segment's file, without its footer; `None` when it has none or it
 /// cannot be read.
 pub fn read(directory: &ManagedDirectory, segment: SegmentId, extension: &str) -> Option<OwnedBytes> {
-    directory.open_read(Path::new(&file_name(segment, extension))).ok()?.read_bytes().ok()
+    open(directory, segment, extension)?.read_bytes().ok()
+}
+
+/// A segment's file, without its footer, to read by range; `None` when it
+/// has none or it cannot be opened.
+pub fn open(directory: &ManagedDirectory, segment: SegmentId, extension: &str) -> Option<FileSlice> {
+    directory.open_read(Path::new(&file_name(segment, extension))).ok()
 }
 
 /// The files of these segments that fail their checksum, by name. A segment

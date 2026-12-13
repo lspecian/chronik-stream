@@ -299,6 +299,11 @@ fn warm(dir: &RecordingDirectory) -> tantivy::Result<()> {
             let name = crate::segment_files::file_name(segment.segment_id(), extension);
             let _ = index.directory().open_read(Path::new(&name));
         }
+        // A pattern list's header and directory, which every pattern query
+        // on it reads first.
+        if let Some(file) = crate::segment_files::open(index.directory(), segment.segment_id(), crate::pattern_terms::EXTENSION) {
+            let _ = crate::pattern_terms::PatternList::open(file);
+        }
         for (field, entry) in index.schema().fields() {
             if entry.is_indexed() {
                 segment.inverted_index(field)?;
