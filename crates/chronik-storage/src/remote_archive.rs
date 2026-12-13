@@ -304,6 +304,11 @@ fn warm(dir: &RecordingDirectory) -> tantivy::Result<()> {
         if let Some(file) = crate::segment_files::open(index.directory(), segment.segment_id(), crate::pattern_terms::EXTENSION) {
             let _ = crate::pattern_terms::PatternList::open(file);
         }
+        // The bounds file's head and column directory, which every search
+        // that reads a column's bounds reads first.
+        if let Some(file) = crate::segment_files::open(index.directory(), segment.segment_id(), crate::column_bounds::EXTENSION) {
+            let _ = crate::column_bounds::ColumnBounds::open(file);
+        }
         for (field, entry) in index.schema().fields() {
             if entry.is_indexed() {
                 segment.inverted_index(field)?;
@@ -1325,6 +1330,35 @@ mod tests {
         .unwrap();
         assert!(column > 10 * BLOCK, "a column of {column} bytes");
         assert!(fetched <= 5 * BLOCK, "fetched {fetched} of a {column}-byte column");
+    }
+
+    /// The head and column directory of a segment's bounds file are in the
+    /// hotcache: opening the bounds of a remote archive fetches nothing, and
+    /// only the column read fetches. Without them every search reading bounds
+    /// waited for one more GET per archive before the one of its column.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_the_bounds_of_a_remote_archive_fetches_nothing() {
+        let _alone = TOTAL_READS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(&dir.path().join("store")).await;
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        w.write_batch(&batch(700_000)).unwrap();
+        let (tar, _) = w.commit_and_serialize(&dir.path().join("out")).unwrap();
+        store.put("k.tar", bytes::Bytes::from(std::fs::read(&tar).unwrap())).await.unwrap();
+        let files = open(store, "k.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
+        let file = files.iter().find(|(n, _)| n.ends_with(".bounds")).map(|(_, f)| f.clone()).expect("a bounds file");
+        assert!(file.len() > SMALL_FILE, "a bounds file of {} bytes is not in the hotcache whole", file.len());
+        let (opened, read) = tokio::task::spawn_blocking(move || {
+            let before = remote_read_stats().0;
+            let bounds = crate::column_bounds::ColumnBounds::open(tantivy::directory::FileSlice::new(file)).expect("bounds open");
+            let opened = remote_read_stats().0 - before;
+            assert!(bounds.get("_offset", tantivy::columnar::ColumnType::I64).is_some());
+            (opened, remote_read_stats().0 - before - opened)
+        })
+        .await
+        .unwrap();
+        assert_eq!(opened, 0, "opening the bounds fetched");
+        assert!(read > 0, "the column's bounds are fetched");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
