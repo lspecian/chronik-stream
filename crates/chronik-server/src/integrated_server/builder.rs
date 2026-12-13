@@ -1722,7 +1722,9 @@ impl IntegratedKafkaServerBuilder {
 
         // Merge runs of small archives into larger ones, in the background
         // (CHRONIK_ARCHIVE_MERGE=false turns it off).
-        chronik_storage::archive_merge::spawn(wal_indexer.object_store(), wal_indexer.segment_index().clone());
+        chronik_storage::archive_merge::spawn(wal_indexer.object_store(), wal_indexer.segment_index().clone(), |pass| {
+            chronik_monitoring::MetricsRecorder::record_archive_merge_pass(pass.runs() as u64)
+        });
         // Rebuild archives found damaged (checksums), and scrub the local ones.
         chronik_storage::archive_health::spawn(wal_indexer.clone());
 

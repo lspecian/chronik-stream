@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Wait until the node's archive merges have settled: two merge passes have
+# ended since this started (so the second began after every row was
+# searchable), the last finding nothing to merge; then the grace period after
+# which a merge deletes its sources, so a restart does not leave them behind
+# (they would wait for the hourly orphan sweep). Skipped when merges are off.
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+case "${CHRONIK_ARCHIVE_MERGE:-true}" in false|0|off|no) exit 0 ;; esac
+metric() {
+  curl -fsS -m 10 "http://127.0.0.1:${CHRONIK_METRICS_PORT}/metrics" | awk -v k="$1" '$1 == k {print $2}'
+}
+p0=$(metric chronik_archive_merge_passes_total)
+while :; do
+  sleep 5
+  p=$(metric chronik_archive_merge_passes_total) runs=$(metric chronik_archive_merge_last_pass_runs)
+  (( p >= p0 + 2 && runs == 0 )) && break
+done
+sleep $(( ${CHRONIK_ARCHIVE_MERGE_GRACE_SECS:-60} + 5 ))
+echo "[load] archive merges settled"

@@ -127,6 +127,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Metrics for archive merges**: `chronik_archive_merge_passes_total`, and
+  `chronik_archive_merge_last_pass_runs`, the runs the last pass merged,
+  lost to a race, failed or deferred. 0 means a pass found nothing to merge:
+  the archives have settled. The SearchBench adapter's `load` waits for it
+  (two passes after every row is searchable, the last at 0), so its load
+  time includes the merges its queries run on; it was told only by a quiet
+  log, an empty scratch directory and idle CPUs, which a long merge built
+  in memory also shows.
+
 - **`fuzzy` queries** (`{"fuzzy": {"Body": {"value": "connection",
   "fuzziness": 1}}}`): terms within 0, 1 or 2 edits, or `AUTO`, a
   transposition counting one unless `transpositions: false`. They were

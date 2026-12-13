@@ -19,6 +19,11 @@ resp=$(curl -fsS -w '\n%{time_total}' -X POST "$API/$CHRONIK_TOPIC/_search" \
   -H 'Content-Type: application/json' --data-binary "$q")
 rt=$(printf '%s\n' "$resp" | tail -n1)
 body=$(printf '%s\n' "$resp" | sed '$d')
+# A partial answer (the node's time limit, or a source it could not read) is
+# a failure, not a fast result.
+if jq -e '.timed_out == true or ((._shards.failed // 0) > 0)' <<<"$body" >/dev/null; then
+  echo "partial answer: $(jq -c '{timed_out, _shards}' <<<"$body")" >&2; exit 1
+fi
 jq -c "$filter" <<<"$body"
 printf 'SEARCHBENCH_ROWS=%s\n' "$(jq -c "$filter" <<<"$body" | wc -l)" >&2
 printf '%s\n' "$rt" >&2

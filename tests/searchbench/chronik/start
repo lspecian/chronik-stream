@@ -9,6 +9,18 @@ CHRONIK_KAFKA_PORT="$CHRONIK_KAFKA_PORT" \
 CHRONIK_UNIFIED_API_PORT="$CHRONIK_API_PORT" \
 CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS="$CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS" \
 CHRONIK_SEARCH_RESULT_CACHE_BYTES="$CHRONIK_SEARCH_RESULT_CACHE_BYTES" \
+CHRONIK_METRICS_PORT="$CHRONIK_METRICS_PORT" \
+CHRONIK_SEARCH_TIMEOUT_MS="$CHRONIK_SEARCH_TIMEOUT_MS" \
+CHRONIK_ARCHIVE_MERGE_TARGET_BYTES="$CHRONIK_ARCHIVE_MERGE_TARGET_BYTES" \
+CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS="$CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS" \
 RUST_LOG="${RUST_LOG:-info,tantivy=warn}" \
   nohup "$CHRONIK_BIN" start --data-dir "$CHRONIK_DATA_DIR" >>"$RUN_DIR/chronik.log" 2>&1 &
-echo $! >"$RUN_DIR/pid"
+pid=$!
+echo $pid >"$RUN_DIR/pid"
+# CHRONIK_SLICE (needs sudo): move the node into that cgroup, where the driver
+# counts the load CPU (SEARCHBENCH_CPU_SLICE; the other engines' Docker
+# containers run there). Its usage stays counted after the node exits.
+if [[ -n "$CHRONIK_SLICE" ]]; then
+  sudo -n mkdir -p "/sys/fs/cgroup/$CHRONIK_SLICE"
+  echo "$pid" | sudo -n tee "/sys/fs/cgroup/$CHRONIK_SLICE/cgroup.procs" >/dev/null
+fi

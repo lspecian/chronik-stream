@@ -42,6 +42,10 @@ smoke scale's row count instead.
 | `CHRONIK_KAFKA_PORT` / `CHRONIK_API_PORT` / `CHRONIK_METRICS_PORT` | `9092` / `6092` / `13092` | |
 | `CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS` | `5` | how often the node checks every offset is searchable; `load` waits for two clean checks (server default 60) |
 | `CHRONIK_SEARCH_RESULT_CACHE_BYTES` | `0` | per-archive count/aggregation result cache; off so hot tries measure the engine, not a cached answer, as the Elasticsearch, OpenSearch and Quickwit adapters run |
+| `CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` | `8GB` | largest merged archive: 1B rows end as one archive per partition (~63M rows, ~5.9 GB); the server default, 1 GB, leaves about six per partition, and every archive a query opens costs its own reads on S3 |
+| `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` | `60` | how often the node looks for archives to merge; `load` returns once a pass finds nothing (server default 900) |
+| `CHRONIK_SEARCH_TIMEOUT_MS` | driver cap + 10 s (70000) | the node's time limit per search (server default 10000); above the driver's cap so a slow query is recorded as a timeout. `query` fails on a partial answer (`timed_out`, or `_shards.failed` > 0) |
+| `CHRONIK_SLICE` | unset | a cgroup (`searchbench.slice`) `start` moves the node into, with sudo, so `SEARCHBENCH_CPU=on` records the load CPU as it does for the engines in Docker containers; `cpu-usage` gives each try's CPU |
 
 ## What it does
 
@@ -51,8 +55,12 @@ smoke scale's row count instead.
   text under `value`, as the OpenSearch entry uses a lean mapping), produces one JSON record per row with the fields
   the queries use (`Timestamp` as epoch milliseconds, `ServiceName`,
   `SeverityText`, `SeverityNumber`, `ScopeName`, `Body`), and returns once a
-  `match_all` counts every row and the node's coverage check finds no
-  unsearchable offset.
+  `match_all` counts every row, the node's coverage check finds no
+  unsearchable offset, and the archive merges have settled (two merge passes
+  after that, the last finding nothing to merge:
+  `chronik_archive_merge_last_pass_runs` = 0). Queries run on the archives as
+  merges leave them, so the load time includes the merges, as Quickwit's runs
+  until its merges settle.
 - `check` (also after every restart) waits until a search counts every loaded
   row, so a cold query never runs against a node still warming up.
 - `query` posts the DSL to `/otel_logs/_search` and prints rows like the

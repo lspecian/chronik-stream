@@ -174,6 +174,8 @@ pub struct UnifiedMetrics {
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
     pub archives_repaired: AtomicU64,          // Damaged archives rebuilt from the raw tier
+    pub archive_merge_passes: AtomicU64,       // Archive merge passes completed
+    pub archive_merge_last_pass_runs: AtomicU64, // Runs the last merge pass merged, lost, failed or deferred (0 = settled)
     pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
     pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
     pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
@@ -372,6 +374,8 @@ impl UnifiedMetrics {
             search_unsearchable_partitions: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
             archives_repaired: AtomicU64::new(0),
+            archive_merge_passes: AtomicU64::new(0),
+            archive_merge_last_pass_runs: AtomicU64::new(0),
             sql_result_cache_hits: AtomicU64::new(0),
             sql_result_cache_misses: AtomicU64::new(0),
             sql_result_cache_bytes: AtomicU64::new(0),
@@ -899,6 +903,12 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_archives_repaired_total Damaged archives rebuilt from the raw tier\n");
         output.push_str("# TYPE chronik_archives_repaired_total counter\n");
         output.push_str(&format!("chronik_archives_repaired_total {}\n", self.archives_repaired.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_archive_merge_passes_total Archive merge passes completed\n");
+        output.push_str("# TYPE chronik_archive_merge_passes_total counter\n");
+        output.push_str(&format!("chronik_archive_merge_passes_total {}\n", self.archive_merge_passes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_archive_merge_last_pass_runs Runs the last merge pass merged, lost to a race, failed or deferred; 0 = it found nothing to merge\n");
+        output.push_str("# TYPE chronik_archive_merge_last_pass_runs gauge\n");
+        output.push_str(&format!("chronik_archive_merge_last_pass_runs {}\n", self.archive_merge_last_pass_runs.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_sql_result_cache_hits_total SQL aggregate partials (per Parquet segment or segment set) served from the result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_hits_total counter\n");
         output.push_str(&format!("chronik_sql_result_cache_hits_total {}\n", self.sql_result_cache_hits.load(Ordering::Relaxed)));
@@ -1428,6 +1438,12 @@ impl MetricsRecorder {
     }
     pub fn set_archives_damaged(n: u64) {
         global_metrics().archives_damaged.store(n, Ordering::Relaxed);
+    }
+    /// A merge pass ended having merged, lost, failed or deferred `runs` runs.
+    pub fn record_archive_merge_pass(runs: u64) {
+        let m = global_metrics();
+        m.archive_merge_last_pass_runs.store(runs, Ordering::Relaxed);
+        m.archive_merge_passes.fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_archive_repaired() {
         global_metrics().archives_repaired.fetch_add(1, Ordering::Relaxed);

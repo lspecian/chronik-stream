@@ -102,6 +102,15 @@ pub struct MergeOutcome {
     pub deferred: usize,
 }
 
+impl MergeOutcome {
+    /// Runs this pass merged, lost to a race, failed or deferred: work a later
+    /// pass may still find. 0 means the pass found nothing to merge (runs known
+    /// to be ineligible aside), so the partitions' archives have settled.
+    pub fn runs(&self) -> usize {
+        self.merges + self.raced + self.failed + self.deferred
+    }
+}
+
 /// What became of one run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RunOutcome {
@@ -693,10 +702,6 @@ pub fn archives_added() {
     WAKE.notify_one();
 }
 
-/// Run merge passes in the background: first after `CHRONIK_ARCHIVE_MERGE_DELAY_SECS`
-/// (default 300), then every `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` (default 900),
-/// or [`WAKE_DEBOUNCE`] after the indexer created archives, if sooner.
-/// `CHRONIK_ARCHIVE_MERGE=false` turns it off.
 /// The policy's sizes from settings read by `bytes` (`8GB`, `512MB` or bytes).
 /// Up to v2.22.2 they were parsed as plain integers and `8GB` was ignored
 /// without a word.
@@ -709,7 +714,12 @@ fn sizes_from(policy: &mut MergePolicy, bytes: impl Fn(&str) -> Option<u64>) {
     }
 }
 
-pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
+/// Run merge passes in the background: first after `CHRONIK_ARCHIVE_MERGE_DELAY_SECS`
+/// (default 300), then every `CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS` (default 900),
+/// or [`WAKE_DEBOUNCE`] after the indexer created archives, if sooner.
+/// `CHRONIK_ARCHIVE_MERGE=false` turns it off. `on_pass` is told what each
+/// pass did (the server publishes it as metrics).
+pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>, on_pass: impl Fn(MergeOutcome) + Send + 'static) {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
     if matches!(env("CHRONIK_ARCHIVE_MERGE").as_deref(), Some("false" | "0" | "off" | "no")) {
         return;
@@ -742,7 +752,9 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>) {
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            if merge_all(&store, &index, &pass, &mut ineligible).await.deferred > 0 {
+            let outcome = merge_all(&store, &index, &pass, &mut ineligible).await;
+            on_pass(outcome);
+            if outcome.deferred > 0 {
                 // Resume once the indexer has caught up.
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -965,7 +977,9 @@ mod tests {
     }
 
     /// While the indexer is behind a pass starts no merge and leaves the run
-    /// for later; once it has caught up the same run merges.
+    /// for later; once it has caught up the same run merges, and the pass
+    /// after it finds nothing left (`runs() == 0`, what
+    /// `chronik_archive_merge_last_pass_runs` publishes).
     #[tokio::test]
     async fn a_pass_stands_aside_while_the_indexer_is_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -977,11 +991,17 @@ mod tests {
         let behind = MergePolicy { yield_while: Some(|| true), ..policy() };
         let outcome = merge_all(&store, &index, &behind, &mut Default::default()).await;
         assert_eq!((outcome.merges, outcome.deferred), (0, 1));
+        assert_eq!(outcome.runs(), 1, "a deferred run is work left");
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4);
 
         let caught_up = MergePolicy { yield_while: Some(|| false), ..policy() };
         let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
         assert_eq!((outcome.merges, outcome.archives_merged, outcome.deferred), (1, 4, 0));
+        assert_eq!(outcome.runs(), 1);
+
+        // Nothing left to merge: the pass says the archives have settled.
+        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        assert_eq!(outcome.runs(), 0);
     }
 
     #[tokio::test]

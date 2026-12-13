@@ -4,7 +4,6 @@
 # it from env.sh, 5 s by default), and so do these polls.
 set -euo pipefail
 cd "$(dirname "$0")"; . ./env.sh
-: "${CHRONIK_METRICS_PORT:=13092}"
 ok=0
 while (( ok < 2 )); do
   sleep "$CHRONIK_SEARCH_COVERAGE_INTERVAL_SECS"
