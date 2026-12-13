@@ -986,9 +986,23 @@ async fn search_cold_segments(
     // segment alone first: it usually fills the page, and its floor lets
     // every older segment skip what cannot beat it. Started together, the
     // first `concurrency` segments each ranked every match without one.
-    // A sort without a floor (from the hot index) likewise.
+    // A sort without a floor (from the hot index) likewise. Only when the
+    // newest segment's records are all at least as new as the next one's: on
+    // archives that span the same time (one per partition after merges) its
+    // floor rules out little, and running it alone first cost 1.7 s of a
+    // 4.2 s ranked search over 16 archives of 1B records.
     let no_floor = if two_phase { seed.is_none() } else { sort_floor.lock().unwrap().is_none() };
-    let alone = usize::from(!unranked && no_floor).min(segments.len());
+    // (Ascending record-time sorts run oldest first: the mirror image. Sorts
+    // on other keys gain from the floor whatever the times.)
+    let leads = match (segments.as_slice(), sort.as_deref()) {
+        (_, Some(spec)) if !spec.first_is_record_time() => true,
+        ([first, next, ..], Some(spec)) if !spec.first_desc() => {
+            first.max_timestamp.div_euclid(1000) <= next.min_timestamp.div_euclid(1000)
+        }
+        ([first, next, ..], _) => first.min_timestamp.div_euclid(1000) >= next.max_timestamp.div_euclid(1000),
+        _ => true,
+    };
+    let alone = usize::from(!unranked && no_floor && leads).min(segments.len());
     let rest = segments.split_off(alone);
     let mut searches = stream::iter(segments.into_iter().map(&search_one))
         .buffered(1)

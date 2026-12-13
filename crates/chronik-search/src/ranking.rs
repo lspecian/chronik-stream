@@ -280,6 +280,18 @@ struct RankColumns {
     /// producer among several (18 in a 3.7M-record archive at 10M) cost only
     /// the blocks around them.
     newest_after: Option<Box<[i64]>>,
+    /// From an archive's stored bounds, per block: its oldest and newest
+    /// second. A block within one second gives every document in it that
+    /// second without reading the column: in a cold remote archive each read
+    /// was a GET, one at a time (431 for a ranked `error` over 1B records,
+    /// 1.7 s waited in the first archive alone).
+    block_seconds: Option<Box<[(i64, i64)]>>,
+    /// From the stored bounds of a segment kept highest offset first, per
+    /// block: its lowest and highest offset. A block whose offsets are
+    /// consecutive holds them in order down from the highest, so a
+    /// document's offset is its distance from the block's start.
+    block_offsets: Option<Box<[(i64, i64)]>>,
+    max_doc: DocId,
 }
 
 /// Documents per block of `RankColumns::newest_after`.
@@ -292,14 +304,21 @@ enum TsColumn {
 }
 
 impl RankColumns {
-    /// Per block, the newest second of the timestamp column, from the stored
-    /// bounds.
-    fn stored_newest(segment: &SegmentReader, fields: RankFields, directory: &tantivy::directory::ManagedDirectory) -> Option<Vec<i64>> {
+    /// Per block, the oldest and newest second of the timestamp column, from
+    /// the stored bounds (`(i64::MAX, i64::MIN)` for a block without one).
+    fn stored_seconds(segment: &SegmentReader, fields: RankFields, directory: &tantivy::directory::ManagedDirectory) -> Option<Vec<(i64, i64)>> {
         const _: () = assert!(chronik_storage::column_bounds::BLOCK_SHIFT == SUFFIX_BLOCK_SHIFT);
         let column_type =
             if fields.timestamp_is_date { tantivy::columnar::ColumnType::DateTime } else { tantivy::columnar::ColumnType::I64 };
         let blocks = crate::range_filter::stored_bounds(directory, segment, fields.timestamp, column_type)?;
-        Some(blocks.into_iter().map(|(_, hi)| if hi.is_finite() { (hi / 1000.0).floor() as i64 } else { i64::MIN }).collect())
+        let second = |v: f64| (v / 1000.0).floor() as i64;
+        Some(blocks.into_iter().map(|(lo, hi)| if lo <= hi { (second(lo), second(hi)) } else { (i64::MAX, i64::MIN) }).collect())
+    }
+
+    /// Per block, the lowest and highest offset, from the stored bounds.
+    fn stored_offsets(segment: &SegmentReader, fields: RankFields, directory: &tantivy::directory::ManagedDirectory) -> Option<Vec<(i64, i64)>> {
+        let blocks = crate::range_filter::stored_bounds(directory, segment, fields.offset, tantivy::columnar::ColumnType::I64)?;
+        Some(blocks.into_iter().map(|(lo, hi)| if lo <= hi { (lo as i64, hi as i64) } else { (i64::MAX, i64::MIN) }).collect())
     }
 
     fn open(segment: &SegmentReader, fields: RankFields, directory: Option<&tantivy::directory::ManagedDirectory>) -> Self {
@@ -313,15 +332,27 @@ impl RankColumns {
         } else {
             i64col(fields.timestamp).map_or(TsColumn::Missing, TsColumn::Millis)
         };
-        let mut cols =
-            RankColumns { ts, offset: i64col(fields.offset), partition: fields.partition.and_then(i64col), newest_after: None };
+        let max_doc = segment.max_doc();
+        let block_seconds = directory.and_then(|d| Self::stored_seconds(segment, fields, d)).map(Vec::into_boxed_slice);
+        let block_offsets = directory
+            .filter(|_| fields.newest_first)
+            .and_then(|d| Self::stored_offsets(segment, fields, d))
+            .map(Vec::into_boxed_slice);
+        let mut cols = RankColumns {
+            ts,
+            offset: i64col(fields.offset),
+            partition: fields.partition.and_then(i64col),
+            newest_after: None,
+            block_seconds,
+            block_offsets,
+            max_doc,
+        };
         if fields.newest_first && !matches!(cols.ts, TsColumn::Missing) {
             // From the stored bounds when the archive has them, instead of a
             // pass over every timestamp of the segment.
-            let mut newest = match directory.and_then(|d| Self::stored_newest(segment, fields, d)) {
-                Some(stored) => stored,
+            let mut newest: Vec<i64> = match &cols.block_seconds {
+                Some(stored) => stored.iter().map(|(_, hi)| *hi).collect(),
                 None => {
-                    let max_doc = segment.max_doc();
                     let blocks = (max_doc as usize).div_ceil(1 << SUFFIX_BLOCK_SHIFT);
                     let mut newest = vec![i64::MIN; blocks];
                     for doc in 0..max_doc {
@@ -391,6 +422,11 @@ impl RankColumns {
 
     #[inline]
     fn second(&self, doc: DocId) -> i64 {
+        if let Some(&(lo, hi)) = self.block_seconds.as_ref().and_then(|b| b.get((doc >> SUFFIX_BLOCK_SHIFT) as usize)) {
+            if lo == hi {
+                return lo;
+            }
+        }
         #[cfg(test)]
         tests::SECONDS_READ.with(|n| n.set(n.get() + 1));
         match &self.ts {
@@ -410,6 +446,16 @@ impl RankColumns {
 
     #[inline]
     fn offset(&self, doc: DocId) -> i64 {
+        let b = (doc >> SUFFIX_BLOCK_SHIFT) as usize;
+        if let Some(&(lo, hi)) = self.block_offsets.as_ref().and_then(|o| o.get(b)) {
+            let start = (b as DocId) << SUFFIX_BLOCK_SHIFT;
+            let docs = (self.max_doc - start).min(1 << SUFFIX_BLOCK_SHIFT) as i64;
+            if lo <= hi && hi - lo + 1 == docs {
+                return hi - (doc - start) as i64;
+            }
+        }
+        #[cfg(test)]
+        tests::OFFSETS_READ.with(|n| n.set(n.get() + 1));
         self.offset.as_ref().map_or(0, |c| c.get_val(doc))
     }
 
@@ -1173,6 +1219,8 @@ mod tests {
     thread_local! {
         /// Timestamps this thread read from rank columns.
         pub(super) static SECONDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Offsets this thread read from rank columns.
+        pub(super) static OFFSETS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// A term scoring alike in every document (a JSON field has no field
@@ -1212,7 +1260,11 @@ mod tests {
             let fields = RankFields::of(&searcher).unwrap();
             let directory = searcher.index().directory();
             for segment in searcher.segment_readers() {
-                let stored = RankColumns::stored_newest(segment, fields, directory).expect("the archive carries bounds");
+                let stored: Vec<i64> = RankColumns::stored_seconds(segment, fields, directory)
+                    .expect("the archive carries bounds")
+                    .into_iter()
+                    .map(|(_, hi)| hi)
+                    .collect();
                 let mut by_pass = vec![i64::MIN; stored.len()];
                 let cols = RankColumns::open(segment, fields, None);
                 for doc in 0..segment.max_doc() {
@@ -1225,6 +1277,61 @@ mod tests {
         }
     }
 
+
+    /// A block of an archive within one second gives its documents' second,
+    /// and one whose offsets are consecutive their offsets, from the stored
+    /// bounds: ranking reads neither column there (in a cold remote archive
+    /// each read was a GET of its own). Blocks straddling a second still read
+    /// the column. Same keys and the same top 100 as reading every column.
+    #[test]
+    fn rank_keys_come_from_the_bounds_where_they_settle_them() {
+        let per = 40_000i64;
+        // 10,000 records a second: most blocks of 1,024 lie within one.
+        let stamp = |o: i64| 1_700_000_000_000 + (o / 10_000) * 1_000 + (o % 10_000) / 10;
+        let (_dir, readers) = crate::test_archives::archives_stamped(1, per, stamp, |o| {
+            serde_json::json!({"Body": format!("{} {o}", "error ".repeat((o % 5 + 1) as usize))})
+        });
+        let searcher = readers[0].searcher();
+        let fields = RankFields::of(&searcher).unwrap();
+        assert!(fields.newest_first);
+        let directory = searcher.index().directory();
+        let segment = &searcher.segment_readers()[0];
+        let from_bounds = RankColumns::open(segment, fields, Some(directory));
+        let from_columns = RankColumns::open(segment, fields, None);
+        let blocks = from_bounds.block_seconds.as_ref().expect("the archive carries bounds");
+        let straddling = blocks.iter().filter(|(lo, hi)| lo != hi).count();
+        assert!(straddling > 0 && straddling < blocks.len() / 2, "{straddling} of {}", blocks.len());
+        for doc in 0..segment.max_doc() {
+            assert_eq!(from_bounds.second(doc), from_columns.second(doc), "second of {doc}");
+            assert_eq!(from_bounds.offset(doc), from_columns.offset(doc), "offset of {doc}");
+        }
+
+        let json = searcher.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+        let mut term = tantivy::Term::from_field_json_path(json, "Body", true);
+        term.append_type_and_str("error");
+        let error = tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::WithFreqs);
+        forget_segments([segment.segment_id()]);
+        SECONDS_READ.with(|n| n.set(0));
+        OFFSETS_READ.with(|n| n.set(0));
+        let got = ranked_docs(&searcher, &error, 100, None, None).unwrap().unwrap();
+        let (seconds, offsets) = (SECONDS_READ.with(|n| n.get()), OFFSETS_READ.with(|n| n.get()));
+        assert_eq!(offsets, 0, "every block's offsets are consecutive");
+        assert!(seconds <= straddling * 1024 / 4, "read {seconds} seconds");
+        // Every document's key from its columns, ranked.
+        let mut want: Vec<(RankKey, DocAddress)> = Vec::new();
+        let w = error.weight(tantivy::query::EnableScoring::enabled_from_searcher(&searcher)).unwrap();
+        let mut scorer = w.scorer(segment, 1.0).unwrap();
+        let mut doc = scorer.doc();
+        while doc != tantivy::TERMINATED {
+            let key = RankKey { score: scorer.score(), timestamp_s: from_columns.second(doc), neg_partition: 0, offset: from_columns.offset(doc) };
+            want.push((key, DocAddress::new(0, doc)));
+            doc = scorer.advance();
+        }
+        want.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        want.truncate(100);
+        let keys = |v: &[(RankKey, DocAddress)]| v.iter().map(|(k, a)| (k.score, k.timestamp_s, k.offset, a.doc_id)).collect::<Vec<_>>();
+        assert_eq!(keys(&got), keys(&want));
+    }
     #[test]
     fn archived_rank_columns_are_reused_until_their_archive_closes() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};

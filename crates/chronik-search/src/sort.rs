@@ -558,9 +558,9 @@ impl KeyBounds {
         let make = || -> Option<Arc<Self>> {
             let blocks = (segment.max_doc() as usize).div_ceil(1 << BOUND_BLOCK_SHIFT);
             let stored = directory
-                .and_then(|d| chronik_storage::segment_files::read(d, segment.segment_id(), chronik_storage::column_bounds::EXTENSION))
-                .and_then(|bytes| {
-                    let file = chronik_storage::column_bounds::ColumnBounds::parse(bytes.as_slice())?;
+                .and_then(|d| chronik_storage::segment_files::open(d, segment.segment_id(), chronik_storage::column_bounds::EXTENSION))
+                .and_then(|slice| {
+                    let file = chronik_storage::column_bounds::ColumnBounds::open(slice)?;
                     if file.max_doc != segment.max_doc() {
                         return None;
                     }

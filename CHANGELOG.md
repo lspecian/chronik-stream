@@ -208,6 +208,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Ranked and sorted searches on remote archives read less and wait less.**
+  Three changes, measured cold on 1B records in 16 archives on SeaweedFS
+  (SearchBench's 83 queries, the same answers): geomean 1,017 → 772 ms,
+  49.4 → 39.8 GB read; ranked queries about twice as fast (Q78 5.1 → 2.5 s,
+  Q52 5.3 → 2.6 s), sorted ones about three times (Q23 5.4 → 1.9 s, Q49
+  6.4 → 2.0 s).
+  - A ranked hit's second and offset come from the archive's block bounds
+    when they settle them (a 1,024-document block within one second, or of
+    consecutive offsets, as merged newest-first archives are), instead of a
+    column read: on a cold remote archive each read was a GET of its own,
+    one after the other.
+  - The newest archive is searched alone first, to set a floor for the
+    others, only when its records are all at least as new as the next
+    archive's (as old as, for an ascending time sort). Archives covering the
+    same time span start together instead: with 16 such archives, the first
+    one alone was 1.7 s of Q78's 4.2 s.
+  - Bounds files (`<segment>.bounds`) lead with a directory of their
+    columns, so a search reads the one column it needs instead of all of
+    them (Q78: 94 → 50 MB of bounds). Format `CKB2`; archives written up to
+    v2.22.x hold `CKB1`, which is not read (their ranges and sorts take the
+    slow path): rebuild them with `POST /admin/reindex {"force": true}`.
+
 - **Columns of archives on a remote store are read by row, not whole.**
   Tantivy read a fast-field column in full when it opened it: a ranked
   search over 1B records on S3 fetched every segment's timestamp and offset

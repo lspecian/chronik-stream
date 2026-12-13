@@ -21,20 +21,28 @@
 //!
 //! Layout (little endian), followed by Tantivy's file footer:
 //! ```text
-//! "CKB1" | max doc u32 | columns u32
-//! per column: name length u32 | name | column type code u8 | blocks u32
-//!             | per block: lowest f64 | highest f64
+//! "CKB2" | max doc u32 | columns u32 | directory bytes u32
+//! directory, per column: name length u32 | name | column type code u8
+//!                        | blocks u32 | data offset u64 (from the file's start)
+//! data, per column: per block: lowest f64 | highest f64
 //! ```
+//!
+//! A search needs one column's bounds: it reads the head and the directory,
+//! then that column's data alone. Without the directory (`CKB1`, up to this
+//! version) a column was found by reading the file whole: six columns of
+//! 62M documents, 5.9 MB per archive fetched to use 1 MB of it.
 
 use chronik_common::Result;
 use tantivy::columnar::{Column, ColumnType, DynamicColumn};
-use tantivy::{DocId, SegmentReader};
+use tantivy::{DocId, HasLen, SegmentReader};
 
 /// The extension of a segment's column bounds file.
 pub const EXTENSION: &str = "bounds";
 /// Documents per block.
 pub const BLOCK_SHIFT: u32 = 10;
-const MAGIC: &[u8; 4] = b"CKB1";
+const MAGIC: &[u8; 4] = b"CKB2";
+/// Magic, max doc, columns, directory bytes.
+const HEAD: usize = 16;
 
 /// The bounds file of one segment: its numeric schema fast fields and the
 /// JSON number paths `json_paths` (term-dictionary paths, segments separated
@@ -54,27 +62,35 @@ pub fn build(segment: &SegmentReader, json_paths: &[Vec<u8>]) -> Result<Vec<u8>>
     names.dedup();
 
     let max_doc = segment.max_doc();
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&max_doc.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // columns, filled in below
-    let mut columns = 0u32;
+    let mut columns: Vec<(&str, ColumnType, Vec<(f64, f64)>)> = Vec::new();
     for name in &names {
         let handles = segment.fast_fields().dynamic_column_handles(name).unwrap_or_default();
         for handle in handles {
             let Some(blocks) = handle.open().ok().and_then(|c| block_extremes(&c, max_doc)) else { continue };
-            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.push(handle.column_type().to_code());
-            out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
-            for (lo, hi) in blocks {
-                out.extend_from_slice(&lo.to_le_bytes());
-                out.extend_from_slice(&hi.to_le_bytes());
-            }
-            columns += 1;
+            columns.push((name, handle.column_type(), blocks));
         }
     }
-    out[8..12].copy_from_slice(&columns.to_le_bytes());
+    let directory: usize = columns.iter().map(|(name, _, _)| 4 + name.len() + 1 + 4 + 8).sum();
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&max_doc.to_le_bytes());
+    out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(directory as u32).to_le_bytes());
+    let mut data_at = (HEAD + directory) as u64;
+    for (name, column_type, blocks) in &columns {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(column_type.to_code());
+        out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data_at.to_le_bytes());
+        data_at += blocks.len() as u64 * 16;
+    }
+    for (_, _, blocks) in &columns {
+        for (lo, hi) in blocks {
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
+    }
     Ok(out)
 }
 
@@ -130,52 +146,66 @@ where
     }
 }
 
-/// A bounds file as read from an archive. Every offset is bounds-checked, so
-/// a damaged file yields `None`, never a panic.
-pub struct ColumnBounds<'a> {
+/// A bounds file as read from an archive: its head and directory, read when
+/// opened; a column's data is read when asked for. Every offset is
+/// bounds-checked, so a damaged file yields `None`, never a panic.
+pub struct ColumnBounds {
     pub max_doc: u32,
-    columns: u32,
-    body: &'a [u8],
+    file: tantivy::directory::FileSlice,
+    /// Per column: name, type code, blocks, data offset.
+    columns: Vec<(Vec<u8>, u8, usize, u64)>,
 }
 
-impl<'a> ColumnBounds<'a> {
-    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.len() < 12 || &bytes[..4] != MAGIC {
+impl ColumnBounds {
+    /// Reads the head and the directory of `file` (a few hundred bytes).
+    pub fn open(file: tantivy::directory::FileSlice) -> Option<Self> {
+        let len = file.len();
+        if len < HEAD {
             return None;
         }
-        Some(Self {
-            max_doc: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
-            columns: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
-            body: &bytes[12..],
-        })
-    }
-
-    /// The per-block `(lowest, highest)` of column `name` of type `column_type`.
-    pub fn get(&self, name: &str, column_type: ColumnType) -> Option<Vec<(f64, f64)>> {
-        let mut pos = 0usize;
-        let mut take = |n: usize| -> Option<&'a [u8]> {
-            let end = pos.checked_add(n).filter(|&e| e <= self.body.len())?;
-            let out = &self.body[pos..end];
-            pos = end;
+        let head = file.read_bytes_slice(0..HEAD).ok()?;
+        let head = head.as_slice();
+        if &head[..4] != MAGIC {
+            return None;
+        }
+        let u32_at = |b: &[u8], at: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?)) };
+        let max_doc = u32_at(head, 4)?;
+        let count = u32_at(head, 8)? as usize;
+        let directory_len = u32_at(head, 12)? as usize;
+        let end = HEAD.checked_add(directory_len).filter(|&e| e <= len)?;
+        let directory = file.read_bytes_slice(HEAD..end).ok()?;
+        let mut rest = directory.as_slice();
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (out, tail) = (rest.get(..n)?, rest.get(n..)?);
+            rest = tail;
             Some(out)
         };
-        for _ in 0..self.columns {
-            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
-            let this = take(len)?;
+        let mut columns = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            let name_len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            let name = take(name_len)?.to_vec();
             let code = take(1)?[0];
             let blocks = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
-            let data = take(blocks.checked_mul(16)?)?;
-            if this == name.as_bytes() && code == column_type.to_code() {
-                return Some(
-                    data.chunks_exact(16)
-                        .map(|c| {
-                            (f64::from_le_bytes(c[..8].try_into().unwrap()), f64::from_le_bytes(c[8..].try_into().unwrap()))
-                        })
-                        .collect(),
-                );
-            }
+            let at = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            columns.push((name, code, blocks, at));
         }
-        None
+        Some(Self { max_doc, file, columns })
+    }
+
+    /// The per-block `(lowest, highest)` of column `name` of type
+    /// `column_type`, reading that column's data alone.
+    pub fn get(&self, name: &str, column_type: ColumnType) -> Option<Vec<(f64, f64)>> {
+        let (_, _, blocks, at) =
+            self.columns.iter().find(|(n, code, _, _)| n == name.as_bytes() && *code == column_type.to_code())?;
+        let start = usize::try_from(*at).ok()?;
+        let end = blocks.checked_mul(16).and_then(|n| start.checked_add(n)).filter(|&e| e <= self.file.len())?;
+        let data = self.file.read_bytes_slice(start..end).ok()?;
+        Some(
+            data.as_slice()
+                .chunks_exact(16)
+                .map(|c| (f64::from_le_bytes(c[..8].try_into().unwrap()), f64::from_le_bytes(c[8..].try_into().unwrap())))
+                .collect(),
+        )
     }
 }
 
@@ -219,7 +249,7 @@ mod tests {
         let seg = &searcher.segment_readers()[0];
         assert!(crate::segment_files::verify(index.directory(), [seg.segment_id()]).is_empty());
         let bytes = crate::segment_files::read(index.directory(), seg.segment_id(), EXTENSION).unwrap();
-        let bounds = ColumnBounds::parse(bytes.as_slice()).unwrap();
+        let bounds = ColumnBounds::open(tantivy::directory::FileSlice::from(bytes.to_vec())).unwrap();
         assert_eq!(bounds.max_doc, seg.max_doc());
         let blocks = (n as usize).div_ceil(1024);
         // Each stored block equals the column read directly.
@@ -240,11 +270,47 @@ mod tests {
         assert!(bounds.get("_json.svc", ColumnType::Str).is_none());
         assert!(bounds.get("_json.missing", ColumnType::I64).is_none());
         assert!(bounds.get("_offset", ColumnType::F64).is_none());
+        // Opening reads the head and the directory; a column, its data alone.
+        let (counted, read) = Counted::new(bytes.as_slice());
+        let bounds = ColumnBounds::open(counted).unwrap();
+        let opened = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(opened < 200, "opening read {opened} bytes");
+        bounds.get("_json.Timestamp", ColumnType::I64).unwrap();
+        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed) - opened, blocks * 16);
+        assert!(bytes.len() > 4 * blocks * 16, "the file holds more than one column");
         // A truncated file never panics.
         for cut in 0..bytes.len() {
-            if let Some(b) = ColumnBounds::parse(&bytes.as_slice()[..cut]) {
+            if let Some(b) = ColumnBounds::open(tantivy::directory::FileSlice::from(bytes.as_slice()[..cut].to_vec())) {
                 let _ = b.get("_json.lat.ms", ColumnType::F64);
             }
+        }
+    }
+
+    /// A file in memory that counts the bytes read from it.
+    #[derive(Debug)]
+    struct Counted {
+        bytes: Vec<u8>,
+        read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Counted {
+        fn new(bytes: &[u8]) -> (tantivy::directory::FileSlice, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let handle = Self { bytes: bytes.to_vec(), read: read.clone() };
+            (tantivy::directory::FileSlice::new(std::sync::Arc::new(handle)), read)
+        }
+    }
+
+    impl tantivy::HasLen for Counted {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    impl tantivy::directory::FileHandle for Counted {
+        fn read_bytes(&self, range: std::ops::Range<usize>) -> std::io::Result<tantivy::directory::OwnedBytes> {
+            self.read.fetch_add(range.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(tantivy::directory::OwnedBytes::new(self.bytes[range].to_vec()))
         }
     }
 }

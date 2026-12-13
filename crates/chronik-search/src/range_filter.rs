@@ -32,8 +32,8 @@ pub(crate) fn stored_bounds(
     name: &str,
     column_type: ColumnType,
 ) -> Option<Vec<(f64, f64)>> {
-    let bytes = chronik_storage::segment_files::read(directory, segment.segment_id(), chronik_storage::column_bounds::EXTENSION)?;
-    let file = chronik_storage::column_bounds::ColumnBounds::parse(bytes.as_slice())?;
+    let slice = chronik_storage::segment_files::open(directory, segment.segment_id(), chronik_storage::column_bounds::EXTENSION)?;
+    let file = chronik_storage::column_bounds::ColumnBounds::open(slice)?;
     if file.max_doc != segment.max_doc() {
         return None;
     }

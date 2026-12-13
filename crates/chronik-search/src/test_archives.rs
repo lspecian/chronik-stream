@@ -29,6 +29,31 @@ pub(crate) fn archive_files(
     per: i64,
     value: impl Fn(i64) -> serde_json::Value,
 ) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+    archive_files_stamped(segments, per, |o| 1_700_000_000_000 + o, false, value)
+}
+
+/// [`archives`] with record `o` stamped `stamp(o)` (epoch milliseconds), each
+/// one Tantivy segment as merged and reindexed archives are.
+pub(crate) fn archives_stamped(
+    segments: i64,
+    per: i64,
+    stamp: impl Fn(i64) -> i64,
+    value: impl Fn(i64) -> serde_json::Value,
+) -> (tempfile::TempDir, Vec<TantivySegmentReader>) {
+    let (dir, tars) = archive_files_stamped(segments, per, stamp, true, value);
+    let readers = tars.iter().map(|tar| TantivySegmentReader::open_tar_file(tar).unwrap().unwrap()).collect();
+    (dir, readers)
+}
+
+/// [`archive_files`] with record `o` stamped `stamp(o)`, built as one segment
+/// when `single`.
+pub(crate) fn archive_files_stamped(
+    segments: i64,
+    per: i64,
+    stamp: impl Fn(i64) -> i64,
+    single: bool,
+    value: impl Fn(i64) -> serde_json::Value,
+) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
     let mut tars = Vec::new();
     for s in 0..segments {
@@ -36,7 +61,7 @@ pub(crate) fn archive_files(
         let records = (base..base + per)
             .map(|o| CanonicalRecordEntry {
                 offset: o,
-                timestamp: 1_700_000_000_000 + o,
+                timestamp: stamp(o),
                 key: None,
                 value: Some(value(o).to_string().into_bytes()),
                 headers: vec![],
@@ -53,14 +78,15 @@ pub(crate) fn archive_files(
             is_control: false,
             compression: CompressionType::None,
             timestamp_type: TimestampType::CreateTime,
-            base_timestamp: 1_700_000_000_000 + base,
-            max_timestamp: 1_700_000_000_000 + base + per - 1,
+            base_timestamp: stamp(base),
+            max_timestamp: (base..base + per).map(&stamp).max().unwrap_or(0),
             records,
             compressed_records_wire_bytes: None,
             original_v1_wire_format: None,
             original_v2_wire_format: None,
         };
         let mut w = chronik_storage::TantivySegmentWriter::new("t".into(), 0, base).unwrap();
+        w.set_single_segment(single);
         w.write_batch(&batch).unwrap();
         let out = dir.path().join(format!("out-{s}"));
         let (tar, _) = w.commit_and_serialize(&out).unwrap();
