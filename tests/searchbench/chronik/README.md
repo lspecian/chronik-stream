@@ -66,7 +66,8 @@ smoke scale's row count instead.
 - `query` posts the DSL to `/otel_logs/_search` and prints rows like the
   elastic and opensearch adapters; the time is curl's `%{time_total}`.
 - `data-size` is the whole data directory: WAL, raw segments (the Kafka log)
-  and search archives.
+  and search archives; on S3 (`OBJECT_STORE_BACKEND=s3`) plus the objects
+  under `S3_PREFIX`, where the raw segments and archives are.
 
 ## Differences from the elastic queries
 
