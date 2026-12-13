@@ -416,6 +416,86 @@ mod tests {
         }
     }
 
+    /// A fuzzy query's warm-up fetches the dictionary blocks its walk can
+    /// reach, not the whole path's dictionary: it merged every hole under
+    /// 4 MB, and the blocks a distance-2 walk reaches lie a few hundred KB
+    /// apart, so it fetched all of them (146 MB per 62M-record archive at
+    /// `Body`, more than the block cache held for 16 archives at once).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fuzzy_warm_up_fetches_a_fraction_of_the_dictionary() {
+        let (dir, tars) = crate::test_archives::archive_files(1, 300_000, |o| {
+            // Long shared prefixes, as log words have: a walk for a rare word
+            // reaches the blocks where one common word ends and the next
+            // begins, hundreds of KB apart.
+            const WORDS: [&str; 4] = ["alphaprocessor", "betarequester", "gammascheduler", "deltadispatcher"];
+            let token = |h: u64| {
+                let suffix: String = (0..9).map(|i| (b'a' + ((h >> (8 + 5 * i)) % 26) as u8) as char).collect();
+                format!("{}{suffix}", WORDS[(h % 4) as usize])
+            };
+            let a = (o as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let b = a.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let rare = if o % 1000 == 0 { "omegaauditoraaaaaaaaa" } else { "" };
+            json!({ "Body": format!("{} {} {} {rare}", token(a), token(b), token(a ^ b)) })
+        });
+        let config = ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        };
+        let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
+        store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
+        let query = json!({"fuzzy":{"Body":{"value":"omegaauditoraaaaaaabb","fuzziness":2}}});
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let dsl: crate::api::QueryDsl = serde_json::from_value(query.clone()).unwrap();
+        let q = crate::handlers::build_tantivy_query(&dsl, &local.index().schema(), Some(local.index())).unwrap();
+        let want = local.searcher().search(&*q, &tantivy::collector::Count).unwrap();
+        let json = local.index().schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+        let mut start = Term::from_field_json_path(json, "Body", true);
+        start.append_type_and_str("");
+        let start = start.serialized_value_bytes().to_vec();
+        let mut end = start.clone();
+        *end.last_mut().unwrap() += 1;
+        let section: usize = local
+            .searcher()
+            .segment_readers()
+            .iter()
+            .map(|s| {
+                let terms = s.inverted_index(json).unwrap();
+                let slice = terms.terms().file_slice_for_range((std::ops::Bound::Included(&start[..]), std::ops::Bound::Excluded(&end[..])), None);
+                tantivy::HasLen::len(&slice)
+            })
+            .sum();
+        drop(local);
+        assert!(section > 9 << 19, "the Body dictionary is {section} bytes: within the old 4 MB holes");
+
+        let cache = Arc::new(RangeCache::new(1 << 30));
+        let files = remote_archive::open(store, "a.tar", cache.clone()).await.unwrap().expect("a hotcache");
+        let (count, fetched) = tokio::task::spawn_blocking(move || {
+            let reader = TantivySegmentReader::open_remote(&files).unwrap();
+            let index = reader.index();
+            let searcher = reader.searcher();
+            for segment in searcher.segment_readers() {
+                segment.inverted_index(json).unwrap();
+            }
+            let before = cache.stats().1;
+            let dsl: crate::api::QueryDsl = serde_json::from_value(query).unwrap();
+            let q = crate::handlers::build_tantivy_query(&dsl, &index.schema(), Some(index)).unwrap();
+            let count = searcher.search(&*q, &tantivy::collector::Count).unwrap();
+            (count, cache.stats().1 - before)
+        })
+        .await
+        .unwrap();
+        assert!(want > 0, "nothing to find");
+        assert_eq!(count, want, "remote answers as local");
+        assert!(fetched * 3 < section as u64, "the fuzzy query fetched {fetched} bytes of a {section}-byte dictionary");
+    }
+
     /// A page of hits spread over an archive read by range has its documents
     /// fetched at once: reading them afterwards, one by one as the hits are
     /// built, fetches nothing more (before, each waited for its own GET).

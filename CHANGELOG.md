@@ -44,7 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   distance 2 over 1B records merged into 16 archives did not finish in
   10 s, at under half a core. They now fetch the dictionary blocks their
   automaton can reach and the matching postings first, concurrently, and
-  then walk (6.6 s). A pattern answered from an archive's pattern list
+  then walk. Only gaps under 256 KB between those blocks are fetched with
+  them: Tantivy's 4 MB rule fetched a path's whole dictionary, as a
+  distance-2 walk reaches runs of blocks a few hundred KB apart (146 MB per
+  archive at `Body` for 2.5 MB of blocks), more than the block cache kept
+  for 16 archives. Fuzzy distance 2: 1.6 s, 1.1 GB, 3,680 GETs. A pattern answered from an archive's pattern list
   fetches its matching terms' postings at once too. Archives written from
   this version also record opening the pattern list and column bounds files
   in their hotcache (three waits per archive and query before).
