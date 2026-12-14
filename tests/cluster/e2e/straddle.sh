@@ -32,14 +32,17 @@ CHRONIK_METRICS_PORT=13599 CHRONIK_UNIFIED_API_PORT=6599 CHRONIK_ADVERTISED_ADDR
 SPID=$!; up localhost:9599 || { echo "standalone did not start"; exit 1; }
 $K/kafka-topics.sh --bootstrap-server localhost:9599 --create --topic $T --partitions 1 --replication-factor 1 >/dev/null 2>&1; sleep 2
 seq 0 99 | sed 's/^/stranded-/' | kcat -P -b localhost:9599 -t $T -p 0 -X batch.num.messages=10 -X linger.ms=200 -X acks=all
-sleep 3; kill -TERM $SPID; wait $SPID 2>/dev/null
+# SIGKILL: a clean shutdown seals the WAL and archives it, leaving none to plant.
+sleep 3; kill -KILL $SPID; wait $SPID 2>/dev/null
 
 for n in 1 2 3; do
   [ "$n" = "$L" ] && continue
-  rm -rf tests/cluster/data/node$n/wal/$T/0 tests/cluster/data/node$n/segments/$T tests/cluster/data/node$n/columnar/$T
+  rm -rf tests/cluster/data/node$n/wal/$T/0 tests/cluster/data/node$n/segments/segments/$T tests/cluster/data/node$n/columnar/$T
   cp -r $W/standalone/wal/$T/0 tests/cluster/data/node$n/wal/$T/0
 done
 echo "setup: leader=node$L; followers now hold $(ls $W/standalone/wal/$T/0 | wc -l) planted WAL file(s)"
+planted=$(ls $W/standalone/wal/$T/0 | wc -l)
+[ "$planted" -gt 0 ] || { echo "FAIL: the standalone node left no WAL to plant"; exit 1; }
 
 # --- the binary under test
 CHRONIK_BIN=$TEST_BIN ./tests/cluster/restart.sh >/dev/null 2>&1 || { echo "FAIL: restart.sh failed (cluster not (re)started)"; exit 1; }; up localhost:9092
