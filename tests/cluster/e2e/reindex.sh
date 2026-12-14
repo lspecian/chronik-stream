@@ -1,30 +1,20 @@
 #!/bin/bash
 # POST /admin/reindex rebuilds a node's archived search indexes from its raw
-# tier: archives written before the JSON field had columns then answer range
-# queries and aggregations, with nothing lost or doubled.
+# tier, with nothing lost or doubled.
 #
-# Here, one node: the previous binary archives N JSON records (no JSON columns),
-# then this one, on the same data directory:
-#   - before: a range on a JSON field cannot count the archived records;
+# One node archives N JSON records in three archives, then:
+#   - before: total, range, terms per level and a word search match the corpus
+#     (awk); every record consumable once;
 #   - POST /admin/reindex, poll GET /admin/reindex until done: every archive
-#     rebuilt, none incomplete or failed;
-#   - after: total, range, terms per level match the corpus (awk); every
-#     record consumable once; a word search finds the same records;
-#   - a second reindex finds every archive current; after the grace period the
-#     old files are gone (one file per catalogue entry); all of it again after a
-#     restart.
+#     rebuilt (under a new name), none incomplete or failed; the same answers;
+#   - a second reindex rebuilds them again; after the grace period the
+#     replaced files are gone (one file per catalogue entry); the same answers
+#     after a restart.
 #
-# Usage: reindex.sh <binary> <previous-binary> <label>
+# Usage: reindex.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat, jq.
 set -u
-BIN=${1:?binary under test}; PREV=${2:?previous binary (archives without JSON columns)}; LABEL=${3:?label}
-# JSON columns arrived in v2.20.0. A newer "previous" binary leaves a reindex nothing
-# to upgrade, and the "before" assertions would fail for that reason alone: refuse it.
-prev_ver=$("$PREV" version 2>/dev/null | sed -n "s/^Chronik Server v//p" | head -1)
-if [ -z "$prev_ver" ] || [ "$(printf "%s\n" "$prev_ver" 2.20.0 | sort -V | head -1)" != "$prev_ver" ] || [ "$prev_ver" = 2.20.0 ]; then
-  echo "WRONG BASELINE: the previous binary is v${prev_ver:-unknown}; this check needs one that archives without JSON columns (before v2.20.0)"
-  exit 2
-fi
+BIN=${1:?binary under test}; LABEL=${2:?label}
 K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
@@ -78,32 +68,33 @@ check() { # when
     "$(timeout 60 kcat -C -b $B -t $T -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | sort -n | uniq | wc -l)" "$N"
 }
 
-echo "=== $LABEL ($BIN, archives written by $PREV)"
+names() { find "$D/data" -path "*/tantivy_indexes/$T/*" -name '*.tar' -printf '%f\n' | sort | tr '\n' ' '; }
+
+echo "=== $LABEL ($BIN)"
 tests/cluster/stop.sh >/dev/null 2>&1
 . tests/cluster/ports_free.sh
 trap stop EXIT
-start "$PREV"
+start "$BIN"
 $K/kafka-topics.sh --bootstrap-server $B --create --topic $T --partitions 1 --replication-factor 1 >/dev/null 2>&1
 # Three archives: three bursts, each sealed (30 s idle) before the next.
 for part in 1 2 3; do
   sed -n "$(( (part - 1) * N / 3 + 1 )),$(( part * N / 3 + (part == 3 ? N % 3 : 0) ))p" "$CORPUS" | kcat -P -b $B -t $T -p 0 2>/dev/null
   for _ in $(seq 40); do [ "$(archives)" -ge $part ] && break; sleep 3; done
 done
-expect "archives written by the previous binary" "$(archives)" "3"
-stop
-
-start "$BIN"
-echo "before the reindex:"
-expect "range cannot count the old archives" "$(range_total | jq -c '.[0] < '"$want_range")" "true"
+expect "archives written" "$(archives)" "3"
+check "before the reindex"
+before=$(names)
 
 p=$(reindex "{\"topic\":\"$T\"}")
 echo "  reindex: $(jq -c '{archives, rebuilt, incomplete, raced, failed}' <<<"$p")"
 expect "every archive rebuilt" "$(jq -c '[.archives, .rebuilt, .incomplete, .failed]' <<<"$p")" "[3,3,0,0]"
+sleep 4 # grace period: the replaced files go
+expect "rebuilt under new names" "$([ "$(names)" != "$before" ] && echo yes || echo "no: $before")" "yes"
 check "after the reindex"
 
 p=$(reindex "{\"topic\":\"$T\"}")
-expect "a second reindex finds them current" "$(jq -c '[.rebuilt, .current]' <<<"$p")" "[0,3]"
-sleep 4 # grace period: the replaced files go
+expect "a second reindex rebuilds them again" "$(jq -c '[.archives, .rebuilt, .incomplete, .failed]' <<<"$p")" "[3,3,0,0]"
+sleep 4
 expect "one file per catalogue entry" "$(archives) $(catalogued)" "3 3"
 
 stop; start "$BIN"

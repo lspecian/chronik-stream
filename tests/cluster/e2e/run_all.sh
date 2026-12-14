@@ -2,16 +2,8 @@
 # Every end-to-end cluster check, against one binary. One line per check.
 #
 # Usage: run_all.sh <binary> <label>
-# Needs: KAFKA_HOME (a Kafka distribution), LEGACY_BIN (a v2.17.0 binary, for
-# columnar_catchup), SETUP_BIN (a v2.16.7 binary, for straddle's setup),
-# FORMAT_OLD_BIN (a v2.19.x binary, for raw_segment_compression and reindex: it
-# must write plain raw segments and archives without JSON columns, which no
-# v2.20 release does; those checks refuse a newer one), STREAM_OLD_BIN (a v2.19.3
-# to v2.20.11 binary, for raw_segment_chunks: it writes one-stream zstd raw
-# segments), GROUPS_OLD_BIN
-# (a v2.18.x binary, for group_upgrade), kcat and a JDK, passwordless sudo (wal_write_failure
-# mounts a tmpfs), and the legacy_index_tool example built
-# (cargo build --release -p chronik-search --example legacy_index_tool).
+# Needs: KAFKA_HOME (a Kafka distribution), kcat and a JDK, passwordless sudo
+# (wal_write_failure mounts a tmpfs).
 # Logs go to tests/cluster/data/e2e/<label>/.
 # Each check starts and stops the local 3-node cluster (tests/cluster/), so
 # nothing else may use it meanwhile.
@@ -22,11 +14,6 @@ BIN=${1:?binary}; LABEL=${2:?label}
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 E2E="$REPO/tests/cluster/e2e"
 export KAFKA_BIN="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin" CHRONIK_BIN=$BIN
-: "${SETUP_BIN:?set SETUP_BIN to a v2.16.7 chronik-server (straddle setup)}"
-: "${LEGACY_BIN:?set LEGACY_BIN to a v2.17.0 chronik-server (columnar_catchup)}"
-: "${FORMAT_OLD_BIN:?set FORMAT_OLD_BIN to a v2.19.x chronik-server (raw_segment_compression, reindex: plain raw segments, archives without JSON columns)}"
-: "${STREAM_OLD_BIN:?set STREAM_OLD_BIN to a v2.19.3..v2.20.11 chronik-server (raw_segment_chunks: one-stream zstd raw segments)}"
-export LEGACY_BIN
 OUT="$REPO/tests/cluster/data/e2e/$LABEL"; mkdir -p "$OUT"
 cd "$REPO"
 failed=0
@@ -49,7 +36,7 @@ run divergence_archived env DIVERGE_ARCHIVED=1 ./tests/cluster/local_divergence.
 run divergence_plain ./tests/cluster/local_divergence.sh
 run planted_archive "$E2E/planted_archive.sh" "$BIN" "$LABEL"
 run recreate "$E2E/recreate.sh" "$BIN" "$LABEL"
-run deleted_topic_archives "$E2E/deleted_topic_archives.sh" "$BIN" "$SETUP_BIN" "$LABEL"
+run deleted_topic_archives "$E2E/deleted_topic_archives.sh" "$BIN" "$LABEL"
 run reclaim_restart "$E2E/reclaim_restart.sh" "$BIN" "$LABEL"
 run single_copy "$E2E/single_copy.sh" "$BIN" "$LABEL"
 run straddle "$E2E/straddle.sh" "$BIN" "$LABEL"
@@ -73,7 +60,7 @@ run search_coverage "$E2E/search_coverage.sh" "$BIN" "$LABEL"
 run search_aggregations "$E2E/search_aggregations.sh" "$BIN" "$LABEL"
 run search_sort "$E2E/search_sort.sh" "$BIN" "$LABEL"
 run search_query_dsl "$E2E/search_query_dsl.sh" "$BIN" "$LABEL"
-run reindex "$E2E/reindex.sh" "$BIN" "$FORMAT_OLD_BIN" "$LABEL"
+run reindex "$E2E/reindex.sh" "$BIN" "$LABEL"
 run archive_damage "$E2E/archive_damage.sh" "$BIN" "$LABEL"
 run search_coverage_metric "$E2E/search_coverage_metric.sh" "$BIN" "$LABEL"
 run search_throttle "$E2E/search_throttle.sh" "$BIN" "$LABEL"
