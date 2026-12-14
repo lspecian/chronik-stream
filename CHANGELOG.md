@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.0] - 2026-12-14
+
+**This version does not read data written by earlier versions. Start every
+node from an empty data directory** (and, on a remote object store, an empty
+prefix); back up what you need first. Its catalog log and snapshots are of a
+new format (commands 2, snapshots 3): an entry of the old one applies as
+nothing and logs an error, so a node started on a 2.22.x data directory
+comes up without its topics. Archives written by 2.22.x keep the old bounds
+and pattern-list formats, which are not read either.
+
+### Removed
+
+- **Readers of formats no current version writes**: `.tar.gz` archives,
+  raw segments that are not chunked, the RealtimeIndexer's index directories,
+  archives of older schemas (and merging archives of mixed schemas), the WAL
+  record format V1, the pre-catalog metadata import, the shared-prefix
+  archive adoption and the rollout switches for catalog group offsets.
+  `POST /admin/reindex` always rebuilds: its `force` field and the
+  `current` count of `GET /admin/reindex` are gone.
+- **`chronik-server compact`** and the WAL compactor behind it. Its
+  strategies only acted on V1 records, which nothing has written since
+  v1.3.36. Topic compaction (`cleanup.policy=compact`) and the automatic
+  metadata WAL compaction are separate and unchanged.
+- **Upgrade checks** (`rolling_upgrade.sh`, `group_upgrade.sh`): every e2e
+  check runs against one binary.
+
 ### Fixed
 
 - **Objects over 5 GB upload to S3.** Every upload was a single PUT, which
@@ -34,9 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before. On 1B records (16 archives) the two queries answer in 0.52 s and
   0.48 s cold, reading 31 MB and 63 MB, with the same counts. On a remote
   archive a pattern with a fixed start (`c.che`) now uses the list too when
-  its literal is indexed. Archives written before this version are searched by
-  walking the term dictionary until they are reindexed (`POST
-  /admin/reindex {"force": true}`).
+  its literal is indexed.
 
 - **A reindexed archive is one Tantivy segment.** A reindex (and the
   automatic repair of a damaged archive, which rebuilds it the same way)
@@ -173,9 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CHRONIK_SEARCH_REMOTE_CACHE_BYTES`, 1 GB; 0 keeps none). 400K records on
   SeaweedFS: a term query read 2.0 MB of 29.8 MB of archives, with the same
   answers as a whole download for terms, phrases, keyword filters, ranges,
-  aggregations, sorts, match_all and wildcards. Archives written before
-  hotcaches are still downloaded whole (a reindex rewrites them); older
-  binaries read the new archives (they skip the extra tar entry). Up to 32
+  aggregations, sorts, match_all and wildcards. Up to 32
   archives are searched at once on a remote store (8 on local disk).
   `CHRONIK_SEARCH_RANGE_READS=never` restores whole downloads. Metrics
   `chronik_search_remote_reads_total`, `_read_bytes_total`,
@@ -227,9 +249,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Bounds files (`<segment>.bounds`) lead with a directory of their
     columns, so a search reads the one column it needs instead of all of
     them (Q78: 94 → 50 MB of bounds). The directory is in the archive's
-    hotcache, so it costs no GET of its own. Format `CKB2`; archives
-    written up to v2.22.x hold `CKB1`, which is not read (their ranges and
-    sorts take the slow path): rebuild them with `POST /admin/reindex {"force": true}`.
+    hotcache, so it costs no GET of its own.
 
 - **A count's time window over a whole archive fetches no column.** Before
   a count runs on a remote archive, the columns its filters read are fetched
@@ -273,11 +293,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read 16%). 100M records on SeaweedFS, cold queries after a restart and a
   page-cache drop: geomean 2.86 s → 2.04 s, 67 of 77 queries faster. On local
   disk it costs: cold 131 → 165 ms, hot 46 → 70 ms, many-word matches,
-  phrases and regexps up to 6x slower hot. **Older archives cannot be read**
-  and are not detected (a binary of the other format finds no terms and
-  answers 0 hits): rebuild them from the raw tier with
-  `POST /admin/reindex {"force": true}` on each node. Older binaries cannot
-  read the new archives.
+  phrases and regexps up to 6x slower hot.
   Decoded dictionary blocks are now kept between lookups (Tantivy fork,
   `CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES`, default 256 MB): a lookup
   decompressed its block and decoded every term up to its own, half the CPU
@@ -358,7 +374,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of 119–129 GiB and spent 12% less time building archives.
 - **Merges stand aside while the indexer is behind.** With more sealed
   segments waiting than the indexer prepares at once, a merge pass starts
-  no further merge (and no archive upgrade) and resumes once it has caught
+  no further merge and resumes once it has caught
   up, at most `CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS` (1800) later: during a
   bulk load, 1 GB merges rewrote already searchable archives with the disk
   and CPU the unarchived records needed.
