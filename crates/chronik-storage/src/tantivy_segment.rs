@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::fs::{self, File};
 use std::sync::Arc;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
 
 /// Tantivy schema fields for storing CanonicalRecord
 #[derive(Debug, Clone)]
@@ -736,7 +735,7 @@ impl TantivySegmentWriter {
             let temp_dir = crate::scratch::tempdir()
                 .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
 
-            // Serialize to tar.gz (BLOCKING: 391ms fsync, but now won't block WAL)
+            // Serialize to a tar (blocking I/O, off the async workers)
             self.commit_and_serialize(temp_dir.path())
         })
         .await
@@ -746,7 +745,7 @@ impl TantivySegmentWriter {
         let tar_gz_path_clone = tar_gz_path.clone();
         let file_data = tokio::task::spawn_blocking(move || {
             fs::read(&tar_gz_path_clone)
-                .map_err(|e| Error::Internal(format!("Failed to read tar.gz: {}", e)))
+                .map_err(|e| Error::Internal(format!("Failed to read archive: {}", e)))
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
@@ -883,75 +882,6 @@ impl TantivySegmentReader {
         &self.metadata
     }
 
-    /// Deserialize a segment from a tar.gz file
-    pub fn from_tar_gz(tar_gz_path: &Path) -> Result<Self> {
-        // Create temp directory for extraction
-        let temp_dir = crate::scratch::tempdir()
-            .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
-
-        // Open and decompress tar.gz
-        let tar_file = File::open(tar_gz_path)
-            .map_err(|e| Error::Internal(format!("Failed to open tar.gz: {}", e)))?;
-        let dec = GzDecoder::new(tar_file);
-        let mut archive = tar::Archive::new(dec);
-
-        // Extract all files
-        archive.unpack(temp_dir.path())
-            .map_err(|e| Error::Internal(format!("Failed to unpack tar: {}", e)))?;
-
-        // Read metadata
-        let metadata_path = temp_dir.path().join("metadata.json");
-        let metadata_content = fs::read_to_string(&metadata_path)
-            .map_err(|e| Error::Internal(format!("Failed to read metadata: {}", e)))?;
-        let metadata: SegmentMetadata = serde_json::from_str(&metadata_content)
-            .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
-
-        // Open index
-        let index_path = temp_dir.path().join("index");
-        let (_schema, schema_fields) = SchemaFields::build_schema();
-        let index = Index::open_in_dir(&index_path)
-            .map_err(|e| Error::Internal(format!("Failed to open index: {}", e)))?;
-        text_analysis::register_analyzer(&index);
-        let reader = archived_reader(&index)
-            .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
-
-        Ok(Self { index, reader, schema_fields, metadata, remote: false })
-    }
-
-    /// Deserialize a segment from tar.gz bytes (in-memory)
-    /// This is more efficient than from_tar_gz() when data is already in memory
-    pub fn from_tar_gz_bytes(tar_gz_bytes: &[u8]) -> Result<Self> {
-        // Create temp directory for extraction
-        let temp_dir = crate::scratch::tempdir()
-            .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
-
-        // Decompress tar.gz from memory
-        let dec = GzDecoder::new(tar_gz_bytes);
-        let mut archive = tar::Archive::new(dec);
-
-        // Extract all files
-        archive.unpack(temp_dir.path())
-            .map_err(|e| Error::Internal(format!("Failed to unpack tar: {}", e)))?;
-
-        // Read metadata
-        let metadata_path = temp_dir.path().join("metadata.json");
-        let metadata_content = fs::read_to_string(&metadata_path)
-            .map_err(|e| Error::Internal(format!("Failed to read metadata: {}", e)))?;
-        let metadata: SegmentMetadata = serde_json::from_str(&metadata_content)
-            .map_err(|e| Error::Internal(format!("Failed to parse metadata: {}", e)))?;
-
-        // Open index
-        let index_path = temp_dir.path().join("index");
-        let (_schema, schema_fields) = SchemaFields::build_schema();
-        let index = Index::open_in_dir(&index_path)
-            .map_err(|e| Error::Internal(format!("Failed to open index: {}", e)))?;
-        text_analysis::register_analyzer(&index);
-        let reader = archived_reader(&index)
-            .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?;
-
-        Ok(Self { index, reader, schema_fields, metadata, remote: false })
-    }
-
     /// Open an archive written as a plain tar, in place: the index files are
     /// slices of `bytes` (a memory-mapped file or a downloaded object), with
     /// nothing unpacked.
@@ -1000,99 +930,16 @@ impl TantivySegmentReader {
         Ok(Self { index, reader, schema_fields, metadata, remote: false })
     }
 
-    /// Open an archive from its downloaded bytes, whichever format it is in: a
-    /// plain tar opens in place; a `.tar.gz` written by an earlier version is
-    /// unpacked as before.
+    /// Open an archive from its downloaded bytes, in place.
     pub fn from_archive_bytes(bytes: bytes::Bytes) -> Result<Self> {
-        if crate::tar_directory::is_gzip(&bytes) {
-            Self::from_tar_gz_bytes(&bytes)
-        } else {
-            Self::open_tar(crate::tar_directory::owned(bytes))
-        }
+        Self::open_tar(crate::tar_directory::owned(bytes))
     }
 
-    /// Open a plain-tar archive on local disk in place (memory-mapped).
-    /// `Ok(None)` for a `.tar.gz`, which has to be unpacked to be read.
-    pub fn open_tar_file(path: &Path) -> Result<Option<Self>> {
+    /// Open an archive on local disk in place (memory-mapped).
+    pub fn open_tar_file(path: &Path) -> Result<Self> {
         let bytes = crate::tar_directory::map_file(path)
             .map_err(|e| Error::Internal(format!("Failed to map {}: {}", path.display(), e)))?;
-        if crate::tar_directory::is_gzip(bytes.as_slice()) {
-            return Ok(None);
-        }
-        Self::open_tar(bytes).map(Some)
-    }
-
-    /// Open a local archive in either format: a plain tar in place, a
-    /// `.tar.gz` by unpacking it.
-    pub fn open_archive_file(path: &Path) -> Result<Self> {
-        match Self::open_tar_file(path)? {
-            Some(reader) => Ok(reader),
-            None => Self::from_tar_gz(path),
-        }
-    }
-
-    /// Download segment from object store and open
-    pub async fn from_object_store(
-        object_store: Arc<dyn ObjectStore>,
-        object_key: &str,
-    ) -> Result<Self> {
-        // Download from object store
-        let data = object_store.get(object_key)
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to download from object store: {}", e)))?;
-
-        // Either format: a plain tar is read from the downloaded bytes in
-        // place, a .tar.gz (an earlier version's) is unpacked.
-        Self::from_archive_bytes(data)
-    }
-
-    /// Download a segment from the object store and extract it into `dest_dir`
-    /// (a caller-owned, PERSISTENT directory), then open it.
-    ///
-    /// Unlike [`from_object_store`], which extracts into a `TempDir` that is
-    /// deleted the instant it returns — leaving the reader backed by unlinked
-    /// files — the extracted index here lives for the reader's whole lifetime,
-    /// and the directory doubles as a cross-query cache: if `dest_dir` already
-    /// holds a fully-extracted index (marked by a `.ready` sentinel) the
-    /// download and unpack are skipped. Cache key correctness is the caller's
-    /// job — key `dest_dir` by the segment's object key, which is immutable for
-    /// a given offset range (a growing topic produces new keys, so the cache
-    /// never serves stale data for real appends).
-    pub async fn from_object_store_cached(
-        object_store: Arc<dyn ObjectStore>,
-        object_key: &str,
-        dest_dir: &Path,
-    ) -> Result<Self> {
-        let index_dir = dest_dir.join("index");
-        let ready = dest_dir.join(".ready");
-
-        if !ready.exists() {
-            let data = object_store.get(object_key)
-                .await
-                .map_err(|e| Error::Internal(format!("Failed to download from object store: {}", e)))?;
-            let dest = dest_dir.to_path_buf();
-            // Extraction is blocking I/O — keep it off the async worker.
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let _ = fs::remove_dir_all(&dest);
-                fs::create_dir_all(&dest)
-                    .map_err(|e| Error::Internal(format!("Failed to create cache dir: {}", e)))?;
-                let dec = GzDecoder::new(data.as_ref());
-                let mut archive = tar::Archive::new(dec);
-                archive.unpack(&dest)
-                    .map_err(|e| Error::Internal(format!("Failed to unpack tar: {}", e)))?;
-                fs::write(dest.join(".ready"), b"")
-                    .map_err(|e| Error::Internal(format!("Failed to write ready marker: {}", e)))?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("Extraction task join error: {}", e)))??;
-        }
-
-        let metadata_content = fs::read_to_string(dest_dir.join("metadata.json"))
-            .map_err(|e| Error::Internal(format!("Failed to read cached metadata: {}", e)))?;
-        let metadata: SegmentMetadata = serde_json::from_str(&metadata_content)
-            .map_err(|e| Error::Internal(format!("Failed to parse cached metadata: {}", e)))?;
-        Self::open(&index_dir, metadata)
+        Self::open_tar(bytes)
     }
 
     pub fn query_by_offset_range(&self, start: i64, end: i64) -> Result<Vec<CanonicalRecordEntry>> {
@@ -1267,7 +1114,7 @@ mod tests {
         }
         w.write_batch(&batch).unwrap();
         let (path, _) = w.commit_and_serialize(&out.path().join("a")).unwrap();
-        let reader = TantivySegmentReader::open_archive_file(&path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&path).unwrap();
         let index = reader.index();
         let schema = index.schema();
 
@@ -1316,7 +1163,7 @@ mod tests {
             }
             w.write_batch(&batch).unwrap();
             let (path, _) = w.commit_and_serialize(&out.path().join(name)).unwrap();
-            TantivySegmentReader::open_archive_file(&path).unwrap()
+            TantivySegmentReader::open_tar_file(&path).unwrap()
         };
         let count = |reader: &TantivySegmentReader, query: &str| {
             let index = reader.index();
@@ -1376,7 +1223,7 @@ mod tests {
         assert!(kinds(&ram).iter().any(|k| k == "<segment>.patterns"));
         assert!(kinds(&ram).iter().any(|k| k == "<segment>.bounds"));
 
-        let (r, d) = (TantivySegmentReader::open_archive_file(&ram).unwrap(), TantivySegmentReader::open_archive_file(&disk).unwrap());
+        let (r, d) = (TantivySegmentReader::open_tar_file(&ram).unwrap(), TantivySegmentReader::open_tar_file(&disk).unwrap());
         r.verify().unwrap();
         assert_eq!(r.metadata().record_count, d.metadata().record_count);
         assert_eq!(r.query_by_offset_range(0, 5_000).unwrap().len(), 5_000);
@@ -1794,12 +1641,12 @@ mod tests {
         writer.write_batch(&canonical).unwrap();
         let (tar_gz_path, _metadata) = writer.commit_and_serialize(&output_dir).unwrap();
 
-        // Verify tar.gz file exists
+        // The archive exists
         assert!(tar_gz_path.exists());
         assert!(tar_gz_path.to_str().unwrap().ends_with(".tar"));
 
         // Deserialize
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
 
         // Verify metadata
         assert_eq!(reader.metadata.topic, "test-topic");
@@ -1836,7 +1683,7 @@ mod tests {
         writer.write_batch(&canonical).unwrap();
         let (tar_gz_path, _) = writer.commit_and_serialize(&temp_dir.path().join("out")).unwrap();
 
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
         let index = reader.index();
         let json = index.schema().get_field(crate::json_index::JSON_FIELD).unwrap();
 
@@ -1861,8 +1708,6 @@ mod tests {
         let mut absent = tantivy::Term::from_field_json_path(json, "marker", true);
         absent.append_type_and_str(&analyzed("zzzneverwrittenzzz"));
         assert!(!filter.may_contain(json.field_id(), absent.serialized_value_bytes()));
-        // from_tar_gz unpacks into a temp dir it has already removed; its own
-        // open reader still works, a new one cannot take the lock.
         let searcher = reader.reader.searcher();
         let count = |path: &str, word: &str| {
             // Terms are analyzed at index time (lowercase, stop words, stem).
@@ -1903,7 +1748,7 @@ mod tests {
         assert!(file_size > 0);
 
         // Deserialize and query
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
         let results = reader.query_by_offset_range(1000, 1500).unwrap();
         assert_eq!(results.len(), 500);
     }
@@ -1920,7 +1765,7 @@ mod tests {
         let (tar_gz_path, _metadata) = writer.commit_and_serialize(&output_dir).unwrap();
 
         // Deserialize and verify all records
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
         let results = reader.query_by_offset_range(0, 20).unwrap();
 
         assert_eq!(results.len(), 20);
@@ -1940,7 +1785,6 @@ mod tests {
 #[cfg(test)]
 mod archive_tests {
     use super::*;
-    use flate2::Compression;
 
     fn metadata_file(dir: &Path) -> PathBuf {
         let path = dir.join("metadata.json");
@@ -1960,7 +1804,7 @@ mod archive_tests {
         let missing = temp.path().join("index-that-was-never-created");
 
         let err = TantivySegmentWriter::write_archive(
-            &temp.path().join("out.tar.gz"),
+            &temp.path().join("out.tar"),
             &missing,
             &metadata_path,
         )
@@ -1997,10 +1841,8 @@ mod archive_tests {
             .starts_with("unreadable"));
     }
 
-    /// The archive must be a complete, independently readable gzip stream. The
-    /// previous code called `tar.finish()` and let the `GzEncoder` drop, which
-    /// flushes best-effort and discards the error, so a truncated archive would
-    /// have surfaced later as a corrupt cold segment rather than here.
+    /// The archive must be a complete tar: one cut short by an unflushed writer
+    /// would surface later as a corrupt cold segment rather than here.
     #[test]
     fn the_archive_is_a_complete_tar_holding_the_whole_index() {
         let temp = tempfile::tempdir().unwrap();
@@ -2012,10 +1854,8 @@ mod archive_tests {
             .unwrap();
         let (tar_gz_path, metadata) = writer.commit_and_serialize(&output_dir).unwrap();
 
-        // A plain tar now (opened in place, not unpacked). List it whole: an
-        // archive cut short by an unflushed writer fails here.
+        // List it whole: an archive cut short fails here.
         let file = File::open(&tar_gz_path).unwrap();
-        assert!(!crate::tar_directory::is_gzip(&std::fs::read(&tar_gz_path).unwrap()), "no longer gzip");
         let mut archive = tar::Archive::new(file);
         let entries: Vec<String> = archive
             .entries()
@@ -2034,38 +1874,27 @@ mod archive_tests {
 
         // And the index must still open and answer from the archive, which is
         // what the cold read path does.
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
         assert_eq!(reader.metadata().record_count, 250);
         assert_eq!(metadata.record_count, 250);
         assert_eq!(reader.query_by_offset_range(0, 250).unwrap().len(), 250);
     }
 
-    /// Archives written by earlier versions are `.tar.gz`; they still open,
-    /// from a file and from downloaded bytes (the fetch path), and a plain tar
-    /// opens from bytes too.
+    /// An archive opens from its file and from downloaded bytes (the fetch
+    /// path) alike.
     #[test]
-    fn archives_of_either_format_open() {
-        use std::io::Write;
+    fn an_archive_opens_from_a_file_and_from_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let mut writer = TantivySegmentWriter::new("logs".to_string(), 0, 0).unwrap();
         writer.write_batch(&tests::create_test_canonical_record(0, 40)).unwrap();
         let (tar_path, _) = writer.commit_and_serialize(&temp.path().join("out")).unwrap();
         let tar = std::fs::read(&tar_path).unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&tar).unwrap();
-        let gz = gz.finish().unwrap();
-        let gz_path = temp.path().join("old.tar.gz");
-        std::fs::write(&gz_path, &gz).unwrap();
-
         for reader in [
-            TantivySegmentReader::open_archive_file(&tar_path).unwrap(),
-            TantivySegmentReader::open_archive_file(&gz_path).unwrap(),
+            TantivySegmentReader::open_tar_file(&tar_path).unwrap(),
             TantivySegmentReader::from_archive_bytes(bytes::Bytes::from(tar)).unwrap(),
-            TantivySegmentReader::from_archive_bytes(bytes::Bytes::from(gz)).unwrap(),
         ] {
             assert_eq!(reader.query_by_offset_range(0, 40).unwrap().len(), 40);
         }
-        assert!(TantivySegmentReader::open_tar_file(&gz_path).unwrap().is_none(), "gzip is not opened in place");
     }
 
     /// The same path driven through enough batches to make Tantivy flush more
@@ -2096,7 +1925,7 @@ mod archive_tests {
 
         assert_eq!(metadata.record_count, batches * per_batch);
 
-        let reader = TantivySegmentReader::open_archive_file(&tar_gz_path).unwrap();
+        let reader = TantivySegmentReader::open_tar_file(&tar_gz_path).unwrap();
         assert_eq!(
             reader
                 .query_by_offset_range(0, (batches * per_batch) as i64)

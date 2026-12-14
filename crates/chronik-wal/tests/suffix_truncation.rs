@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use chronik_wal::config::WalConfig;
-use chronik_wal::{WalManager, WalRecord};
+use chronik_wal::WalManager;
 
 fn segment_path(dir: &Path, topic: &str, partition: i32, segment_id: u64) -> PathBuf {
     dir.join(topic)
@@ -46,14 +46,7 @@ async fn readable_offsets(manager: &WalManager, topic: &str, partition: i32) -> 
         .await
         .expect("read")
         .iter()
-        .flat_map(|record| match record {
-            WalRecord::V2 {
-                base_offset,
-                last_offset,
-                ..
-            } => (*base_offset..=*last_offset).collect::<Vec<_>>(),
-            WalRecord::V1 { offset, .. } => vec![*offset],
-        })
+        .flat_map(|record| record.get_base_offset()..=record.get_last_offset())
         .collect()
 }
 

@@ -93,15 +93,11 @@ pub struct ReindexRequest {
     /// One topic; all topics when absent.
     #[serde(default)]
     pub topic: Option<String>,
-    /// Also rebuild archives that already have the current schema (a repair).
-    #[serde(default)]
-    pub force: bool,
 }
 
 /// Start rebuilding this node's archived search indexes from its raw tier,
-/// in the background (one archive at a time). Archives written before the
-/// JSON field had columns answer neither ranges nor aggregations until
-/// rebuilt. On a cluster each node holds its own archives: call each node.
+/// in the background (one archive at a time). On a cluster each node holds
+/// its own archives: call each node.
 async fn handle_reindex(
     State(state): State<AdminApiState>,
     body: Option<Json<ReindexRequest>>,
@@ -119,7 +115,7 @@ async fn handle_reindex(
     {
         // Running from now, so a second request cannot start another.
         let mut p = reindex.progress.lock().unwrap();
-        *p = chronik_storage::reindex::Progress { running: true, topic: request.topic.clone(), force: request.force, ..Default::default() };
+        *p = chronik_storage::reindex::Progress { running: true, topic: request.topic.clone(), ..Default::default() };
     }
     let grace = std::time::Duration::from_secs(
         std::env::var("CHRONIK_ARCHIVE_MERGE_GRACE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
@@ -127,11 +123,10 @@ async fn handle_reindex(
     tokio::spawn(chronik_storage::reindex::run(
         reindex.indexer.clone(),
         request.topic.clone(),
-        request.force,
         grace,
         reindex.progress.clone(),
     ));
-    (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true, "topic": request.topic, "force": request.force}))).into_response()
+    (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true, "topic": request.topic}))).into_response()
 }
 
 /// Progress of this node's reindex.

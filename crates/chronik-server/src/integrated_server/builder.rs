@@ -325,7 +325,6 @@ impl IntegratedKafkaServerBuilder {
             catalog,
             wal_metadata_store,
         ));
-        catalog_store.spawn_group_offsets_rollout();
         self.catalog_store = Some(catalog_store.clone());
         self.metadata_store = Some(catalog_store);
         Ok(())
@@ -459,7 +458,6 @@ impl IntegratedKafkaServerBuilder {
                         CatalogChange::Reset => state.topics().filter_map(|t| topic_event(&t.name)).collect(),
                         CatalogChange::AclsChanged
                         | CatalogChange::ScramChanged
-                        | CatalogChange::FeaturesChanged
                         | CatalogChange::NodeAddressChanged(_) => Vec::new(),
                     }
                 };
@@ -468,14 +466,6 @@ impl IntegratedKafkaServerBuilder {
                 }
             }
         });
-        // First boot after upgrading from the pre-catalog metadata: import what
-        // this node's metadata WAL holds, once.
-        {
-            let catalog = self.cluster_catalog.clone().context("cluster catalog not initialized")?;
-            let local = self.wal_metadata_store.clone().context("wal_metadata_store not initialized")?;
-            let dir = self.data_dir.as_ref().context("data_dir not initialized")?.join("catalog-raft");
-            crate::catalog_import::spawn(catalog, local, dir);
-        }
 
         // Single-node mode has no config listing brokers: register this one, so
         // the catalog can place partitions (it refuses to with no brokers).
@@ -491,7 +481,7 @@ impl IntegratedKafkaServerBuilder {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             };
-            if !catalog.wait_raft_caught_up(std::time::Duration::from_secs(30)).await {
+            if !catalog.wait_caught_up(std::time::Duration::from_secs(30)).await {
                 anyhow::bail!("single-node catalog did not elect itself within 30s");
             }
             store.register_broker(broker).await.context("registering this broker in the catalog")?;
@@ -553,13 +543,7 @@ impl IntegratedKafkaServerBuilder {
         let object_store_arc: Arc<dyn ObjectStoreTrait> = Arc::from(object_store);
         let (object_store_arc, shared_store) = if per_node {
             let shared: Arc<dyn ObjectStoreTrait> = Arc::from(ObjectStoreFactory::create(shared_config).await?);
-            // Copies an archive written at the shared prefix by an older version
-            // into the namespace in the background, serving it from the shared
-            // prefix until then.
-            let store = crate::object_store_layout::node_store(object_store_arc, shared.clone(), self.config.node_id as u64)
-                .await
-                .context("checking whether this node's namespace holds the shared archive")?;
-            (store, shared)
+            (object_store_arc, shared)
         } else {
             (object_store_arc.clone(), object_store_arc)
         };
@@ -930,26 +914,19 @@ impl IntegratedKafkaServerBuilder {
                 let before = epochs.snapshot(&topic_name, partition).len();
                 let mut unstamped = 0usize;
                 for wal_record in &records {
-                    if let WalRecord::V2 { flags, canonical_data, base_offset, .. } = wal_record {
-                        let leader_epoch =
-                            match CanonicalRecord::wal_payload_leader_epoch(*flags, canonical_data) {
-                                Ok(e) => e,
-                                Err(_) => continue,
-                            };
-                        // Batches written before RP-3 carry -1; observe_append
-                        // ignores those rather than inventing an epoch 0 at their
-                        // offset, so an upgraded cluster simply has no history
-                        // until its first stamped append.
-                        if leader_epoch < 0 {
-                            unstamped += 1;
-                        }
-                        epochs.observe_append(
-                            &topic_name,
-                            partition,
-                            leader_epoch,
-                            *base_offset,
-                        );
+                    let WalRecord::V2 { flags, canonical_data, base_offset, .. } = wal_record;
+                    let leader_epoch =
+                        match CanonicalRecord::wal_payload_leader_epoch(*flags, canonical_data) {
+                            Ok(e) => e,
+                            Err(_) => continue,
+                        };
+                    // A batch without a leader epoch carries -1; observe_append
+                    // ignores those rather than inventing an epoch 0 at their
+                    // offset.
+                    if leader_epoch < 0 {
+                        unstamped += 1;
                     }
+                    epochs.observe_append(&topic_name, partition, leader_epoch, *base_offset);
                 }
 
                 let after = epochs.snapshot(&topic_name, partition).len();
@@ -1103,24 +1080,6 @@ impl IntegratedKafkaServerBuilder {
                                     headers: None,
                                 });
                             }
-                        }
-                        WalRecord::V1 {
-                            offset,
-                            timestamp,
-                            key,
-                            value,
-                            ..
-                        } => {
-                            let key_str = key
-                                .as_deref()
-                                .and_then(|k| String::from_utf8(k.to_vec()).ok());
-                            docs.push(HotDoc {
-                                offset: *offset,
-                                timestamp: *timestamp,
-                                key: key_str,
-                                value: String::from_utf8_lossy(value).into_owned(),
-                                headers: None,
-                            });
                         }
                     }
                 }
@@ -1403,7 +1362,7 @@ impl IntegratedKafkaServerBuilder {
             };
 
             for wal_record in &records {
-                let WalRecord::V2 { flags, canonical_data, .. } = wal_record else { continue };
+                let WalRecord::V2 { flags, canonical_data, .. } = wal_record;
                 // A Kafka batch says in its attributes (bytes 21..23: 0x10
                 // transactional, 0x20 control) whether it matters here, so the
                 // rest are skipped without decoding them.
@@ -1678,18 +1637,6 @@ impl IntegratedKafkaServerBuilder {
 
         info!("WAL Indexer started successfully (interval: {}s)", self.config.wal_indexing_interval_secs);
         info!("  Segment index will track Tantivy segments for future query optimization");
-
-        // Retire the indexes the removed RealtimeIndexer left in
-        // {data_dir}/index: re-archive what the log still holds that no archive
-        // covers, then delete them (once, shortly after boot).
-        #[cfg(feature = "search")]
-        if let Some(fetch_handler) = self.fetch_handler.clone() {
-            crate::legacy_index_retirement::spawn(
-                std::path::PathBuf::from(&self.config.data_dir),
-                wal_indexer.clone(),
-                fetch_handler,
-            );
-        }
 
         // Embed archived records the vector indexes are missing: failed
         // seal-time embeds, and partitions this node received by repair.

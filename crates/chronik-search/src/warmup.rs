@@ -352,7 +352,7 @@ mod tests {
         };
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
-        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
 
         let cases = [
             (json!({"fuzzy":{"Body":{"value":"w00123456","fuzziness":2}}}), 0),
@@ -458,7 +458,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
         let query = json!({"fuzzy":{"Body":{"value":"omegaauditoraaaaaaabb","fuzziness":2}}});
-        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
         let dsl: crate::api::QueryDsl = serde_json::from_value(query.clone()).unwrap();
         let q = crate::handlers::build_tantivy_query(&dsl, &local.index().schema(), Some(local.index())).unwrap();
         let want = local.searcher().search(&*q, &tantivy::collector::Count).unwrap();
@@ -556,7 +556,7 @@ mod tests {
     /// would. A count visits every match and has the filters' columns fetched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn columns_are_warmed_for_counts_only() {
-        let (dir, tars) = crate::test_archives::archive_files(1, 20_000, |o| {
+        let (dir, tars) = crate::test_archives::archive_files_stamped(1, 20_000, |o| 1_700_000_000_000 + o, true, |o| {
             let level = ["INFO", "WARN", "ERROR"][o as usize % 3];
             json!({ "Body": format!("request {o} done"), "level": level, "ms": o * 7 % 1000 })
         });

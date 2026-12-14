@@ -408,11 +408,7 @@ impl BackendAdapter for ServerBackendAdapter {
             .into_iter()
             .enumerate()
             .map(|(rank, record)| {
-                // Extract offset from WalRecord enum variants
-                let record_offset = match &record {
-                    chronik_wal::WalRecord::V1 { offset, .. } => *offset,
-                    chronik_wal::WalRecord::V2 { base_offset, .. } => *base_offset,
-                };
+                let record_offset = record.get_base_offset();
 
                 
 

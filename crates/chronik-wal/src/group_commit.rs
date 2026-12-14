@@ -1089,11 +1089,8 @@ impl GroupCommitWal {
         record: WalRecord,
         acks: i16,
     ) -> Result<CommitWait> {
-        // v2.2.10: Extract offset metadata from WalRecord before serialization (for the commit callback)
-        let (base_offset, last_offset) = match &record {
-            WalRecord::V2 { base_offset, last_offset, .. } => (*base_offset, *last_offset),
-            WalRecord::V1 { offset, .. } => (*offset, *offset),  // V1 has single offset
-        };
+        // Offsets for the commit callback, taken before serialization
+        let (base_offset, last_offset) = (record.get_base_offset(), record.get_last_offset());
 
         // Serialize record
         let data = record.to_bytes()?;

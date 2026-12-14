@@ -145,7 +145,6 @@ Chronik already provides ~70% of an agent memory system at the substrate level:
 - Unified API on port 6092: `/_search`, `/_vector`, `/_sql`, `/_query`
 - Schema Registry (Confluent-compatible) for envelope validation
 - Multi-node Raft cluster + zero-downtime node add/remove
-- Log compaction (key-based, time-based, hybrid) — already in `chronik-wal/src/compaction.rs`
 - `merge_search_responses()` dedup pattern in `query_router.rs:710-758`
 
 **Missing for agent memory**:

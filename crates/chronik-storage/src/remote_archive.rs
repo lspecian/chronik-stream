@@ -1200,7 +1200,7 @@ mod tests {
                 let path = path.to_path_buf();
                 move || {
                     let remote = TantivySegmentReader::open_remote(&files).unwrap();
-                    let local = TantivySegmentReader::open_tar_file(&path).unwrap().unwrap();
+                    let local = TantivySegmentReader::open_tar_file(&path).unwrap();
                     let q = |r: &TantivySegmentReader| {
                         r.query_by_offset_range(1200, 1250).unwrap().into_iter().map(|e| (e.offset, e.value)).collect::<Vec<_>>()
                     };
@@ -1461,10 +1461,7 @@ mod tests {
         h.set_cksum();
         b.append_data(&mut h, "metadata.json", &b"{}"[..]).unwrap();
         store.put("old.tar", bytes::Bytes::from(b.into_inner().unwrap())).await.unwrap();
-        assert!(open(store.clone(), "old.tar", Arc::new(RangeCache::new(0))).await.unwrap().is_none());
-        // Nor a .tar.gz.
-        store.put("old.tar.gz", bytes::Bytes::from_static(&[0x1f, 0x8b, 8, 0, 0, 0])).await.unwrap();
-        assert!(open(store, "old.tar.gz", Arc::new(RangeCache::new(0))).await.unwrap().is_none());
+        assert!(open(store, "old.tar", Arc::new(RangeCache::new(0))).await.unwrap().is_none());
     }
 
     #[test]

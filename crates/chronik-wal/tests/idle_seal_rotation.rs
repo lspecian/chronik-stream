@@ -11,13 +11,9 @@ use std::path::{Path, PathBuf};
 use chronik_wal::config::WalConfig;
 use chronik_wal::WalManager;
 
-/// Base offset of a WAL record, whichever version it is.
+/// Base offset of a WAL record.
 fn base_offset_of(record: &chronik_wal::WalRecord) -> i64 {
-    use chronik_wal::WalRecord;
-    match record {
-        WalRecord::V2 { base_offset, .. } => *base_offset,
-        WalRecord::V1 { offset, .. } => *offset,
-    }
+    record.get_base_offset()
 }
 
 fn segment_path(dir: &Path, topic: &str, partition: i32, segment_id: u64) -> PathBuf {

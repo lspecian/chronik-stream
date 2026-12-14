@@ -28,22 +28,14 @@ use super::traits::{
 /// Encoding version of commands. New commands are appended to
 /// [`CatalogCommand`], which keeps the existing ones decodable by older nodes
 /// (an older node reads a new command as malformed and changes nothing), so
-/// this does not move when commands are added.
-pub const CATALOG_FORMAT_VERSION: u8 = 1;
+/// this moves only when a command is removed or reordered. Entries of another
+/// version are applied as malformed (nothing changes, an error is logged), so
+/// a node moving across it starts from a fresh catalog directory.
+pub const CATALOG_FORMAT_VERSION: u8 = 2;
 
-/// Encoding version of snapshots. 2 added capabilities, features and
-/// consumer-group offsets; 1 is still read.
-pub const CATALOG_SNAPSHOT_VERSION: u8 = 2;
-
-/// Consumer-group offsets live in the catalog (replicated), and groups are
-/// coordinated by the catalog leader. Enabled once every voter has merged its
-/// pre-catalog offsets under [`FEATURE_GROUP_OFFSETS_MIRROR`].
-pub const FEATURE_GROUP_OFFSETS: &str = "group-offsets";
-
-/// Every voter declared [`FEATURE_GROUP_OFFSETS`]: offset commands are accepted
-/// (commits are written to the catalog as well as on each node, and nodes merge
-/// their own offsets in) but offsets are still read on each node.
-pub const FEATURE_GROUP_OFFSETS_MIRROR: &str = "group-offsets-mirror";
+/// Encoding version of snapshots; it moves whenever the state's fields do.
+/// Only this version is read.
+pub const CATALOG_SNAPSHOT_VERSION: u8 = 3;
 
 /// A committed consumer-group offset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,18 +82,6 @@ pub struct AssignmentChange {
     pub expected_epoch: Option<i32>,
 }
 
-/// A topic as a node's pre-catalog metadata held it, for the one-time import
-/// when a cluster upgrades to the Raft catalog.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ImportedTopic {
-    pub name: String,
-    pub config: TopicConfig,
-    pub auto_created: bool,
-    pub created_at_ms: i64,
-    /// Assignments exactly as held, leader epochs included.
-    pub assignments: Vec<PartitionAssignment>,
-}
-
 /// An ISR report from a partition leader, fenced by its leader epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsrUpdate {
@@ -146,20 +126,9 @@ pub enum CatalogCommand {
     /// later snapshot) knows how to reach a node added at runtime.
     SetNodeAddress { node_id: u64, raft_addr: String },
     RemoveNodeAddress { node_id: u64 },
-    /// One-time import of pre-catalog metadata (see `ImportedTopic`). A topic
-    /// not yet in the catalog is added with its assignments as given; for one
-    /// that is, each partition takes the assignment with the higher leader
-    /// epoch, so several nodes' views merge and no epoch ever goes back.
-    ImportTopics { topics: Vec<ImportedTopic> },
-    /// The features a node's binary supports (sent by each node once caught
-    /// up). A feature is enabled only when every voter declares it.
-    DeclareCapabilities { node_id: u64, capabilities: Vec<String> },
-    EnableFeature { feature: String },
-    /// Committed offsets of one group (one OffsetCommit). With
-    /// `only_if_newer`, an entry replaces an existing one only if its commit
-    /// time is later (merging nodes' pre-catalog offsets), and offsets for
-    /// unknown topics are skipped instead of refused.
-    CommitOffsets { group_id: String, offsets: Vec<OffsetCommitEntry>, only_if_newer: bool },
+    /// Committed offsets of one group (one OffsetCommit). An offset for an
+    /// unknown topic or partition is refused.
+    CommitOffsets { group_id: String, offsets: Vec<OffsetCommitEntry> },
     /// Remove a group's offsets: these partitions, or all of them.
     DeleteOffsets { group_id: String, partitions: Option<Vec<(String, u32)>> },
 }
@@ -252,7 +221,6 @@ pub enum CatalogChange {
     NodeAddressChanged(u64),
     AclsChanged,
     ScramChanged,
-    FeaturesChanged,
     /// The whole catalog was replaced (a snapshot was installed): re-read everything.
     Reset,
 }
@@ -271,40 +239,8 @@ pub struct CatalogState {
     placement_cursor: u64,
     /// Index of the last applied command.
     applied_index: u64,
-    /// Snapshot 2: what each node's binary supports, the features enabled,
-    /// and committed consumer-group offsets keyed (group, topic, partition).
-    capabilities: BTreeMap<u64, BTreeSet<String>>,
-    features: BTreeSet<String>,
+    /// Committed consumer-group offsets keyed (group, topic, partition).
     offsets: BTreeMap<(String, String, u32), GroupOffset>,
-}
-
-/// Snapshot format 1 (before capabilities, features and offsets).
-#[derive(Deserialize)]
-struct CatalogStateV1 {
-    topics: BTreeMap<String, TopicMetadata>,
-    assignments: BTreeMap<(String, u32), PartitionAssignment>,
-    brokers: BTreeMap<i32, BrokerMetadata>,
-    acls: BTreeSet<AclKey>,
-    scram: BTreeMap<(String, i8), ScramCredentialRecord>,
-    node_addresses: BTreeMap<u64, String>,
-    placement_cursor: u64,
-    applied_index: u64,
-}
-
-impl From<CatalogStateV1> for CatalogState {
-    fn from(v: CatalogStateV1) -> Self {
-        CatalogState {
-            topics: v.topics,
-            assignments: v.assignments,
-            brokers: v.brokers,
-            acls: v.acls,
-            scram: v.scram,
-            node_addresses: v.node_addresses,
-            placement_cursor: v.placement_cursor,
-            applied_index: v.applied_index,
-            ..Default::default()
-        }
-    }
 }
 
 /// `AclBindingRecord` ordered, for a deterministic set.
@@ -357,22 +293,6 @@ impl CatalogState {
 
     pub fn applied_index(&self) -> u64 {
         self.applied_index
-    }
-
-    pub fn has_feature(&self, feature: &str) -> bool {
-        self.features.contains(feature)
-    }
-
-    /// Whether these nodes have all declared `capability`.
-    pub fn all_declare(&self, nodes: &[u64], capability: &str) -> bool {
-        !nodes.is_empty()
-            && nodes
-                .iter()
-                .all(|n| self.capabilities.get(n).map(|c| c.contains(capability)).unwrap_or(false))
-    }
-
-    pub fn declared(&self, node: u64, capability: &str) -> bool {
-        self.capabilities.get(&node).map(|c| c.contains(capability)).unwrap_or(false)
     }
 
     pub fn group_offset(&self, group: &str, topic: &str, partition: u32) -> Option<&GroupOffset> {
@@ -448,9 +368,6 @@ impl CatalogState {
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
         match bytes.split_first() {
             Some((&CATALOG_SNAPSHOT_VERSION, rest)) => bincode::deserialize(rest).map_err(|e| e.to_string()),
-            Some((&1, rest)) => bincode::deserialize::<CatalogStateV1>(rest)
-                .map(CatalogState::from)
-                .map_err(|e| e.to_string()),
             Some((v, _)) => Err(format!("catalog snapshot format {} is not supported", v)),
             None => Err("empty catalog snapshot".into()),
         }
@@ -544,33 +461,8 @@ impl CatalogState {
                 }
                 CatalogResult::Ok
             }
-            CatalogCommand::ImportTopics { topics } => {
-                CatalogResult::Items(topics.into_iter().map(|t| self.import_topic(index, term, t, &mut changes)).collect())
-            }
-            CatalogCommand::DeclareCapabilities { node_id, capabilities } => {
-                let declared: BTreeSet<String> = capabilities.into_iter().collect();
-                if self.capabilities.get(&node_id) != Some(&declared) {
-                    self.capabilities.insert(node_id, declared);
-                    changes.push(CatalogChange::FeaturesChanged);
-                }
-                CatalogResult::Ok
-            }
-            CatalogCommand::EnableFeature { feature } => {
-                if self.features.insert(feature) {
-                    changes.push(CatalogChange::FeaturesChanged);
-                }
-                CatalogResult::Ok
-            }
-            CatalogCommand::CommitOffsets { group_id, offsets, only_if_newer } => {
-                if !self.features.contains(FEATURE_GROUP_OFFSETS) && !self.features.contains(FEATURE_GROUP_OFFSETS_MIRROR) {
-                    CatalogResult::Err(CatalogError::InvalidConfig(format!(
-                        "neither {FEATURE_GROUP_OFFSETS_MIRROR} nor {FEATURE_GROUP_OFFSETS} is enabled"
-                    )))
-                } else {
-                    CatalogResult::Items(
-                        offsets.into_iter().map(|e| self.commit_offset(&group_id, e, only_if_newer)).collect(),
-                    )
-                }
+            CatalogCommand::CommitOffsets { group_id, offsets } => {
+                CatalogResult::Items(offsets.into_iter().map(|e| self.commit_offset(&group_id, e)).collect())
             }
             CatalogCommand::DeleteOffsets { group_id, partitions } => {
                 match partitions {
@@ -663,24 +555,16 @@ impl CatalogState {
         CatalogResult::Ok
     }
 
-    fn commit_offset(&mut self, group_id: &str, e: OffsetCommitEntry, only_if_newer: bool) -> Result<(), CatalogError> {
+    fn commit_offset(&mut self, group_id: &str, e: OffsetCommitEntry) -> Result<(), CatalogError> {
         let known = self
             .topics
             .get(&e.topic)
             .map(|t| e.partition < t.config.partition_count)
             .unwrap_or(false);
         if !known {
-            // A merge of pre-catalog offsets skips topics deleted since.
-            return if only_if_newer { Ok(()) } else { Err(CatalogError::UnknownPartition) };
+            return Err(CatalogError::UnknownPartition);
         }
         let key = (group_id.to_string(), e.topic, e.partition);
-        if only_if_newer {
-            if let Some(existing) = self.offsets.get(&key) {
-                if existing.commit_timestamp_ms >= e.commit_timestamp_ms {
-                    return Ok(());
-                }
-            }
-        }
         self.offsets.insert(
             key,
             GroupOffset { offset: e.offset, metadata: e.metadata, commit_timestamp_ms: e.commit_timestamp_ms },
@@ -870,73 +754,6 @@ impl CatalogState {
         Ok(())
     }
 
-    fn import_topic(
-        &mut self,
-        index: u64,
-        term: u64,
-        t: ImportedTopic,
-        changes: &mut Vec<CatalogChange>,
-    ) -> Result<(), CatalogError> {
-        if t.name.is_empty() || t.config.partition_count == 0 {
-            return Err(CatalogError::InvalidConfig(format!("cannot import '{}'", t.name)));
-        }
-        // Assignments are trusted as held — their replicas may name brokers
-        // not yet registered — but kept self-consistent: a known partition,
-        // a non-empty replica list, the leader a replica, the ISR within it.
-        let sane = |a: &PartitionAssignment| -> Option<PartitionAssignment> {
-            if a.topic != t.name || a.partition >= t.config.partition_count || a.replicas.is_empty() {
-                return None;
-            }
-            let leader = if a.replicas.contains(&a.leader_id) { a.leader_id } else { a.replicas[0] };
-            let mut isr: Vec<u64> = a.replicas.iter().copied().filter(|r| a.isr.contains(r)).collect();
-            if !isr.contains(&leader) {
-                isr.insert(0, leader);
-            }
-            Some(PartitionAssignment {
-                topic: a.topic.clone(),
-                partition: a.partition,
-                broker_id: leader as i32,
-                is_leader: true,
-                replicas: a.replicas.clone(),
-                leader_id: leader,
-                leader_epoch: a.leader_epoch.max(0),
-                isr,
-            })
-        };
-
-        if !self.topics.contains_key(&t.name) {
-            let now = timestamp(t.created_at_ms);
-            self.topics.insert(
-                t.name.clone(),
-                TopicMetadata {
-                    id: topic_id(term, index),
-                    name: t.name.clone(),
-                    config: t.config.clone(),
-                    created_at: now,
-                    updated_at: now,
-                    auto_created: t.auto_created,
-                },
-            );
-            changes.push(CatalogChange::TopicCreated(t.name.clone()));
-        }
-        let partition_count = self.topics[&t.name].config.partition_count;
-        for a in t.assignments.iter().filter_map(sane) {
-            if a.partition >= partition_count {
-                continue;
-            }
-            let key = (t.name.clone(), a.partition);
-            let newer = match self.assignments.get(&key) {
-                None => true,
-                Some(cur) => a.leader_epoch > cur.leader_epoch,
-            };
-            if newer {
-                changes.push(CatalogChange::AssignmentChanged { topic: t.name.clone(), partition: a.partition });
-                self.assignments.insert(key, a);
-            }
-        }
-        Ok(())
-    }
-
     fn update_isr(&mut self, u: IsrUpdate, changes: &mut Vec<CatalogChange>) -> Result<(), CatalogError> {
         let key = (u.topic.clone(), u.partition);
         let Some(cur) = self.assignments.get_mut(&key) else {
@@ -1065,41 +882,25 @@ mod tests {
         OffsetCommitEntry { topic: topic.into(), partition, offset, metadata: None, commit_timestamp_ms: ts }
     }
 
-    fn commit(group: &str, offsets: Vec<OffsetCommitEntry>, only_if_newer: bool) -> CatalogCommand {
-        CatalogCommand::CommitOffsets { group_id: group.into(), offsets, only_if_newer }
+    fn commit(group: &str, offsets: Vec<OffsetCommitEntry>) -> CatalogCommand {
+        CatalogCommand::CommitOffsets { group_id: group.into(), offsets }
     }
 
-    /// Offsets are refused until a feature is enabled, then replicated state:
-    /// unknown partitions refused, a merge keeps the newer commit, deleting the
-    /// topic or the group removes them.
+    /// Offsets are replicated state: unknown partitions refused, a later
+    /// commit replaces an earlier one, deleting the topic or the group
+    /// removes them.
     #[test]
-    fn group_offsets_follow_the_feature_and_the_topics() {
+    fn group_offsets_follow_the_topics() {
         let (mut s, mut i) = with_brokers(3);
         run(&mut s, &mut i, create("t", 2, 3));
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100)], false));
-        assert!(matches!(r, CatalogResult::Err(CatalogError::InvalidConfig(_))), "before the feature: {r:?}");
-        assert_eq!(s.group_offset("g", "t", 0), None);
+        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 4, 90)]));
+        assert_eq!(r, CatalogResult::Items(vec![Ok(())]));
 
-        run(&mut s, &mut i, CatalogCommand::DeclareCapabilities { node_id: 1, capabilities: vec![FEATURE_GROUP_OFFSETS.into()] });
-        assert!(!s.all_declare(&[1, 2], FEATURE_GROUP_OFFSETS));
-        run(&mut s, &mut i, CatalogCommand::DeclareCapabilities { node_id: 2, capabilities: vec![FEATURE_GROUP_OFFSETS.into()] });
-        assert!(s.all_declare(&[1, 2], FEATURE_GROUP_OFFSETS));
-        run(&mut s, &mut i, CatalogCommand::EnableFeature { feature: FEATURE_GROUP_OFFSETS_MIRROR.into() });
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 4, 90)], false));
-        assert_eq!(r, CatalogResult::Items(vec![Ok(())]), "mirrored commits are accepted");
-        run(&mut s, &mut i, CatalogCommand::EnableFeature { feature: FEATURE_GROUP_OFFSETS.into() });
-        assert!(s.has_feature(FEATURE_GROUP_OFFSETS));
-
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100), offset("t", 9, 1, 100), offset("nope", 0, 1, 100)], false));
+        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100), offset("t", 9, 1, 100), offset("nope", 0, 1, 100)]));
         assert_eq!(r, CatalogResult::Items(vec![Ok(()), Err(CatalogError::UnknownPartition), Err(CatalogError::UnknownPartition)]));
         assert_eq!(s.group_offset("g", "t", 0).map(|o| o.offset), Some(5));
-
-        // A merge (pre-catalog offsets) keeps the newer commit and skips unknown topics.
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 3, 50), offset("t", 1, 7, 50), offset("nope", 0, 1, 50)], true));
-        assert_eq!(r, CatalogResult::Items(vec![Ok(()), Ok(()), Ok(())]));
-        assert_eq!(s.group_offset("g", "t", 0).map(|o| o.offset), Some(5), "older merge entry replaced a newer commit");
-        assert_eq!(s.group_offset("g", "t", 1).map(|o| o.offset), Some(7));
-        run(&mut s, &mut i, commit("other", vec![offset("t", 0, 1, 10)], false));
+        run(&mut s, &mut i, commit("g", vec![offset("t", 1, 7, 110)]));
+        run(&mut s, &mut i, commit("other", vec![offset("t", 0, 1, 10)]));
         assert_eq!(s.group_offsets("g").len(), 2);
         assert_eq!(s.offset_groups(), BTreeSet::from(["g".to_string(), "other".to_string()]));
 
@@ -1110,39 +911,6 @@ mod tests {
 
         run(&mut s, &mut i, CatalogCommand::DeleteTopic { name: "t".into() });
         assert!(s.group_offsets("other").is_empty(), "a deleted topic's offsets survived");
-    }
-
-    /// A node upgraded from snapshot format 1 reads its old snapshot.
-    #[test]
-    fn a_format_1_snapshot_still_loads() {
-        #[derive(Serialize)]
-        struct V1<'a> {
-            topics: &'a BTreeMap<String, TopicMetadata>,
-            assignments: &'a BTreeMap<(String, u32), PartitionAssignment>,
-            brokers: &'a BTreeMap<i32, BrokerMetadata>,
-            acls: &'a BTreeSet<AclKey>,
-            scram: &'a BTreeMap<(String, i8), ScramCredentialRecord>,
-            node_addresses: &'a BTreeMap<u64, String>,
-            placement_cursor: u64,
-            applied_index: u64,
-        }
-        let (mut s, mut i) = with_brokers(3);
-        run(&mut s, &mut i, create("t", 3, 3));
-        let mut bytes = vec![1u8];
-        bytes.extend(bincode::serialize(&V1 {
-            topics: &s.topics,
-            assignments: &s.assignments,
-            brokers: &s.brokers,
-            acls: &s.acls,
-            scram: &s.scram,
-            node_addresses: &s.node_addresses,
-            placement_cursor: s.placement_cursor,
-            applied_index: s.applied_index,
-        }).unwrap());
-        let back = CatalogState::from_snapshot(&bytes).expect("format 1 decodes");
-        assert_eq!(back, s);
-        assert_eq!(CatalogState::from_snapshot(&s.to_snapshot()).unwrap(), s);
-        assert_eq!(s.to_snapshot()[0], CATALOG_SNAPSHOT_VERSION);
     }
 
     fn replicas_of(s: &CatalogState, topic: &str) -> Vec<Vec<u64>> {
@@ -1423,68 +1191,5 @@ mod tests {
         assert_eq!(a, c);
         assert_eq!(CatalogState::from_snapshot(&a.to_snapshot()).unwrap(), a);
         assert!(CatalogState::from_snapshot(&[42]).is_err());
-    }
-
-    /// (partition, replicas, leader, leader epoch, isr)
-    type Assignment = (u32, Vec<u64>, u64, i32, Vec<u64>);
-
-    fn imported(name: &str, partitions: u32, assignments: Vec<Assignment>) -> ImportedTopic {
-        ImportedTopic {
-            name: name.into(),
-            config: config(partitions, 3),
-            auto_created: false,
-            created_at_ms: 1_000,
-            assignments: assignments
-                .into_iter()
-                .map(|(p, replicas, leader, epoch, isr)| PartitionAssignment {
-                    topic: name.into(),
-                    partition: p,
-                    broker_id: leader as i32,
-                    is_leader: true,
-                    replicas,
-                    leader_id: leader,
-                    leader_epoch: epoch,
-                    isr,
-                })
-                .collect(),
-        }
-    }
-
-    /// Two nodes' pre-catalog views merge: unknown topics are added with their
-    /// epochs; for known partitions the higher epoch wins; nothing goes back.
-    #[test]
-    fn import_merges_views_by_leader_epoch() {
-        let mut s = CatalogState::default();
-        let mut i = 0;
-        // No broker registered: imported replicas are trusted as held.
-        let r = run(&mut s, &mut i, CatalogCommand::ImportTopics { topics: vec![
-            imported("a", 2, vec![(0, vec![1, 2, 3], 1, 4, vec![1, 2]), (1, vec![2, 3, 1], 9, 2, vec![2, 3])]),
-            imported("bad", 0, vec![]),
-        ]});
-        match r {
-            CatalogResult::Items(items) => {
-                assert_eq!(items[0], Ok(()));
-                assert!(items[1].is_err());
-            }
-            other => panic!("{:?}", other),
-        }
-        let p0 = s.assignment("a", 0).unwrap().clone();
-        assert_eq!((p0.leader_id, p0.leader_epoch, p0.isr.clone()), (1, 4, vec![1, 2]));
-        // A leader outside the replicas is repaired to the first replica.
-        assert_eq!(s.assignment("a", 1).unwrap().leader_id, 2);
-
-        // Node 2's view: p0 at an older epoch (ignored), p1 newer (taken).
-        run(&mut s, &mut i, CatalogCommand::ImportTopics { topics: vec![
-            imported("a", 2, vec![(0, vec![1, 2, 3], 3, 3, vec![3]), (1, vec![2, 3, 1], 3, 7, vec![3, 1])]),
-        ]});
-        assert_eq!(s.assignment("a", 0).unwrap().leader_epoch, 4);
-        let p1 = s.assignment("a", 1).unwrap();
-        assert_eq!((p1.leader_id, p1.leader_epoch, p1.isr.clone()), (3, 7, vec![3, 1]));
-        // Normal operation continues from the imported epoch.
-        run(&mut s, &mut i, CatalogCommand::RegisterBroker { broker: broker(1) });
-        run(&mut s, &mut i, CatalogCommand::RegisterBroker { broker: broker(2) });
-        run(&mut s, &mut i, CatalogCommand::RegisterBroker { broker: broker(3) });
-        run(&mut s, &mut i, CatalogCommand::SetAssignments { changes: vec![AssignmentChange { leader: Some(2), ..change("a", 0) }] });
-        assert_eq!(s.assignment("a", 0).unwrap().leader_epoch, 5);
     }
 }

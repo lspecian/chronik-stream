@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::timeout;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Replica fetches served, process-wide. Only ever used to sample the timing
 /// breakdown in `handle_fetch` rather than log every round trip (RP-9).
@@ -52,7 +52,6 @@ struct FetchState {
 /// Segment metadata for fetch operations
 #[derive(Clone, Debug)]
 struct SegmentInfo {
-    segment_id: String,
     base_offset: i64,
     last_offset: i64,
     object_key: String,
@@ -1255,146 +1254,33 @@ impl FetchHandler {
         // downloaded and deserialized, only to contribute nothing.
         'segments: for segment_info in &segments {
             // A segment the catalog names may not be in this node's store; it
-            // is one fewer source, not a failed fetch.
-            // The WalIndexer writes raw segments as bincode `Vec<CanonicalRecord>`
-            // — the WAL's own batches, with their original wire bytes. This tier
-            // only understood the older `Segment` container, so every read of an
-            // indexer-written segment failed to deserialize, the error ended the
-            // raw read, and archived records could only be served re-encoded by
-            // the parsed fallback (which the CRC rules above exist to avoid).
+            // is one fewer source, not a failed fetch. Only the chunks this
+            // fetch needs are read and decoded.
             let segment = match chronik_storage::archive::read_raw_segment(
                 self.object_store.as_ref(),
                 &segment_info.object_key,
             )
             .await
             {
-                Ok(chronik_storage::archive::RawSegment::Legacy(segment)) => *segment,
+                Ok(segment) => segment,
                 Err(e) => {
-                    // A segment the catalog names may not be in this node's store.
                     tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);
                     continue 'segments;
                 }
-                Ok(chronik_storage::archive::RawSegment::Canonical(canonicals)) => {
-                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
-                        break 'segments;
-                    }
-                    continue 'segments;
-                }
-                // Only the chunks this fetch needs are read and decoded.
-                Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
-                    let budget = (max_bytes as usize).saturating_sub(combined_bytes.len()).max(1);
-                    let canonicals = match segment
-                        .read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget)
-                        .await
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::warn!("RAW→SEGMENT: {}: {}", segment_info.object_key, e);
-                            continue 'segments;
-                        }
-                    };
-                    if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
-                        break 'segments;
-                    }
+            };
+            let budget = (max_bytes as usize).saturating_sub(combined_bytes.len()).max(1);
+            let canonicals = match segment
+                .read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("RAW→SEGMENT: {}: {}", segment_info.object_key, e);
                     continue 'segments;
                 }
             };
-
-            tracing::debug!(
-                "RAW→SEGMENT: segment {} has {} bytes of raw_kafka_batches",
-                segment_info.segment_id, segment.raw_kafka_batches.len()
-            );
-
-            if segment.raw_kafka_batches.is_empty() {
-                // Segment doesn't have raw bytes (v1 format or indexed-only)
-                // Cannot preserve CRC, need to fall back to parsed records
-                tracing::warn!(
-                    "RAW→SEGMENT: Segment {} has no raw_kafka_batches, cannot preserve CRC",
-                    segment_info.segment_id
-                );
-                // Serve what was gathered; the next fetch starts here and falls
-                // back to the parsed path for this segment.
-                if combined_bytes.is_empty() {
-                    return Ok(None);
-                }
+            if append_batches(&canonicals, &segment_info.object_key, fetch_offset, high_watermark, max_bytes, &mut combined_bytes)? {
                 break 'segments;
-            }
-
-            // CRITICAL FIX: Parse batch headers to filter by offset range
-            // We must ONLY include batches that overlap [fetch_offset, high_watermark)
-            // Otherwise we return wrong batches and clients see CRC errors!
-            let mut cursor_pos = 0;
-
-            while cursor_pos < segment.raw_kafka_batches.len() {
-                let batch_start = cursor_pos;
-
-                // Read batch header (minimum 61 bytes for v2 format)
-                if (segment.raw_kafka_batches.len() - batch_start) < 61 {
-                    // Not enough bytes for a valid batch
-                    break;
-                }
-
-                // Parse JUST the header to get offsets (without decoding records)
-                // Use manual big-endian byte parsing to avoid any trait complications
-                let base_offset = i64::from_be_bytes([
-                    segment.raw_kafka_batches[batch_start],
-                    segment.raw_kafka_batches[batch_start + 1],
-                    segment.raw_kafka_batches[batch_start + 2],
-                    segment.raw_kafka_batches[batch_start + 3],
-                    segment.raw_kafka_batches[batch_start + 4],
-                    segment.raw_kafka_batches[batch_start + 5],
-                    segment.raw_kafka_batches[batch_start + 6],
-                    segment.raw_kafka_batches[batch_start + 7],
-                ]);
-
-                let batch_length = i32::from_be_bytes([
-                    segment.raw_kafka_batches[batch_start + 8],
-                    segment.raw_kafka_batches[batch_start + 9],
-                    segment.raw_kafka_batches[batch_start + 10],
-                    segment.raw_kafka_batches[batch_start + 11],
-                ]);
-
-                // Read last_offset_delta at offset 23 (after base_offset, batch_length, partition_leader_epoch, magic, crc, attributes)
-                let last_offset_delta = i32::from_be_bytes([
-                    segment.raw_kafka_batches[batch_start + 23],
-                    segment.raw_kafka_batches[batch_start + 24],
-                    segment.raw_kafka_batches[batch_start + 25],
-                    segment.raw_kafka_batches[batch_start + 26],
-                ]);
-                let last_offset = base_offset + last_offset_delta as i64;
-
-                // Total batch size is: 12 bytes (base_offset + batch_length) + batch_length
-                let total_batch_size = 12 + batch_length as usize;
-
-                tracing::debug!(
-                    "RAW→BATCH: Found batch at offset {}, base_offset={}, last_offset={}, size={}",
-                    batch_start, base_offset, last_offset, total_batch_size
-                );
-
-                // Check if this batch overlaps with requested range [fetch_offset, high_watermark)
-                if last_offset >= fetch_offset && base_offset < high_watermark {
-                    // This batch is in range, include it
-                    if combined_bytes.len() + total_batch_size > max_bytes as usize && !combined_bytes.is_empty() {
-                        // Would exceed max_bytes, stop here
-                        break 'segments;
-                    }
-
-                    let batch_bytes = &segment.raw_kafka_batches[batch_start..batch_start + total_batch_size];
-                    combined_bytes.extend_from_slice(batch_bytes);
-
-                    tracing::debug!(
-                        "RAW→BATCH: Including {} bytes from batch {}-{}",
-                        total_batch_size, base_offset, last_offset
-                    );
-                } else {
-                    tracing::debug!(
-                        "RAW→BATCH: Skipping batch {}-{} (outside range {}-{})",
-                        base_offset, last_offset, fetch_offset, high_watermark
-                    );
-                }
-
-                // Move to next batch
-                cursor_pos = batch_start + total_batch_size;
             }
         }
 
@@ -1878,29 +1764,28 @@ impl FetchHandler {
         let mut records = Vec::new();
         for wal_record in wal_records {
             // Process WAL V2 records (CanonicalRecord batches)
-            if let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = &*wal_record {
-                match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
-                    Ok(canonical_record) => {
-                        // Extract individual records from the batch
-                        for entry in &canonical_record.records {
-                            // Filter by offset range
-                            if entry.offset >= fetch_offset {
-                                let storage_record = chronik_storage::Record {
-                                    offset: entry.offset,
-                                    timestamp: entry.timestamp,
-                                    key: entry.key.clone(),
-                                    value: entry.value.clone().unwrap_or_default(),
-                                    headers: entry.headers.iter()
-                                        .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
-                                        .collect(),
-                                };
-                                records.push(storage_record);
-                            }
+            let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = &*wal_record;
+            match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
+                Ok(canonical_record) => {
+                    // Extract individual records from the batch
+                    for entry in &canonical_record.records {
+                        // Filter by offset range
+                        if entry.offset >= fetch_offset {
+                            let storage_record = chronik_storage::Record {
+                                offset: entry.offset,
+                                timestamp: entry.timestamp,
+                                key: entry.key.clone(),
+                                value: entry.value.clone().unwrap_or_default(),
+                                headers: entry.headers.iter()
+                                    .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
+                                    .collect(),
+                            };
+                            records.push(storage_record);
                         }
                     }
-                    Err(e) => {
-                        warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
-                    }
+                }
+                Err(e) => {
+                    warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
                 }
             }
             // V1 records are skipped (legacy format from pre-v1.3.36)
@@ -1955,26 +1840,20 @@ impl FetchHandler {
             );
 
             // The WalIndexer's raw segment: the WAL's CanonicalRecords.
-            let canonical_records: std::sync::Arc<Vec<CanonicalRecord>> =
-                match chronik_storage::archive::read_raw_segment(self.object_store.as_ref(), &object_key).await {
-                    Ok(chronik_storage::archive::RawSegment::Canonical(records)) => records,
-                    Ok(chronik_storage::archive::RawSegment::Chunked(segment)) => {
-                        let budget = (max_bytes as usize).saturating_sub(bytes_fetched).max(1);
-                        match segment.read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget).await {
-                            Ok(records) => std::sync::Arc::new(records),
-                            Err(e) => {
-                                warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
-                                continue;
-                            }
-                        }
-                    }
-                    Ok(chronik_storage::archive::RawSegment::Legacy(_)) => {
-                        error!("S3→DESERIALIZE: {} is a legacy Segment, not canonical records", object_key);
-                        continue;
-                    }
+            let segment = match chronik_storage::archive::read_raw_segment(self.object_store.as_ref(), &object_key).await {
+                Ok(segment) => segment,
+                Err(e) => {
+                    warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
+                    continue; // Skip this segment, try others
+                }
+            };
+            let budget = (max_bytes as usize).saturating_sub(bytes_fetched).max(1);
+            let canonical_records: Vec<CanonicalRecord> =
+                match segment.read_range(self.object_store.as_ref(), fetch_offset, high_watermark, budget).await {
+                    Ok(records) => records,
                     Err(e) => {
                         warn!("S3→DOWNLOAD: Failed to read segment {}: {}", object_key, e);
-                        continue; // Skip this segment, try others
+                        continue;
                     }
                 };
 
@@ -2081,61 +1960,57 @@ impl FetchHandler {
 
         for wal_record in wal_records {
             // A Kafka-batch payload is the served batch itself: no decode.
-            if let chronik_wal::record::WalRecord::V2 {
+            let chronik_wal::record::WalRecord::V2 {
                 flags, canonical_data, base_offset, last_offset, ..
-            } = &**wal_record
-            {
-                if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
-                    if *last_offset >= fetch_offset && *base_offset < high_watermark {
-                        concatenated_bytes.extend_from_slice(canonical_data);
-                        batches_concatenated += 1;
-                    }
-                    continue;
+            } = &**wal_record;
+            if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+                if *last_offset >= fetch_offset && *base_offset < high_watermark {
+                    concatenated_bytes.extend_from_slice(canonical_data);
+                    batches_concatenated += 1;
                 }
+                continue;
             }
-            if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = &**wal_record {
-                match bincode::deserialize::<CanonicalRecord>(canonical_data) {
-                    Ok(canonical_record) => {
-                        // Verify this batch's records are in the requested range
-                        let base_offset = canonical_record.base_offset;
-                        let last_offset = canonical_record.last_offset();
+            match bincode::deserialize::<CanonicalRecord>(canonical_data) {
+                Ok(canonical_record) => {
+                    // Verify this batch's records are in the requested range
+                    let base_offset = canonical_record.base_offset;
+                    let last_offset = canonical_record.last_offset();
 
-                        if last_offset >= fetch_offset && base_offset < high_watermark {
-                            // CRITICAL: Call to_kafka_batch() to reconstruct the full RecordBatch
-                            // with 61-byte header + compressed records payload
-                            // compressed_records_wire_bytes alone is NOT a valid RecordBatch!
-                            match canonical_record.to_kafka_batch() {
-                                Ok(kafka_batch_bytes) => {
-                                    concatenated_bytes.extend_from_slice(&kafka_batch_bytes);
-                                    batches_concatenated += 1;
+                    if last_offset >= fetch_offset && base_offset < high_watermark {
+                        // CRITICAL: Call to_kafka_batch() to reconstruct the full RecordBatch
+                        // with 61-byte header + compressed records payload
+                        // compressed_records_wire_bytes alone is NOT a valid RecordBatch!
+                        match canonical_record.to_kafka_batch() {
+                            Ok(kafka_batch_bytes) => {
+                                concatenated_bytes.extend_from_slice(&kafka_batch_bytes);
+                                batches_concatenated += 1;
 
-                                    // Per batch, on every fetch. At `warn` this
-                                    // wrote 23MB of logs per node in a 25-second
-                                    // replication run — the logging itself was a
-                                    // measurable share of fetch latency (RP-9).
-                                    trace!(
-                                        "RAW→WAL: appended reconstructed batch offsets {}-{} ({} bytes)",
-                                        base_offset, last_offset, kafka_batch_bytes.len()
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!("Failed to convert CanonicalRecord to Kafka batch: {}", e);
-                                    continue;
-                                }
+                                // Per batch, on every fetch. At `warn` this
+                                // wrote 23MB of logs per node in a 25-second
+                                // replication run — the logging itself was a
+                                // measurable share of fetch latency (RP-9).
+                                trace!(
+                                    "RAW→WAL: appended reconstructed batch offsets {}-{} ({} bytes)",
+                                    base_offset, last_offset, kafka_batch_bytes.len()
+                                );
                             }
-                        } else {
-                            trace!(
-                                "RAW→WAL: skipped batch offsets {}-{} (last_offset >= fetch_offset: {}, base_offset < high_watermark: {})",
-                                base_offset, last_offset,
-                                last_offset >= fetch_offset,
-                                base_offset < high_watermark
-                            );
+                            Err(e) => {
+                                warn!("Failed to convert CanonicalRecord to Kafka batch: {}", e);
+                                continue;
+                            }
                         }
+                    } else {
+                        trace!(
+                            "RAW→WAL: skipped batch offsets {}-{} (last_offset >= fetch_offset: {}, base_offset < high_watermark: {})",
+                            base_offset, last_offset,
+                            last_offset >= fetch_offset,
+                            base_offset < high_watermark
+                        );
                     }
-                    Err(e) => {
-                        warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
-                        continue;
-                    }
+                }
+                Err(e) => {
+                    warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
+                    continue;
                 }
             }
         }
@@ -2519,7 +2394,6 @@ impl FetchHandler {
                 Ok(segments) => segments
                     .into_iter()
                     .map(|s| SegmentInfo {
-                        segment_id: format!("{}-{}", s.base_offset, s.last_offset),
                         base_offset: s.base_offset,
                         last_offset: s.last_offset,
                         object_key: s.object_key,
@@ -2538,7 +2412,6 @@ impl FetchHandler {
                 .await?
                 .into_iter()
                 .map(|s| SegmentInfo {
-                    segment_id: s.segment_id,
                     base_offset: s.start_offset,
                     last_offset: s.end_offset,
                     object_key: s.path,

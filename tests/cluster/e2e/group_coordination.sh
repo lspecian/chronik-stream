@@ -6,7 +6,7 @@
 # locally, so members of one group reaching different brokers each consumed
 # every partition, and a group's offsets depended on the broker asked.
 #
-#   1. Three nodes; the catalog enables group offsets once all declare them.
+#   1. Three nodes.
 #   2. Every broker names the same coordinator.
 #   3. Two members of one group, one bootstrapping only node 2, the other only
 #      node 3: they split the partitions (both consume, nothing twice) and
@@ -46,12 +46,6 @@ cluster_start || { echo "FAIL: cluster did not start"; exit 1; }
 trap 'kill $m1 $m2 $m3 2>/dev/null; cluster_stop' EXIT
 m1=; m2=; m3=
 rm -rf "$OUT"; mkdir -p "$OUT"
-enabled=0
-for _ in $(seq 60); do
-  grep -q 'catalog consumer-group offsets enabled' "$DIR"/logs/node*.log && { enabled=1; break; }
-  sleep 1
-done
-expect "catalog group offsets enabled" "$enabled" "1"
 "$K"/kafka-topics.sh --bootstrap-server "$BOOTS" --create --topic $T --partitions 6 --replication-factor 3 >/dev/null 2>&1
 sleep 3
 

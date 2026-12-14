@@ -166,13 +166,10 @@ impl MetadataState {
     async fn apply_event(&self, event: &MetadataEvent) -> Result<()> {
         match &event.payload {
             MetadataEventPayload::TopicCreated { name, config, auto_created } => {
-                // The cluster catalog now decides creation order. These rules
-                // remain because a metadata WAL written before the catalog
-                // still holds racing and repeated creates, and the one-time
-                // import (catalog_import.rs) must read it exactly as the
-                // pre-catalog release served it — measured on a real WAL, a
-                // plain insert-if-absent turned two `--partitions 1` topics
-                // into 3-partition topics during the import.
+                // The cluster catalog decides creation order. This node-local
+                // copy replays racing and repeated creates by provenance, as
+                // below: a plain insert-if-absent turned two `--partitions 1`
+                // topics into 3-partition topics (measured on a real WAL).
                 let mut topics = self.topics.write().await;
                 if let Some(existing) = topics.get_mut(name) {
                     // Provenance settles this, not size.
@@ -2179,9 +2176,8 @@ mod topic_provenance_tests {
 
     /// The sequence found in Thunderbird's metadata WAL (v2.16.1 create
     /// crossover): an auto-create with the default 3 partitions, then the
-    /// explicit `--partitions 1`. The pre-catalog release served 1; replaying
-    /// the WAL for the catalog import must read 1, or the import widens the
-    /// topic under its producers and consumers.
+    /// explicit `--partitions 1`. Replay must read 1, or the topic widens
+    /// under its producers and consumers.
     #[tokio::test]
     async fn replay_explicit_after_auto_create_narrows() {
         let store = store();

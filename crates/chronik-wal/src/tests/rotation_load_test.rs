@@ -8,7 +8,6 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::{Mutex, Barrier};
 use tokio::task;
-use chrono::Utc;
 
 use crate::{
     config::{WalConfig, RotationConfig, CheckpointConfig, RecoveryConfig, FsyncConfig, CompressionType},
@@ -144,8 +143,7 @@ fn create_load_test_record(offset: i64, key: &str, payload_size: usize) -> WalRe
         }
     }
     
-    let timestamp = Utc::now().timestamp_millis();
-    WalRecord::new(offset, Some(key_bytes), value_bytes, timestamp)
+    super::single_record(offset, Some(&key_bytes), &value_bytes)
 }
 
 /// Create test config with small segment size to force rotations
@@ -469,12 +467,7 @@ async fn test_rotation_under_memory_pressure() {
     for i in 0..MESSAGE_COUNT {
         // Create large message with unique content
         let large_payload = format!("PRESSURE_TEST_MESSAGE_{:08}_{}", i, "X".repeat(LARGE_MESSAGE_SIZE - 50));
-        let record = WalRecord::new(
-            i as i64,
-            Some(format!("pressure-key-{}", i).as_bytes().to_vec()),
-            large_payload.as_bytes().to_vec(),
-            Utc::now().timestamp_millis()
-        );
+        let record = super::single_record(i as i64, Some(&format!("pressure-key-{}", i).as_bytes().to_vec()), &large_payload.as_bytes().to_vec());
         
         metrics.total_bytes += record.get_length() as u64;
         
@@ -576,15 +569,7 @@ async fn test_rotation_data_integrity() {
         let key = format!("integrity-key-{:08}", i);
         let value = format!("INTEGRITY_TEST_VALUE_{:08}_{}", i, "A".repeat(MESSAGE_SIZE - 50));
         
-        let record = WalRecord::new(
-            current_offset,
-            Some(key.as_bytes().to_vec()),
-            value.as_bytes().to_vec(),
-            Utc::now().timestamp_millis()
-        );
-        
-        // Verify record checksum before writing
-        record.verify_checksum().expect("Record checksum should be valid before writing");
+        let record = super::single_record(current_offset, Some(&key.as_bytes().to_vec()), &value.as_bytes().to_vec());
 
         written_records.push((current_offset, key.clone(), value.clone(), record.get_crc32()));
         
@@ -729,12 +714,7 @@ async fn test_rotation_edge_cases() {
     // Test 1: Single large message exceeding segment size
     {
         let huge_message = "X".repeat(200 * 1024); // 200KB message
-        let record = WalRecord::new(
-            0,
-            Some(b"huge-key".to_vec()),
-            huge_message.as_bytes().to_vec(),
-            Utc::now().timestamp_millis()
-        );
+        let record = super::single_record(0, Some(&b"huge-key".to_vec()), &huge_message.as_bytes().to_vec());
         
         manager.append("edge-test-topic".to_string(), 0, vec![record]).await
             .expect("Large message should be handled");
@@ -752,12 +732,7 @@ async fn test_rotation_edge_cases() {
     // Need enough messages to exceed 128KB segment size (~60 bytes per record with WAL overhead)
     {
         for i in 1..5000 {
-            let tiny_record = WalRecord::new(
-                i,
-                Some(format!("k{}", i).as_bytes().to_vec()),
-                b"tiny".to_vec(),
-                Utc::now().timestamp_millis()
-            );
+            let tiny_record = super::single_record(i, Some(&format!("k{}", i).as_bytes().to_vec()), &b"tiny".to_vec());
 
             manager.append("edge-test-topic".to_string(), 1, vec![tiny_record]).await
                 .expect("Tiny message should be handled");

@@ -9,9 +9,9 @@
 //! A damaged archive is recorded here. Searches skip it at once (they answer
 //! with what the other sources hold and say the answer is incomplete); merges
 //! leave it out; the repair task rebuilds it from the raw tier
-//! ([`crate::reindex::rebuild`], forced) under a new name, swapped into the
+//! ([`crate::reindex::rebuild`]) under a new name, swapped into the
 //! catalogue as a reindex does. When the raw tier no longer holds all of its
-//! records (retention, legacy re-archiving), it cannot be rebuilt: it stays
+//! records (retention), it cannot be rebuilt: it stays
 //! recorded and is logged on every pass.
 //!
 //! Settings: `CHRONIK_ARCHIVE_SCRUB` (default `true`),
@@ -86,7 +86,7 @@ pub async fn repair_pass(indexer: &WalIndexer, grace: Duration) -> usize {
             forget(&key); // no longer catalogued (merged, truncated, deleted): nothing to repair
             continue;
         };
-        match crate::reindex::rebuild(indexer, entry, true, grace).await {
+        match crate::reindex::rebuild(indexer, entry, grace).await {
             Ok(Outcome::Rebuilt) => {
                 forget(&key);
                 rebuilt += 1;
@@ -94,7 +94,6 @@ pub async fn repair_pass(indexer: &WalIndexer, grace: Duration) -> usize {
                 info!(archive = %key, topic = %entry.topic, partition = entry.partition, "damaged archive rebuilt from the raw tier");
             }
             Ok(Outcome::Raced) => forget(&key),
-            Ok(Outcome::Current) => {} // not returned when forced
             Ok(Outcome::Incomplete { found, expected }) => error!(
                 archive = %key, found, expected, reason = %reason,
                 "damaged archive cannot be rebuilt: the raw tier no longer holds all of its records"
@@ -122,7 +121,7 @@ pub async fn scrub_pass(indexer: &WalIndexer) -> (usize, usize) {
         }
         let key = entry.object_store_path.clone();
         let verdict = tokio::task::spawn_blocking(move || -> chronik_common::Result<()> {
-            let reader = TantivySegmentReader::open_archive_file(&path)?;
+            let reader = TantivySegmentReader::open_tar_file(&path)?;
             reader.verify()
         })
         .await;

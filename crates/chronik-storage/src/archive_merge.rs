@@ -91,11 +91,6 @@ pub struct MergeOutcome {
     /// Runs given up because a source left the catalogue while they were being
     /// merged (a truncation, a topic delete). The next pass plans afresh.
     pub raced: usize,
-    /// Runs that can never merge as planned: their archives were written in
-    /// different index schemas and no single-schema stretch is long enough.
-    /// Remembered, so later passes do not reopen them; any change to the
-    /// partition's archives yields a different run, which is planned anew.
-    pub ineligible: usize,
     /// Runs that failed (download, merge or upload error).
     pub failed: usize,
     /// Runs left for a later pass because the indexer fell behind.
@@ -104,8 +99,8 @@ pub struct MergeOutcome {
 
 impl MergeOutcome {
     /// Runs this pass merged, lost to a race, failed or deferred: work a later
-    /// pass may still find. 0 means the pass found nothing to merge (runs known
-    /// to be ineligible aside), so the partitions' archives have settled.
+    /// pass may still find. 0 means the pass found nothing to merge, so the
+    /// partitions' archives have settled.
     pub fn runs(&self) -> usize {
         self.merges + self.raced + self.failed + self.deferred
     }
@@ -118,13 +113,6 @@ pub enum RunOutcome {
     Merged { merges: usize, archives: usize },
     /// A source left the catalogue during the merge; nothing was changed.
     Raced,
-    /// Archives of different schemas, no stretch of one schema long enough.
-    Ineligible,
-}
-
-/// The identity of a planned run: its sources' segment ids.
-fn run_key(run: &[SegmentMetadata]) -> String {
-    run.iter().map(|s| s.segment_id.as_str()).collect::<Vec<_>>().join("|")
 }
 
 /// An archive's size as the skew rule sees it: archives under
@@ -223,7 +211,7 @@ pub async fn sweep_orphans(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentInde
         let Ok(objects) = store.list(&dir).await else { continue };
         for o in objects {
             let archive = o.key.strip_suffix(crate::term_filter::TERM_FILTER_SUFFIX).unwrap_or(&o.key);
-            let is_archive = archive.ends_with(".tar") || archive.ends_with(".tar.gz");
+            let is_archive = archive.ends_with(".tar");
             let file = archive.rsplit('/').next().unwrap_or("");
             if !is_archive || !file.starts_with("segment-") || referenced.contains(&norm(archive)) {
                 continue;
@@ -256,10 +244,10 @@ pub async fn sweep_orphans(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentInde
     swept
 }
 
-/// The offsets an archive's file name says it holds: `segment-<min>-<max>.tar[.gz]`.
+/// The offsets an archive's file name says it holds: `segment-<min>-<max>.tar`.
 fn file_range(file: &str) -> Option<(i64, i64)> {
     let stem = file.strip_prefix("segment-")?;
-    let stem = stem.strip_suffix(".tar.gz").or_else(|| stem.strip_suffix(".tar"))?;
+    let stem = stem.strip_suffix(".tar")?;
     let (lo, rest) = stem.split_once('-')?;
     // A reindexed archive carries a suffix: `segment-<lo>-<hi>-r<id>.tar`.
     let hi = rest.split('-').next()?;
@@ -279,87 +267,29 @@ fn merge_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     merged
 }
 
-/// Bring every registered archive to the current format: a `.tar.gz` (written
-/// before v2.18.0) is rewritten as a plain `.tar`, so it is read in place
-/// instead of unpacked; any archive without a term filter gets one, so a word
-/// search can skip it without opening it. Without this, a cluster whose
-/// archives predate v2.18.0 kept unpacking them on every search — merging
-/// rewrites only runs of small archives, and most partitions have one or two.
-/// Each rewrite is swapped in like a merge (`replace_segments`, then the old
-/// file deleted after the grace period). Returns (converted, filters built).
-pub async fn upgrade_archives(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, policy: &MergePolicy) -> (usize, usize) {
-    let (mut converted, mut filtered) = (0usize, 0usize);
+/// Give every registered archive without a term filter one, so a word search
+/// can skip it without opening it (a build can fail to write its filter).
+/// Returns how many were built.
+pub async fn build_missing_filters(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>) -> usize {
+    let mut built = 0usize;
     for seg in index.get_all_segments().await.unwrap_or_default() {
-        let key = seg.object_store_path.clone();
-        let result = if let Some(stem) = key.strip_suffix(".tar.gz") {
-            convert_one(store, index, &seg, &format!("{stem}.tar"), policy).await.map(|done| {
-                if done {
-                    converted += 1;
-                }
-            })
-        } else if key.ends_with(".tar") && store.head(&term_filter_key(&key)).await.is_err() {
-            build_filter(store, &key).await.map(|_| filtered += 1)
-        } else {
-            Ok(())
-        };
-        if let Err(e) = result {
-            debug!(archive = %key, "archive upgrade skipped: {}", e);
+        let key = seg.object_store_path;
+        if store.head(&term_filter_key(&key)).await.is_ok() {
+            continue;
+        }
+        match build_filter(store, &key).await {
+            Ok(()) => built += 1,
+            Err(e) => debug!(archive = %key, "term filter not built: {}", e),
         }
     }
-    if converted > 0 || filtered > 0 {
-        info!(converted, filters_built = filtered, "archives brought to the current format");
+    if built > 0 {
+        info!(filters_built = built, "term filters built for archives without one");
     }
-    (converted, filtered)
-}
-
-async fn convert_one(
-    store: &Arc<dyn ObjectStore>,
-    index: &Arc<SegmentIndex>,
-    seg: &SegmentMetadata,
-    new_key: &str,
-    policy: &MergePolicy,
-) -> Result<bool> {
-    let old_key = seg.object_store_path.clone();
-    let gz = store.get(&old_key).await.map_err(|e| Error::Internal(format!("download {old_key}: {e}")))?;
-    let (tar, filter) = tokio::task::spawn_blocking(move || -> Result<(bytes::Bytes, Option<TermFilter>)> {
-        use std::io::Read;
-        let mut tar = Vec::with_capacity(gz.len() * 3 / 2);
-        flate2::read::GzDecoder::new(gz.as_ref())
-            .read_to_end(&mut tar)
-            .map_err(|e| Error::Internal(format!("gunzip: {e}")))?;
-        let tar = bytes::Bytes::from(tar);
-        // It must open as an archive before it replaces one.
-        let reader = TantivySegmentReader::open_tar(crate::tar_directory::owned(tar.clone()))?;
-        let filter = TermFilter::build(reader.index()).ok();
-        Ok((tar, filter))
-    })
-    .await
-    .map_err(|e| Error::Internal(format!("convert task: {e}")))??;
-
-    let size_bytes = tar.len() as u64;
-    store.put(new_key, tar).await.map_err(|e| Error::Internal(format!("upload {new_key}: {e}")))?;
-    if let Some(f) = &filter {
-        let _ = store.put(&term_filter_key(new_key), bytes::Bytes::from(f.to_bytes())).await;
-    }
-    let replacement = SegmentMetadata { object_store_path: new_key.to_string(), size_bytes, ..seg.clone() };
-    if !index.replace_segments(std::slice::from_ref(&seg.segment_id), replacement).await? {
-        let _ = store.delete(new_key).await;
-        let _ = store.delete(&term_filter_key(new_key)).await;
-        return Ok(false);
-    }
-    let store = store.clone();
-    let grace = policy.grace;
-    tokio::spawn(async move {
-        tokio::time::sleep(grace).await;
-        let _ = store.delete(&old_key).await;
-        let _ = store.delete(&term_filter_key(&old_key)).await;
-    });
-    Ok(true)
+    built
 }
 
 async fn build_filter(store: &Arc<dyn ObjectStore>, key: &str) -> Result<()> {
-    let scratch = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("{e}")))?;
-    let reader = open_source(store, key, scratch.path()).await?;
+    let reader = open_source(store, key).await?;
     let filter = tokio::task::spawn_blocking(move || TermFilter::build(reader.index()))
         .await
         .map_err(|e| Error::Internal(format!("filter task: {e}")))??;
@@ -379,17 +309,7 @@ fn abort_if_testing(point: &str) {
 }
 
 /// Merge what `plan` finds in every partition. Returns what was done.
-///
-/// `ineligible` carries, from pass to pass, the runs found unmergeable: they
-/// are skipped instead of being reopened every pass. Thunderbird node 3 reopened
-/// one mixed-schema run of four archives every 15 minutes, reported only as
-/// `abandoned=1`, with no partition and no reason.
-pub async fn merge_all(
-    store: &Arc<dyn ObjectStore>,
-    index: &Arc<SegmentIndex>,
-    policy: &MergePolicy,
-    ineligible: &mut std::collections::HashSet<String>,
-) -> MergeOutcome {
+pub async fn merge_all(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, policy: &MergePolicy) -> MergeOutcome {
     sweep_orphans(store, index, policy.orphan_age).await;
     let mut outcome = MergeOutcome::default();
     let all = index.get_all_segments().await.unwrap_or_default();
@@ -401,23 +321,18 @@ pub async fn merge_all(
     // of one partition in order. One at a time, a pass after a 100M-record
     // load (16 partitions, ~800 MB merges) took ~9 minutes with the CPUs idle.
     let concurrency = policy.concurrency.max(1);
-    let skip: &std::collections::HashSet<String> = ineligible;
     let deferred = &std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Vec<(String, (String, i32, i64, i64, usize), Result<RunOutcome>)>> =
+    let results: Vec<Vec<((String, i32, i64, i64), Result<RunOutcome>)>> =
         futures::stream::iter(by_partition.into_iter().map(|((topic, partition), archives)| async move {
             let mut done = Vec::new();
             for run in plan(archives, policy) {
-                let key = run_key(&run);
-                if skip.contains(&key) {
-                    continue;
-                }
                 if policy.yield_while.is_some_and(|behind| behind()) {
                     deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset, run.len());
+                let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset);
                 let result = merge_run(store, index, &run, policy).await;
-                done.push((key, at, result));
+                done.push((at, result));
             }
             done
         }))
@@ -425,7 +340,7 @@ pub async fn merge_all(
         .collect()
         .await;
     outcome.deferred = deferred.load(std::sync::atomic::Ordering::Relaxed);
-    for (key, (topic, partition, lo, hi, len), result) in results.into_iter().flatten() {
+    for ((topic, partition, lo, hi), result) in results.into_iter().flatten() {
         match result {
             Ok(RunOutcome::Merged { merges, archives }) => {
                 outcome.merges += merges;
@@ -438,39 +353,21 @@ pub async fn merge_all(
                     "archive merge given up: a source left the catalogue during the merge"
                 );
             }
-            Ok(RunOutcome::Ineligible) => {
-                outcome.ineligible += 1;
-                info!(
-                    topic = %topic, partition, min_offset = lo, max_offset = hi, archives = len,
-                    "archives not merged: written in different index schemas and no stretch of one \
-                     schema is long enough; not retried until the partition's archives change"
-                );
-                ineligible.insert(key);
-            }
             Err(e) => {
                 outcome.failed += 1;
                 warn!(topic = %topic, partition, min_offset = lo, max_offset = hi, "archive merge failed: {}", e);
             }
         }
     }
-    // Forget runs whose archives are gone, so the set holds only runs the
-    // catalogue still has.
-    if !ineligible.is_empty() {
-        let live: std::collections::HashSet<String> =
-            index.get_all_segments().await.unwrap_or_default().into_iter().map(|s| s.segment_id).collect();
-        ineligible.retain(|k| k.split('|').all(|id| live.contains(id)));
-    }
-    // What was not merged is brought to the current format (plain tar, with
-    // a term filter); not while the indexer is behind.
+    // Archives without a term filter get one; not while the indexer is behind.
     if outcome.deferred == 0 {
-        upgrade_archives(store, index, policy).await;
+        build_missing_filters(store, index).await;
     }
-    if outcome.merges > 0 || outcome.raced > 0 || outcome.ineligible > 0 || outcome.failed > 0 || outcome.deferred > 0 {
+    if outcome.merges > 0 || outcome.raced > 0 || outcome.failed > 0 || outcome.deferred > 0 {
         info!(
             merges = outcome.merges,
             archives_merged = outcome.archives_merged,
             raced = outcome.raced,
-            ineligible = outcome.ineligible,
             failed = outcome.failed,
             deferred = outcome.deferred,
             "archive merge pass"
@@ -494,43 +391,15 @@ pub async fn merge_run(
     // Open every source (kept alive until the merge is written).
     let work = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("merge temp dir: {e}")))?;
     let mut readers = Vec::with_capacity(run.len());
-    for (i, s) in run.iter().enumerate() {
-        readers.push(open_source(store, &s.object_store_path, &work.path().join(format!("src-{i}"))).await?);
+    for s in run {
+        readers.push(open_source(store, &s.object_store_path).await?);
     }
-    // Archives written by different versions cannot be merged together:
-    // fields were added over time, and archives written since v2.20.2 keep
-    // their records newest first (index sorting, `archive_settings`) while
-    // older ones are in offset order. Merge each stretch of one kind.
+    // Every archive has one schema and settings (`tantivy_segment`); one that
+    // does not is not merged rather than merged wrongly.
     let kind = |r: &TantivySegmentReader| (r.index().schema(), r.index().settings().clone());
     let first_kind = kind(&readers[0]);
     if readers.iter().any(|r| kind(r) != first_kind) {
-        let schemas: Vec<_> = readers.iter().map(kind).collect();
-        drop(readers);
-        let (mut merges, mut archives, mut raced) = (0, 0, false);
-        let mut start = 0;
-        for i in 1..=run.len() {
-            if i == run.len() || schemas[i] != schemas[start] {
-                if i - start >= policy.min_run {
-                    match Box::pin(merge_run(store, index, &run[start..i], policy)).await? {
-                        RunOutcome::Merged { merges: m, archives: a } => {
-                            merges += m;
-                            archives += a;
-                        }
-                        RunOutcome::Raced => raced = true,
-                        RunOutcome::Ineligible => {}
-                    }
-                }
-                start = i;
-            }
-        }
-        debug!(topic = %topic, partition, merges, "archives of different schemas merged by stretch");
-        return Ok(if merges > 0 {
-            RunOutcome::Merged { merges, archives }
-        } else if raced {
-            RunOutcome::Raced
-        } else {
-            RunOutcome::Ineligible
-        });
+        return Err(Error::Internal(format!("{topic}-{partition}: archives of different schemas cannot merge")));
     }
 
     let meta = ArchiveMetadata {
@@ -645,47 +514,25 @@ fn merged_key(source_key: &str, min: i64, max: i64) -> String {
     }
 }
 
-/// Open a source archive for merging: a local plain tar in place; anything
-/// else downloaded — a plain tar read from memory, a `.tar.gz` unpacked into
-/// `scratch` (kept until the merge is written).
-/// Open a source archive, checked against its checksums: merging a damaged
-/// archive would carry the damage into the merged one (and delete the
-/// original). A damaged source is recorded (`archive_health`) and rebuilt.
-pub(crate) async fn open_source(store: &Arc<dyn ObjectStore>, key: &str, scratch: &std::path::Path) -> Result<TantivySegmentReader> {
+/// Open a source archive (a local one in place, else downloaded), checked
+/// against its checksums: merging a damaged archive would carry the damage
+/// into the merged one (and delete the original). A damaged source is
+/// recorded (`archive_health`) and rebuilt.
+pub(crate) async fn open_source(store: &Arc<dyn ObjectStore>, key: &str) -> Result<TantivySegmentReader> {
     if crate::archive_health::is_damaged(key) {
         return Err(Error::Storage(format!("{key} is damaged (awaiting rebuild)")));
     }
-    let reader = open_source_unchecked(store, key, scratch).await?;
+    let reader = match store.local_path(key).filter(|p| p.is_file()) {
+        Some(path) => TantivySegmentReader::open_tar_file(&path)?,
+        None => {
+            let bytes = store.get(key).await.map_err(|e| Error::Internal(format!("download {key}: {e}")))?;
+            TantivySegmentReader::from_archive_bytes(bytes)?
+        }
+    };
     let key = key.to_string();
     tokio::task::spawn_blocking(move || crate::archive_health::check(&key, &reader).map(|()| reader))
         .await
         .map_err(|e| Error::Internal(format!("verify task: {e}")))?
-}
-
-async fn open_source_unchecked(store: &Arc<dyn ObjectStore>, key: &str, scratch: &std::path::Path) -> Result<TantivySegmentReader> {
-    if let Some(path) = store.local_path(key).filter(|p| p.is_file()) {
-        if let Some(reader) = TantivySegmentReader::open_tar_file(&path)? {
-            return Ok(reader);
-        }
-    }
-    let bytes = store.get(key).await.map_err(|e| Error::Internal(format!("download {key}: {e}")))?;
-    if !crate::tar_directory::is_gzip(&bytes) {
-        return TantivySegmentReader::open_tar(crate::tar_directory::owned(bytes));
-    }
-    let scratch = scratch.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<TantivySegmentReader> {
-        std::fs::create_dir_all(&scratch).map_err(|e| Error::Internal(format!("{e}")))?;
-        tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_ref()))
-            .unpack(&scratch)
-            .map_err(|e| Error::Internal(format!("unpack: {e}")))?;
-        let metadata: ArchiveMetadata = serde_json::from_slice(
-            &std::fs::read(scratch.join("metadata.json")).map_err(|e| Error::Internal(format!("{e}")))?,
-        )
-        .map_err(|e| Error::Internal(format!("{e}")))?;
-        TantivySegmentReader::open(&scratch.join("index"), metadata)
-    })
-    .await
-    .map_err(|e| Error::Internal(format!("open task: {e}")))?
 }
 
 /// Wakes the merge task early (see [`archives_added`]).
@@ -738,7 +585,6 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>, on_pass: imp
     let max_defer = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS", 1800));
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        let mut ineligible = std::collections::HashSet::new();
         loop {
             // While the indexer is behind, wait for it, but not past
             // `max_defer`: under ingest that never lets up, merges still run
@@ -752,7 +598,7 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>, on_pass: imp
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            let outcome = merge_all(&store, &index, &pass, &mut ineligible).await;
+            let outcome = merge_all(&store, &index, &pass).await;
             on_pass(outcome);
             if outcome.deferred > 0 {
                 // Resume once the indexer has caught up.
@@ -989,18 +835,18 @@ mod tests {
             spread_archive(&store, &index, base, crate::tantivy_segment::archive_settings()).await;
         }
         let behind = MergePolicy { yield_while: Some(|| true), ..policy() };
-        let outcome = merge_all(&store, &index, &behind, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &behind).await;
         assert_eq!((outcome.merges, outcome.deferred), (0, 1));
         assert_eq!(outcome.runs(), 1, "a deferred run is work left");
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4);
 
         let caught_up = MergePolicy { yield_while: Some(|| false), ..policy() };
-        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &caught_up).await;
         assert_eq!((outcome.merges, outcome.archives_merged, outcome.deferred), (1, 4, 0));
         assert_eq!(outcome.runs(), 1);
 
         // Nothing left to merge: the pass says the archives have settled.
-        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &caught_up).await;
         assert_eq!(outcome.runs(), 0);
     }
 
@@ -1014,7 +860,7 @@ mod tests {
             let key = format!("idx/t/partition-0/segment-{}-{}.tar", base, base + 9);
             assert_eq!(newest_first(&store, &key).await, (true, true), "written archive {key}");
         }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &policy()).await;
         assert_eq!((outcome.merges, outcome.archives_merged), (1, 4));
         let segs = index.get_segments_for_partition("t", 0).await.unwrap();
         assert_eq!(segs.len(), 1);
@@ -1024,33 +870,9 @@ mod tests {
         assert_eq!(offsets, (0..40).collect::<Vec<_>>(), "every record, read back in offset order");
     }
 
-    /// Archives of earlier versions (offset order) and newest-first ones are
-    /// merged stretch by stretch, never together.
-    #[tokio::test]
-    async fn offset_order_and_newest_first_archives_merge_separately() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = local_store(dir.path()).await;
-        let index = Arc::new(SegmentIndex::new());
-        for base in [0, 10, 20, 30] {
-            spread_archive(&store, &index, base, tantivy::IndexSettings::default()).await;
-        }
-        for base in [40, 50, 60, 70] {
-            spread_archive(&store, &index, base, crate::tantivy_segment::archive_settings()).await;
-        }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
-        assert_eq!((outcome.merges, outcome.archives_merged), (2, 8));
-        let segs = index.get_segments_for_partition("t", 0).await.unwrap();
-        let spans: Vec<(i64, i64)> = segs.iter().map(|s| (s.min_offset, s.max_offset)).collect();
-        assert_eq!(spans, vec![(0, 39), (40, 79)]);
-        // Also shows an archive written without the setting is oldest first,
-        // so the order above is the sorting's doing.
-        assert_eq!(newest_first(&store, &segs[0].object_store_path).await, (false, false), "older stretch stays as it was");
-        assert_eq!(newest_first(&store, &segs[1].object_store_path).await, (true, true));
-    }
-
-    /// `n` archives of 10 records each (offsets 0..10n), registered, in either
-    /// format. Record 37 holds the word "needleword".
-    async fn archives(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, n: i64, gzip: bool) {
+    /// `n` archives of 10 records each (offsets 0..10n), registered.
+    /// Record 37 holds the word "needleword".
+    async fn archives(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, n: i64) {
         for a in 0..n {
             let base = a * 10;
             let records = (base..base + 10)
@@ -1084,17 +906,8 @@ mod tests {
             w.write_batch(&batch).unwrap();
             let out = tempfile::tempdir().unwrap();
             let (path, _) = w.commit_and_serialize(out.path()).unwrap();
-            let mut data = std::fs::read(&path).unwrap();
-            let ext = if gzip {
-                use std::io::Write;
-                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                gz.write_all(&data).unwrap();
-                data = gz.finish().unwrap();
-                "tar.gz"
-            } else {
-                "tar"
-            };
-            let key = format!("idx/t/partition-0/segment-{}-{}.{ext}", base, base + 9);
+            let data = std::fs::read(&path).unwrap();
+            let key = format!("idx/t/partition-0/segment-{}-{}.tar", base, base + 9);
             let size = data.len() as u64;
             store.put(&key, bytes::Bytes::from(data)).await.unwrap();
             index
@@ -1110,42 +923,37 @@ mod tests {
 
     #[tokio::test]
     async fn merges_a_run_into_one_archive_holding_every_record() {
-        for gzip in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = local_store(dir.path()).await;
-            let index = Arc::new(SegmentIndex::new());
-            archives(&store, &index, 6, gzip).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let index = Arc::new(SegmentIndex::new());
+        archives(&store, &index, 6).await;
 
-            let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
-            assert_eq!(outcome, MergeOutcome { merges: 1, archives_merged: 6, ..Default::default() }, "gzip={gzip}");
-            let segs = index.get_segments_for_partition("t", 0).await.unwrap();
-            assert_eq!(segs.len(), 1);
-            let merged = &segs[0];
-            assert_eq!((merged.min_offset, merged.max_offset, merged.record_count), (0, 59, 60));
+        let outcome = merge_all(&store, &index, &policy()).await;
+        assert_eq!(outcome, MergeOutcome { merges: 1, archives_merged: 6, ..Default::default() });
+        let segs = index.get_segments_for_partition("t", 0).await.unwrap();
+        assert_eq!(segs.len(), 1);
+        let merged = &segs[0];
+        assert_eq!((merged.min_offset, merged.max_offset, merged.record_count), (0, 59, 60));
 
-            let reader = TantivySegmentReader::from_archive_bytes(store.get(&merged.object_store_path).await.unwrap()).unwrap();
-            let rows = reader.query_by_offset_range(0, 60).unwrap();
-            assert_eq!(rows.iter().map(|r| r.offset).collect::<Vec<_>>(), (0..60).collect::<Vec<_>>());
-            let filter = TermFilter::from_bytes(&store.get(&term_filter_key(&merged.object_store_path)).await.unwrap()).unwrap();
-            let value = reader.index().schema().get_field("value").unwrap();
-            let mut a = crate::text_analysis::build_analyzer();
-            let mut s = a.token_stream("needleword");
-            s.advance();
-            let term = tantivy::Term::from_field_text(value, &s.token().text);
-            assert!(filter.may_contain(value.field_id(), term.serialized_value_bytes()));
+        let reader = TantivySegmentReader::from_archive_bytes(store.get(&merged.object_store_path).await.unwrap()).unwrap();
+        let rows = reader.query_by_offset_range(0, 60).unwrap();
+        assert_eq!(rows.iter().map(|r| r.offset).collect::<Vec<_>>(), (0..60).collect::<Vec<_>>());
+        let filter = TermFilter::from_bytes(&store.get(&term_filter_key(&merged.object_store_path)).await.unwrap()).unwrap();
+        let value = reader.index().schema().get_field("value").unwrap();
+        let mut a = crate::text_analysis::build_analyzer();
+        let mut s = a.token_stream("needleword");
+        s.advance();
+        let term = tantivy::Term::from_field_text(value, &s.token().text);
+        assert!(filter.may_contain(value.field_id(), term.serialized_value_bytes()));
 
-            // The sources go after the grace period (zero here).
-            for _ in 0..50 {
-                if store.get("idx/t/partition-0/segment-0-9.tar").await.is_err()
-                    && store.get("idx/t/partition-0/segment-0-9.tar.gz").await.is_err()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        // The sources go after the grace period (zero here).
+        for _ in 0..50 {
+            if store.get("idx/t/partition-0/segment-0-9.tar").await.is_err() {
+                break;
             }
-            let ext = if gzip { "tar.gz" } else { "tar" };
-            assert!(store.get(&format!("idx/t/partition-0/segment-0-9.{ext}")).await.is_err(), "source deleted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(store.get("idx/t/partition-0/segment-0-9.tar").await.is_err(), "source deleted");
     }
 
     /// A source removed while the merge ran (a truncation, a topic delete):
@@ -1155,7 +963,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         let index = Arc::new(SegmentIndex::new());
-        archives(&store, &index, 4, false).await;
+        archives(&store, &index, 4).await;
         let run = plan(index.get_segments_for_partition("t", 0).await.unwrap(), &policy()).remove(0);
         index.remove_segment("t", 0, &run[2].segment_id).await.unwrap();
 
@@ -1165,9 +973,9 @@ mod tests {
         assert!(store.get("idx/t/partition-0/segment-0-9.tar").await.is_ok(), "sources kept");
     }
 
-    /// An archive in an older schema (no JSON or text fields), as earlier
-    /// versions wrote them: 10 records from `base`.
-    async fn old_schema_archive(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, base: i64) {
+    /// An archive in another schema (no JSON or text fields): 10 records from
+    /// `base`.
+    async fn other_schema_archive(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, base: i64) {
         use tantivy::schema::{DateOptions, NumericOptions, Schema};
         let work = tempfile::tempdir().unwrap();
         let index_dir = work.path().join("index");
@@ -1210,66 +1018,20 @@ mod tests {
             .unwrap();
     }
 
-    /// A run spanning archives of two versions' schemas is merged stretch by
-    /// stretch, never across the boundary.
+    /// Archives of two schemas are never merged together: the run fails and
+    /// the archives stay as they are.
     #[tokio::test]
-    async fn archives_of_different_versions_merge_separately() {
+    async fn a_run_of_two_schemas_is_not_merged() {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         let index = Arc::new(SegmentIndex::new());
-        archives(&store, &index, 4, false).await; // 0-39, current schema
-        for base in [40, 50, 60, 70] {
-            old_schema_archive(&store, &index, base).await; // 40-79, older schema
+        archives(&store, &index, 2).await; // 0-19, the archive schema
+        for base in [20, 30] {
+            other_schema_archive(&store, &index, base).await;
         }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
-        assert_eq!((outcome.merges, outcome.archives_merged), (2, 8));
-        let spans: Vec<(i64, i64)> = index
-            .get_segments_for_partition("t", 0)
-            .await
-            .unwrap()
-            .iter()
-            .map(|s| (s.min_offset, s.max_offset))
-            .collect();
-        assert_eq!(spans, vec![(0, 39), (40, 79)]);
-    }
-
-    /// Thunderbird node 3: three archives in an older schema and one in the
-    /// current one. No stretch is long enough, so the run is reported as
-    /// ineligible (not as a failure or a race), and the next pass skips it
-    /// without reopening it.
-    #[tokio::test]
-    async fn a_mixed_schema_run_too_short_to_split_is_ineligible_and_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = local_store(dir.path()).await;
-        let index = Arc::new(SegmentIndex::new());
-        for base in [0, 10, 20] {
-            old_schema_archive(&store, &index, base).await;
-        }
-        let current = tempfile::tempdir().unwrap();
-        let current_store = local_store(current.path()).await;
-        let scratch = Arc::new(SegmentIndex::new());
-        archives(&current_store, &scratch, 4, false).await; // 0-39 in the current schema
-        let src = scratch.get_segments_for_partition("t", 0).await.unwrap().pop().unwrap(); // 30-39
-        store.put(&src.object_store_path, current_store.get(&src.object_store_path).await.unwrap()).await.unwrap();
-        index.add_segment(src.clone()).await.unwrap();
-        let p = MergePolicy { min_run: 4, ..policy() };
-
-        let mut ineligible = std::collections::HashSet::new();
-        let first = merge_all(&store, &index, &p, &mut ineligible).await;
-        assert_eq!(first, MergeOutcome { ineligible: 1, ..Default::default() });
-        assert_eq!(ineligible.len(), 1);
+        let outcome = merge_all(&store, &index, &policy()).await;
+        assert_eq!(outcome, MergeOutcome { failed: 1, ..Default::default() });
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4, "untouched");
-
-        // The second pass must not reopen it: delete a source file, and a pass
-        // that tried would fail on it.
-        store.delete(&src.object_store_path).await.unwrap();
-        let second = merge_all(&store, &index, &p, &mut ineligible).await;
-        assert_eq!(second, MergeOutcome::default());
-
-        // Once the partition's archives change, the memory lets go of the run.
-        index.remove_segment("t", 0, &src.segment_id).await.unwrap();
-        merge_all(&store, &index, &p, &mut ineligible).await;
-        assert!(ineligible.is_empty());
     }
 
     #[tokio::test]
@@ -1277,12 +1039,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         let index = Arc::new(SegmentIndex::new());
-        archives(&store, &index, 2, false).await; // registered: 0-9, 10-19
+        archives(&store, &index, 2).await; // registered: 0-9, 10-19
         let referenced = "idx/t/partition-0/segment-0-9.tar";
         store.put(&term_filter_key(referenced), bytes::Bytes::from_static(b"f")).await.unwrap();
         // Superseded: an earlier archive of a range a registered one now holds
         // (thunderbird: segment-1003901-1041137 beside segment-1003901-1105876).
-        let superseded = "idx/t/partition-0/segment-10-15.tar.gz";
+        let superseded = "idx/t/partition-0/segment-10-15.tar";
         store.put(superseded, bytes::Bytes::from_static(b"x")).await.unwrap();
         store.put(&term_filter_key(superseded), bytes::Bytes::from_static(b"f")).await.unwrap();
         // Holds offsets no registered archive covers: may be their only copy.
@@ -1300,7 +1062,7 @@ mod tests {
         assert!(store.get(&term_filter_key(referenced)).await.is_ok(), "and its filter");
         assert!(store.get("idx/t/partition-0/notes.txt").await.is_ok(), "anything else stays");
         // Absolute keys, as thunderbird's catalogue holds them, sweep the same.
-        assert_eq!(file_range("segment-1003901-1041137.tar.gz"), Some((1003901, 1041137)));
+        assert_eq!(file_range("segment-1003901-1041137.tar"), Some((1003901, 1041137)));
         assert_eq!(file_range("segment-5-9-r1795507862393.tar"), Some((5, 9)));
     }
 
@@ -1317,56 +1079,29 @@ mod tests {
             .add_segment(SegmentMetadata { object_store_path: "/idx/t/partition-0/segment-0-9.tar".into(), ..seg(0, 9, 1) })
             .await
             .unwrap();
-        store.put("idx/t/partition-0/segment-0-4.tar.gz", bytes::Bytes::from_static(b"old")).await.unwrap();
+        store.put("idx/t/partition-0/segment-0-4.tar", bytes::Bytes::from_static(b"old")).await.unwrap();
         assert_eq!(sweep_orphans(&store, &index, Duration::ZERO).await, 1);
-        assert!(store.get("idx/t/partition-0/segment-0-4.tar.gz").await.is_err());
+        assert!(store.get("idx/t/partition-0/segment-0-4.tar").await.is_err());
         assert!(store.get("/idx/t/partition-0/segment-0-9.tar").await.is_ok(), "the registered one stays");
     }
 
-    /// Archives from before v2.18.0 (`.tar.gz`, no term filter) that no merge
-    /// touches are rewritten as plain tars with filters; a plain tar without a
-    /// filter gets one.
+    /// An archive without a term filter (its build failed to write one) gets
+    /// one, once.
     #[tokio::test]
-    async fn old_archives_are_brought_to_the_current_format() {
+    async fn an_archive_without_a_term_filter_gets_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         let index = Arc::new(SegmentIndex::new());
-        archives(&store, &index, 2, true).await; // 0-19 as two .tar.gz: too few to merge
-        let dir2 = tempfile::tempdir().unwrap();
-        let store2 = local_store(dir2.path()).await;
-        let plain = Arc::new(SegmentIndex::new());
-        archives(&store2, &plain, 1, false).await; // a .tar without a filter
-        let p = MergePolicy { min_run: 4, ..policy() };
-
-        let (converted, _) = upgrade_archives(&store, &index, &p).await;
-        assert_eq!(converted, 2);
-        let segs = index.get_segments_for_partition("t", 0).await.unwrap();
-        assert_eq!(segs.len(), 2);
-        for s in &segs {
-            assert!(s.object_store_path.ends_with(".tar"), "{}", s.object_store_path);
-            let bytes = store.get(&s.object_store_path).await.unwrap();
-            assert!(!crate::tar_directory::is_gzip(&bytes));
-            let reader = TantivySegmentReader::from_archive_bytes(bytes).unwrap();
-            assert_eq!(reader.query_by_offset_range(s.min_offset, s.max_offset + 1).unwrap().len(), 10);
-            assert!(store.get(&term_filter_key(&s.object_store_path)).await.is_ok(), "with its filter");
-        }
-        for _ in 0..50 {
-            if store.get("idx/t/partition-0/segment-0-9.tar.gz").await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(store.get("idx/t/partition-0/segment-0-9.tar.gz").await.is_err(), "old file deleted");
-
-        let key = &plain.get_segments_for_partition("t", 0).await.unwrap()[0].object_store_path;
-        assert!(store2.get(&term_filter_key(key)).await.is_err());
-        assert_eq!(upgrade_archives(&store2, &plain, &p).await, (0, 1));
-        assert!(TermFilter::from_bytes(&store2.get(&term_filter_key(key)).await.unwrap()).is_some());
-        assert_eq!(upgrade_archives(&store2, &plain, &p).await, (0, 0), "nothing left to do");
+        archives(&store, &index, 1).await; // a .tar without a filter
+        let key = &index.get_segments_for_partition("t", 0).await.unwrap()[0].object_store_path;
+        assert!(store.get(&term_filter_key(key)).await.is_err());
+        assert_eq!(build_missing_filters(&store, &index).await, 1);
+        assert!(TermFilter::from_bytes(&store.get(&term_filter_key(key)).await.unwrap()).is_some());
+        assert_eq!(build_missing_filters(&store, &index).await, 0, "nothing left to do");
     }
 
     #[test]
     fn the_merge_lands_beside_its_sources() {
-        assert_eq!(merged_key("/data/ti/t/partition-2/segment-0-9.tar.gz", 0, 99), "/data/ti/t/partition-2/segment-0-99.tar");
+        assert_eq!(merged_key("/data/ti/t/partition-2/segment-0-9.tar", 0, 99), "/data/ti/t/partition-2/segment-0-99.tar");
     }
 }

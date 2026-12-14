@@ -640,8 +640,10 @@ mod tests {
     async fn remote_archives_walk_fixed_start_patterns_trigrams_cannot_narrow() {
         use chronik_storage::object_store::{ObjectStore, ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
         use chronik_storage::remote_archive::{self, RangeCache};
-        let (dir, tars) = crate::test_archives::archive_files(1, 3000, |o| {
-            serde_json::json!({"Body": format!("id{o:06}x connection{} refused tion{}", o % 13, o % 5)})
+        let (dir, tars) = crate::test_archives::archive_files_stamped(1, 3000, |o| 1_700_000_000_000 + o, true, |o| {
+            // Three "connection" terms: their trigrams are among the rarest, well
+            // inside the trigram budget (at 13 they sat on its edge).
+            serde_json::json!({"Body": format!("id{o:06}x connection{} refused tion{}", o % 3, o % 5)})
         });
         let config = ObjectStoreConfig {
             backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
@@ -657,7 +659,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
         let files = remote_archive::open(store, "a.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
-        let local = chronik_storage::TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = chronik_storage::TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
         tokio::task::spawn_blocking(move || {
             // The same archive: its segment ids are the same, so the local
             // reader is queried before the remote one opens (a node reads an

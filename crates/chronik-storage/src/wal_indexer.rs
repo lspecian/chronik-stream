@@ -815,17 +815,6 @@ impl WalIndexer {
             .is_none_or(|t| t.config.is_value_text_indexed())
     }
 
-    pub async fn archive_batches(
-        &self,
-        topic: &str,
-        partition: i32,
-        batches: Vec<CanonicalRecord>,
-    ) -> Result<(u64, i64)> {
-        let tp = TopicPartition::new(topic.to_string(), partition);
-        let value_text = self.value_text_indexed(topic).await;
-        Self::create_tantivy_index(&self.config, &self.object_store, &self.segment_index, &tp, batches, None, value_text).await
-    }
-
     /// Object store holding this node's cold Tantivy/Parquet segments. Exposed
     /// so `/_search` can download+open a topic's cold Tantivy segments (the
     /// WalIndexer writes them here via `object_store.put`; nothing else can
@@ -1588,16 +1577,12 @@ impl WalIndexer {
     }
 
     /// Group a segment's records by topic-partition; also returns how many
-    /// records it holds. V1 records carry no topic-partition and are skipped
-    /// (handled by the legacy path).
+    /// records it holds.
     fn decode_segment(records: Vec<WalRecord>) -> Result<(HashMap<TopicPartition, Vec<CanonicalRecord>>, usize)> {
         let mut tp_records: HashMap<TopicPartition, Vec<CanonicalRecord>> = HashMap::new();
         let mut count = 0;
         for record in records {
             match record {
-                WalRecord::V1 { .. } => {
-                    debug!("Skipping V1 record (legacy format)");
-                }
                 WalRecord::V2 { topic, partition, flags, canonical_data, .. } => {
                     let canonical_record = CanonicalRecord::from_wal_payload(flags, &canonical_data)
                         .map_err(|e| Error::Internal(format!("Failed to decode WAL batch: {}", e)))?;

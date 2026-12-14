@@ -525,7 +525,6 @@ Chronik also provides a Confluent-compatible **Schema Registry** (Avro, JSON Sch
 chronik-server start [OPTIONS]          # Start server (auto-detects single-node or cluster)
 chronik-server cluster <SUBCOMMAND>     # Manage cluster (add-node, remove-node, status)
 chronik-server version                  # Display version info
-chronik-server compact <SUBCOMMAND>     # Manage WAL compaction
 ```
 
 ### Key Environment Variables

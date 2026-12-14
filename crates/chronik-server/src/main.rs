@@ -32,7 +32,6 @@ mod storage;
 mod consumer_group;
 mod fetch_handler;
 #[cfg(feature = "search")]
-mod legacy_index_retirement;
 mod wal_integration;
 mod metadata_dr;
 mod replication;  // Phase 2.3: Extracted replication modules (frame_reader, record_processor)
@@ -53,7 +52,6 @@ mod isr_publisher;
 mod assignment_repair;  // gives unassigned partitions a leader (the node holding their records)
 mod cluster_catalog;  // the cluster catalog's raft group
 mod catalog_metadata_store;  // MetadataStore over the Raft catalog
-mod catalog_import;  // one-time import of pre-catalog metadata
 // v2.2.7: HTTP Admin API for cluster management
 mod admin_api;
 // v2.2.22: Unified API (SQL, Vector Search, Admin on single port)
@@ -84,8 +82,6 @@ mod object_store_layout;  // per-node namespaces in a shared remote store
 mod schema_registry;  // Phase 5: Confluent-compatible Schema Registry
 
 use integrated_server::{IntegratedKafkaServer, IntegratedServerConfig, IntegratedKafkaServerBuilder};
-use chronik_wal::compaction::{WalCompactor, CompactionConfig, CompactionStrategy};
-use chronik_wal::config::{WalConfig, CompressionType};
 use chronik_storage::object_store::{ObjectStoreConfig, StorageBackend, AuthConfig, S3Credentials, EncryptionConfig, EncryptionType};
 use chronik_config::ClusterConfig;
 use chronik_columnar::ColumnarQueryEngine;
@@ -117,69 +113,6 @@ struct Cli {
     /// Log level (error, warn, info, debug, trace)
     #[arg(short = 'l', long, env = "RUST_LOG", default_value = "info", global = true)]
     log_level: String,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-enum CompactAction {
-    /// Run manual compaction immediately
-    #[command(about = "Trigger immediate WAL compaction")]
-    Now {
-        /// Target partition (format: topic:partition)
-        #[arg(long)]
-        partition: Option<String>,
-
-        /// Compaction strategy (key-based, time-based, hybrid, custom)
-        #[arg(long, default_value = "key-based")]
-        strategy: String,
-
-        /// Dry run - show what would be compacted without actually doing it
-        #[arg(long, default_value = "false")]
-        dry_run: bool,
-    },
-
-    /// Show compaction status and statistics
-    #[command(about = "Display WAL compaction statistics")]
-    Status {
-        /// Show detailed statistics
-        #[arg(long, default_value = "false")]
-        detailed: bool,
-    },
-
-    /// Configure compaction settings
-    #[command(about = "Configure WAL compaction parameters")]
-    Config {
-        /// Enable/disable automatic compaction
-        #[arg(long)]
-        enabled: Option<bool>,
-
-        /// Compaction interval in seconds
-        #[arg(long)]
-        interval: Option<u64>,
-
-        /// Retention period in days
-        #[arg(long)]
-        retention_days: Option<u32>,
-
-        /// Compaction strategy
-        #[arg(long)]
-        strategy: Option<String>,
-
-        /// Show current configuration
-        #[arg(long, default_value = "false")]
-        show: bool,
-    },
-
-    /// Schedule compaction for specific time
-    #[command(about = "Schedule WAL compaction")]
-    Schedule {
-        /// Time to run compaction (cron format or "daily", "hourly")
-        #[arg(long)]
-        at: String,
-
-        /// Cancel scheduled compaction
-        #[arg(long, default_value = "false")]
-        cancel: bool,
-    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -221,13 +154,6 @@ enum Commands {
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,
-    },
-
-    /// WAL compaction management
-    #[command(about = "Manage WAL compaction")]
-    Compact {
-        #[command(subcommand)]
-        action: CompactAction,
     },
 
     /// Show version and build information
@@ -1266,10 +1192,6 @@ async fn main() -> Result<()> {
 
         Commands::Cluster { action } => {
             handle_cluster_command(&cli, action.clone()).await
-        }
-
-        Commands::Compact { action } => {
-            handle_compaction_command(&cli, action.clone()).await
         }
     }
 }
@@ -2370,205 +2292,6 @@ async fn handle_cluster_command(_cli: &Cli, action: ClusterAction) -> Result<()>
             Ok(())
         }
     }
-}
-
-async fn handle_compaction_command(cli: &Cli, action: CompactAction) -> Result<()> {
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
-    use chronik_wal::manager::WalManager;
-
-    match action {
-        CompactAction::Now { partition: _, strategy, dry_run } => {
-            info!("Running manual WAL compaction");
-
-            // Parse strategy
-            let compact_strategy = match strategy.as_str() {
-                "key-based" | "key" => CompactionStrategy::KeyBased,
-                "time-based" | "time" => CompactionStrategy::TimeBased,
-                "hybrid" => CompactionStrategy::Hybrid,
-                "custom" => CompactionStrategy::Custom,
-                _ => {
-                    error!("Invalid compaction strategy: {}", strategy);
-                    return Err(anyhow::anyhow!("Invalid strategy. Use: key-based, time-based, hybrid, or custom"));
-                }
-            };
-
-            // Create WAL config
-            let wal_config = WalConfig {
-                enabled: true,
-                data_dir: cli.data_dir.join("wal"),
-                segment_size: 100 * 1024 * 1024, // 100MB
-                flush_interval_ms: 1000,
-                flush_threshold: 1000,
-                compression: CompressionType::None,
-                checkpointing: Default::default(),
-                recovery: Default::default(),
-                rotation: Default::default(),
-                fsync: Default::default(),
-                async_io: Default::default(),
-            };
-
-            // Create compaction config
-            let compact_config = CompactionConfig {
-                strategy: compact_strategy,
-                ..Default::default()
-            };
-
-            // Create compactor
-            let compactor = WalCompactor::new(wal_config.clone(), compact_config);
-
-            // Create WAL manager
-            let wal_manager = Arc::new(RwLock::new(
-                WalManager::new(wal_config).await?
-            ));
-
-            if dry_run {
-                info!("Dry run mode - showing what would be compacted");
-                // TODO: Implement dry run analysis
-                warn!("Dry run analysis not yet implemented");
-            } else {
-                // Run compaction
-                let stats = compactor.run_compaction(wal_manager).await?;
-
-                println!("\nCompaction Results:");
-                println!("  Segments compacted: {}", stats.segments_compacted);
-                println!("  Records before: {}", stats.records_before);
-                println!("  Records after: {}", stats.records_after);
-                println!("  Bytes saved: {} ({:.1} MB)",
-                    stats.bytes_saved,
-                    stats.bytes_saved as f64 / (1024.0 * 1024.0));
-                println!("  Compaction ratio: {:.1}%", stats.compaction_ratio() * 100.0);
-
-                if stats.errors > 0 {
-                    warn!("  Errors encountered: {}", stats.errors);
-                }
-            }
-        }
-
-        CompactAction::Status { detailed } => {
-            info!("Fetching WAL compaction status");
-
-            // Read compaction stats from metadata
-            let stats_file = cli.data_dir.join("wal").join("compaction_stats.json");
-
-            if stats_file.exists() {
-                let stats_data = tokio::fs::read_to_string(&stats_file).await?;
-                let stats: serde_json::Value = serde_json::from_str(&stats_data)?;
-
-                println!("\nWAL Compaction Status:");
-                println!("  Last run: {}", stats["last_run"].as_str().unwrap_or("never"));
-                println!("  Total runs: {}", stats["total_runs"].as_u64().unwrap_or(0));
-                println!("  Total bytes saved: {} MB",
-                    stats["total_bytes_saved"].as_u64().unwrap_or(0) / (1024 * 1024));
-
-                if detailed {
-                    println!("\nDetailed Statistics:");
-                    println!("  Total records compacted: {}",
-                        stats["total_records_compacted"].as_u64().unwrap_or(0));
-                    println!("  Average compaction ratio: {:.1}%",
-                        stats["avg_compaction_ratio"].as_f64().unwrap_or(0.0) * 100.0);
-                    println!("  Total errors: {}", stats["total_errors"].as_u64().unwrap_or(0));
-
-                    if let Some(partitions) = stats["partition_stats"].as_array() {
-                        println!("\n  Partition Statistics:");
-                        for partition in partitions {
-                            println!("    - {}: {} segments, {} bytes saved",
-                                partition["name"].as_str().unwrap_or("unknown"),
-                                partition["segments"].as_u64().unwrap_or(0),
-                                partition["bytes_saved"].as_u64().unwrap_or(0));
-                        }
-                    }
-                }
-            } else {
-                println!("No compaction statistics available.");
-                println!("Run 'chronik-server compact now' to trigger compaction.");
-            }
-        }
-
-        CompactAction::Config { enabled, interval, retention_days, strategy, show } => {
-            if show {
-                // Show current configuration
-                let config_file = cli.data_dir.join("wal").join("compaction.conf");
-
-                if config_file.exists() {
-                    let config_data = tokio::fs::read_to_string(&config_file).await?;
-                    println!("\nCurrent Compaction Configuration:");
-                    println!("{}", config_data);
-                } else {
-                    println!("\nDefault Compaction Configuration:");
-                    println!("  Enabled: true");
-                    println!("  Interval: 3600 seconds (1 hour)");
-                    println!("  Retention: 7 days");
-                    println!("  Strategy: key-based");
-                    println!("  Parallel tasks: 4");
-                }
-            } else {
-                // Update configuration
-                let config_file = cli.data_dir.join("wal").join("compaction.conf");
-                tokio::fs::create_dir_all(config_file.parent().unwrap()).await?;
-
-                let mut config = if config_file.exists() {
-                    let data = tokio::fs::read_to_string(&config_file).await?;
-                    serde_json::from_str(&data)?
-                } else {
-                    serde_json::json!({
-                        "enabled": true,
-                        "interval_secs": 3600,
-                        "retention_days": 7,
-                        "strategy": "key-based",
-                        "parallel_tasks": 4
-                    })
-                };
-
-                if let Some(e) = enabled {
-                    config["enabled"] = serde_json::Value::Bool(e);
-                    println!("Automatic compaction {}", if e { "enabled" } else { "disabled" });
-                }
-
-                if let Some(i) = interval {
-                    config["interval_secs"] = serde_json::Value::Number(i.into());
-                    println!("Compaction interval set to {} seconds", i);
-                }
-
-                if let Some(r) = retention_days {
-                    config["retention_days"] = serde_json::Value::Number(r.into());
-                    println!("Retention period set to {} days", r);
-                }
-
-                if let Some(s) = strategy {
-                    config["strategy"] = serde_json::Value::String(s.clone());
-                    println!("Compaction strategy set to {}", s);
-                }
-
-                // Save updated configuration
-                let config_str = serde_json::to_string_pretty(&config)?;
-                tokio::fs::write(&config_file, config_str).await?;
-                println!("\nConfiguration saved to {:?}", config_file);
-            }
-        }
-
-        CompactAction::Schedule { at, cancel } => {
-            if cancel {
-                println!("Cancelling scheduled compaction");
-                // TODO: Implement schedule cancellation
-                warn!("Schedule cancellation not yet implemented");
-            } else {
-                println!("Scheduling compaction for: {}", at);
-
-                match at.as_str() {
-                    "daily" => println!("Compaction scheduled daily at midnight"),
-                    "hourly" => println!("Compaction scheduled every hour"),
-                    cron => {
-                        // TODO: Parse and validate cron expression
-                        println!("Compaction scheduled with cron: {}", cron);
-                        warn!("Custom cron scheduling not yet implemented");
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

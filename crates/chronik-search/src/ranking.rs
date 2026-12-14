@@ -73,8 +73,8 @@ struct RankFields {
 impl RankFields {
     /// The layouts written by Chronik, newest first: an archived segment
     /// (`_ts`, `_offset`, one partition), a hot partition index (`timestamp`,
-    /// `offset`, one partition), and a leftover RealtimeIndexer index
-    /// (`_timestamp`, `_offset`, `_partition` — all partitions of a topic).
+    /// `offset`, one partition), and an index with `_timestamp`, `_offset` and
+    /// `_partition` (all partitions of a topic in one index).
     fn detect(schema: &tantivy::schema::Schema) -> Option<Self> {
         let fast = |name: &str| {
             schema.get_field(name).map(|f| schema.get_field_entry(f).is_fast()).unwrap_or(false)
@@ -737,7 +737,7 @@ fn newest_of_all(searcher: &Searcher, fields: RankFields, limit: usize, floor: O
 
 /// A hit's timestamp in whole seconds, the granularity the order uses.
 ///
-/// Archived and RealtimeIndexer indexes keep their timestamps in Tantivy date
+/// Archived indexes keep their timestamps in Tantivy date
 /// fast fields, which store seconds; ranking inside them by the second while
 /// the merge compared milliseconds made the two orders disagree whenever
 /// records shared a second (every producer batch), and pages overlapped. So
@@ -794,8 +794,8 @@ pub fn check_result_window(from: usize, size: usize) -> Result<(), String> {
 }
 
 /// One page of `hits`: in [`order_hits`] order, each record once (by `_index`
-/// and `_id`, keeping its best-ranked copy — a record can come from both a
-/// leftover RealtimeIndexer index and an archive, and from every replica),
+/// and `_id`, keeping its best-ranked copy — a record can come from several
+/// sources, and from every replica),
 /// `from` skipped, `size` kept. With a sort that does not use `_score`, hits
 /// carry no score, as in Elasticsearch. Returns the page and how many
 /// distinct candidates there were.
