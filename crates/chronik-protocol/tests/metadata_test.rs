@@ -330,3 +330,24 @@ fn encode_create_topics_request(
     
     buf.freeze()
 }
+/// A Metadata request creates no topic in the protocol handler, even with
+/// auto-creation allowed: on an empty cluster it used to invent
+/// `chronik-default` (3 partitions, replication factor 1 whatever the
+/// cluster's), and a named unknown topic was created here too, past the
+/// server's own auto-create and its caught-up gate.
+#[tokio::test]
+async fn metadata_creates_no_topic_of_its_own() {
+    let metadata_store = Arc::new(InMemoryMetadataStore::new());
+    let handler = ProtocolHandler::with_metadata_store(metadata_store.clone());
+
+    for topics in [None, Some(vec!["unknown-topic"])] {
+        let mut request = BytesMut::from(&encode_metadata_request(topics.clone(), 7)[..]);
+        // v7 body ends with allow_auto_topic_creation; allow it.
+        let last = request.len() - 1;
+        request[last] = 1;
+        handler.handle_request(&request.freeze()).await.unwrap();
+        let names: Vec<String> = metadata_store.list_topics().await.unwrap()
+            .into_iter().map(|t| t.name).collect();
+        assert!(names.is_empty(), "metadata for {topics:?} created {names:?}");
+    }
+}

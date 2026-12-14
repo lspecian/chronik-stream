@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Metadata request no longer creates topics of its own.** On a cluster
+  with no topics, any client's Metadata request made the broker create
+  `chronik-default` with 3 partitions and replication factor 1, whatever the
+  cluster's: every fresh 3-node cluster got a topic whose partitions each
+  lived on one node. The protocol handler also auto-created named unknown
+  topics itself, after the server's own auto-create, so a node whose catalog
+  was not caught up (which the server's path refuses) still created them, at
+  replication factor 1. Auto-creation now goes only through the server's
+  path: the catalog's placement, the cluster's replication factor, the
+  caught-up gate. An empty cluster answers an empty topic list, as Kafka
+  does.
+
 ## [2.23.0] - 2026-12-14
 
 **This version does not read data written by earlier versions. Start every
