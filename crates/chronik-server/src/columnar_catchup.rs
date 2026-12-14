@@ -1,20 +1,15 @@
 //! Write to Parquet what the seal-time pass missed.
 //!
 //! The WalIndexer writes a columnar topic's records to Parquet once, when it
-//! seals the WAL segment that holds them. Until v2.18.2 its idempotency guard
-//! skipped every offset at or below the highest one already in Parquet, and
-//! sealed segments were taken in no particular order, so whenever a higher
-//! segment of a partition went first, every lower one was written as an empty
-//! file and its records never reached `{topic}_cold` (10M produced, 1.06M
-//! queryable). The guard is fixed, but the WAL segments those records lived in
-//! are gone; the records survive in this node's archives.
+//! seals the WAL segment that holds them. Records archived before
+//! `columnar.enabled` was set on the topic, or that a seal-time write missed,
+//! have no WAL segment left; they survive in this node's archives.
 //!
 //! Each pass, for every columnar topic, this compares the offsets this node
 //! has archived with the ranges its Parquet segments cover, reads the missing
 //! ones back from the log (`FetchHandler::read_local_range`) and writes them
 //! (`WalIndexer::write_parquet_records`, which skips anything a concurrent
-//! seal-time write covered first). The same pass also gives Parquet to records
-//! archived before `columnar.enabled` was set on the topic.
+//! seal-time write covered first).
 //!
 //! A range that yields no rows would look missing on every pass, so progress
 //! is kept per partition (per process) as the offset through which every gap

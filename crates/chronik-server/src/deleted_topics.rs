@@ -2,12 +2,10 @@
 //!
 //! Deleting a topic removes, on every node, its WAL, its local state, its
 //! vector index and its archive (raw, Tantivy and Parquet segments)
-//! ([`purge_topic`], run from the catalog's deletion event). Topics deleted
-//! before that cleanup existed (v2.16.10) left their archives behind: on one
-//! node of a live cluster, 123 deleted topics still held 211 search archives,
-//! and an all-topic search answered with their records. So a sweep also looks
-//! for archives of topics the catalog does not know and removes them the same
-//! way ([`start_sweep`]).
+//! ([`purge_topic`], run from the catalog's deletion event). A node that
+//! installs a catalog snapshot taken after a delete never sees that event, so
+//! a sweep also looks for archives of topics the catalog does not know and
+//! removes them the same way ([`start_sweep`]).
 //!
 //! The sweep is careful about what "deleted" means: it runs only while this
 //! node's catalog is caught up (a node behind would not know a topic created
