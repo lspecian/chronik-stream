@@ -556,7 +556,7 @@ mod tests {
     /// would. A count visits every match and has the filters' columns fetched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn columns_are_warmed_for_counts_only() {
-        let (dir, tars) = crate::test_archives::archive_files(1, 20_000, |o| {
+        let (dir, tars) = crate::test_archives::archive_files_stamped(1, 20_000, |o| 1_700_000_000_000 + o, true, |o| {
             let level = ["INFO", "WARN", "ERROR"][o as usize % 3];
             json!({ "Body": format!("request {o} done"), "level": level, "ms": o * 7 % 1000 })
         });

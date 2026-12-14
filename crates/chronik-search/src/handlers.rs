@@ -4228,7 +4228,7 @@ mod keyword_plan_tests {
 
     #[test]
     fn keyword_matches_plan_per_archive_and_answer_as_the_column_check() {
-        let (_dir, readers) = crate::test_archives::archives(5, 500, |o| {
+        let (_dir, readers) = crate::test_archives::archives_stamped(5, 500, |o| 1_700_000_000_000 + o, |o| {
             serde_json::json!({"ServiceName": service(o), "Body": if o % 3 == 0 { "failed order" } else { "ok" }})
         });
         for (s, reader) in readers.iter().enumerate() {
@@ -4255,16 +4255,9 @@ mod keyword_plan_tests {
                 crate::keyword_query::tests::PLANS.with(|p| p.borrow_mut().clear());
                 assert_eq!(offsets(q.as_ref()), expected, "archive {s}, {value}");
                 if value == "frontend" {
-                    // Per segment: the archive's writer indexes on two threads,
-                    // so a small archive is sometimes two segments, and one
-                    // holding no "frontend" (archive 3: only "Frontend")
-                    // rightly answers nothing.
                     let want = ["Words", "Checked", "Nothing", "Checked", "Nothing"][s];
                     let plans = crate::keyword_query::tests::PLANS.with(|p| p.borrow().clone());
-                    assert!(
-                        plans.iter().any(|p| p == want) && plans.iter().all(|p| p == want || p == "Nothing"),
-                        "archive {s}: {plans:?}, want {want}"
-                    );
+                    assert_eq!(plans, [want], "archive {s}");
                 }
                 assert_eq!(q.count(&searcher).unwrap(), expected.len(), "archive {s}, {value}");
                 // Beside a text clause, as SearchBench's Q31.
