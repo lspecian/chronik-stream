@@ -1,4 +1,4 @@
-//! The cluster catalog as a deterministic state machine.
+//! Th cluster catalog as a deterministic state machine.
 //!
 //! Every change to cluster shape — topics, partition assignments, leader
 //! epochs, ISR, brokers, ACLs, SCRAM credentials — is a [`CatalogCommand`].
@@ -278,35 +278,6 @@ pub struct CatalogState {
     offsets: BTreeMap<(String, String, u32), GroupOffset>,
 }
 
-/// Snapshot format 1 (before capabilities, features and offsets).
-#[derive(Deserialize)]
-struct CatalogStateV1 {
-    topics: BTreeMap<String, TopicMetadata>,
-    assignments: BTreeMap<(String, u32), PartitionAssignment>,
-    brokers: BTreeMap<i32, BrokerMetadata>,
-    acls: BTreeSet<AclKey>,
-    scram: BTreeMap<(String, i8), ScramCredentialRecord>,
-    node_addresses: BTreeMap<u64, String>,
-    placement_cursor: u64,
-    applied_index: u64,
-}
-
-impl From<CatalogStateV1> for CatalogState {
-    fn from(v: CatalogStateV1) -> Self {
-        CatalogState {
-            topics: v.topics,
-            assignments: v.assignments,
-            brokers: v.brokers,
-            acls: v.acls,
-            scram: v.scram,
-            node_addresses: v.node_addresses,
-            placement_cursor: v.placement_cursor,
-            applied_index: v.applied_index,
-            ..Default::default()
-        }
-    }
-}
-
 /// `AclBindingRecord` ordered, for a deterministic set.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct AclKey(i8, String, i8, String, String, i8, i8);
@@ -448,9 +419,6 @@ impl CatalogState {
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
         match bytes.split_first() {
             Some((&CATALOG_SNAPSHOT_VERSION, rest)) => bincode::deserialize(rest).map_err(|e| e.to_string()),
-            Some((&1, rest)) => bincode::deserialize::<CatalogStateV1>(rest)
-                .map(CatalogState::from)
-                .map_err(|e| e.to_string()),
             Some((v, _)) => Err(format!("catalog snapshot format {} is not supported", v)),
             None => Err("empty catalog snapshot".into()),
         }
@@ -1110,39 +1078,6 @@ mod tests {
 
         run(&mut s, &mut i, CatalogCommand::DeleteTopic { name: "t".into() });
         assert!(s.group_offsets("other").is_empty(), "a deleted topic's offsets survived");
-    }
-
-    /// A node upgraded from snapshot format 1 reads its old snapshot.
-    #[test]
-    fn a_format_1_snapshot_still_loads() {
-        #[derive(Serialize)]
-        struct V1<'a> {
-            topics: &'a BTreeMap<String, TopicMetadata>,
-            assignments: &'a BTreeMap<(String, u32), PartitionAssignment>,
-            brokers: &'a BTreeMap<i32, BrokerMetadata>,
-            acls: &'a BTreeSet<AclKey>,
-            scram: &'a BTreeMap<(String, i8), ScramCredentialRecord>,
-            node_addresses: &'a BTreeMap<u64, String>,
-            placement_cursor: u64,
-            applied_index: u64,
-        }
-        let (mut s, mut i) = with_brokers(3);
-        run(&mut s, &mut i, create("t", 3, 3));
-        let mut bytes = vec![1u8];
-        bytes.extend(bincode::serialize(&V1 {
-            topics: &s.topics,
-            assignments: &s.assignments,
-            brokers: &s.brokers,
-            acls: &s.acls,
-            scram: &s.scram,
-            node_addresses: &s.node_addresses,
-            placement_cursor: s.placement_cursor,
-            applied_index: s.applied_index,
-        }).unwrap());
-        let back = CatalogState::from_snapshot(&bytes).expect("format 1 decodes");
-        assert_eq!(back, s);
-        assert_eq!(CatalogState::from_snapshot(&s.to_snapshot()).unwrap(), s);
-        assert_eq!(s.to_snapshot()[0], CATALOG_SNAPSHOT_VERSION);
     }
 
     fn replicas_of(s: &CatalogState, topic: &str) -> Vec<Vec<u64>> {

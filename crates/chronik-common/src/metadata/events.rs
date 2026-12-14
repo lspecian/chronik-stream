@@ -88,26 +88,9 @@ impl MetadataEvent {
             .map_err(|e| format!("Failed to serialize MetadataEvent: {}", e))
     }
 
-    /// Deserialize event from bytes (JSON format)
-    ///
-    /// v2.2.9: Supports JSON format (current) and falls back to bincode for
-    /// backward compatibility with existing WAL files.
+    /// Deserialize an event written by `to_bytes`.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        // Try JSON first (current format)
-        match serde_json::from_slice(data) {
-            Ok(event) => Ok(event),
-            Err(json_err) => {
-                // Fall back to bincode for backward compatibility
-                // This will fail for internally tagged enums, but we try anyway
-                bincode::deserialize(data)
-                    .map_err(|bincode_err| {
-                        format!(
-                            "Failed to deserialize MetadataEvent: JSON error: {}, Bincode error: {}",
-                            json_err, bincode_err
-                        )
-                    })
-            }
-        }
+        serde_json::from_slice(data).map_err(|e| format!("Failed to deserialize MetadataEvent: {}", e))
     }
 }
 
