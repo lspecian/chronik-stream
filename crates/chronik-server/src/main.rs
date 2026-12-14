@@ -32,7 +32,6 @@ mod storage;
 mod consumer_group;
 mod fetch_handler;
 #[cfg(feature = "search")]
-mod legacy_index_retirement;
 mod wal_integration;
 mod metadata_dr;
 mod replication;  // Phase 2.3: Extracted replication modules (frame_reader, record_processor)

@@ -11,7 +11,7 @@
 //! leave it out; the repair task rebuilds it from the raw tier
 //! ([`crate::reindex::rebuild`], forced) under a new name, swapped into the
 //! catalogue as a reindex does. When the raw tier no longer holds all of its
-//! records (retention, legacy re-archiving), it cannot be rebuilt: it stays
+//! records (retention), it cannot be rebuilt: it stays
 //! recorded and is logged on every pass.
 //!
 //! Settings: `CHRONIK_ARCHIVE_SCRUB` (default `true`),

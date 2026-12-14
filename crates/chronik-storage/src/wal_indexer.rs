@@ -815,17 +815,6 @@ impl WalIndexer {
             .is_none_or(|t| t.config.is_value_text_indexed())
     }
 
-    pub async fn archive_batches(
-        &self,
-        topic: &str,
-        partition: i32,
-        batches: Vec<CanonicalRecord>,
-    ) -> Result<(u64, i64)> {
-        let tp = TopicPartition::new(topic.to_string(), partition);
-        let value_text = self.value_text_indexed(topic).await;
-        Self::create_tantivy_index(&self.config, &self.object_store, &self.segment_index, &tp, batches, None, value_text).await
-    }
-
     /// Object store holding this node's cold Tantivy/Parquet segments. Exposed
     /// so `/_search` can download+open a topic's cold Tantivy segments (the
     /// WalIndexer writes them here via `object_store.put`; nothing else can

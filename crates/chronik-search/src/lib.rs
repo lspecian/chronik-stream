@@ -15,7 +15,6 @@ pub mod sort;
 pub mod filtered_query;
 pub mod range_filter;
 pub mod prefilter;
-pub mod legacy_index;
 pub mod topic_aggs;
 pub mod result_cache;
 pub mod term_patterns;

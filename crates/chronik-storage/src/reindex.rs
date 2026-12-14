@@ -11,8 +11,8 @@
 //! Safety, as for merges (`archive_merge`):
 //! - An archive is rebuilt only when the raw tier holds every record it
 //!   covers (its catalogue `record_count`); otherwise it is left alone, since
-//!   it may be the only searchable copy of some (legacy re-archiving, raw
-//!   segments removed by retention).
+//!   it may be the only searchable copy of some (raw segments removed by
+//!   retention).
 //! - The rebuilt archive gets a new file name and is swapped into the
 //!   catalogue in one locked step, only if the old entry is still registered
 //!   (a merge, truncation or topic delete that ran meanwhile wins, and the new

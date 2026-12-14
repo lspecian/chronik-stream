@@ -93,7 +93,7 @@ fn extract_simple_query_text(dsl: &QueryDsl) -> Option<String> {
 }
 
 /// HP-1.3: Convert a HotHit into the Elasticsearch-compatible Hit shape,
-/// matching the field layout produced by `search_tantivy_index`.
+/// matching the field layout produced by `search_tantivy_index_within`.
 fn hot_hit_to_es_hit(hit: crate::hot_text_index::HotHit) -> Hit {
     let mut source = serde_json::Map::new();
     source.insert("topic".to_string(), serde_json::Value::String(hit.topic.clone()));
@@ -116,7 +116,7 @@ fn hot_hit_to_es_hit(hit: crate::hot_text_index::HotHit) -> Hit {
 
     Hit {
         _index: hit.topic,
-        // Partition-qualified, matching search_tantivy_index — offset alone
+        // Partition-qualified, matching search_tantivy_index_within — offset alone
         // collides across partitions, collapsing the (_index,_id) dedup.
         _id: format!("{}-{}", hit.partition, hit.offset),
         _score: Some(hit.score),
@@ -314,40 +314,8 @@ pub async fn search_all(
         }
     }
 
-    // Also search WAL-created indices from disk
-    if let Some(base_path) = api.get_index_base_path() {
-        // Search WAL indices (data/tantivy_indexes/)
-        match search_wal_indices(base_path, &request).await {
-            Ok(mut hits) => {
-                debug!("Found {} hits from WAL-created indices", hits.len());
-                all_hits.append(&mut hits);
-            }
-            Err(e) => {
-                error!("Error searching WAL-created indices: {}", e);
-            }
-        }
-
-        // Also search real-time indices (data/index/) - they're in a sibling directory
-        let realtime_path = base_path.replace("tantivy_indexes", "index");
-        match search_wal_indices(&realtime_path, &request).await {
-            Ok(mut hits) => {
-                debug!("Found {} hits from real-time indices", hits.len());
-                all_hits.append(&mut hits);
-            }
-            Err(e) => {
-                debug!("No real-time indices found (this is normal): {}", e);
-            }
-        }
-    }
-
-    // Object-store cold segments — the WalIndexer's ACTUAL output. Same fix as
-    // `search_index`: the on-disk reads above never see the nested `.tar.gz`
-    // archives the WalIndexer writes through the object store. `search_index`
-    // (topic-scoped `/{topic}/_search`) was wired for this, but memory recall
-    // and any client hitting the generic `/_search` came through here and still
-    // missed cold data. When the request targets a specific index (recall always
-    // does), read that topic's segments; otherwise fan across all topics in the
-    // segment index.
+    // The archives (the WalIndexer's segments in the object store): the
+    // requested topic's, or every topic's.
     let mut timed_out = false;
     let mut _segments = None;
     let segments = match api.wal_indexer() {
@@ -492,40 +460,7 @@ pub async fn search_index(
         }
     }
 
-    if let Some(base_path) = api.get_index_base_path() {
-        // WAL-created Tantivy archives under `{data}/tantivy_indexes/{topic}[-part]/`
-        match search_wal_indices_for_topic(base_path, &index, &request).await {
-            Ok(hits) => {
-                if !hits.is_empty() || std::path::Path::new(base_path).exists() {
-                    have_any_cold_source = true;
-                }
-                cold_hits.extend(hits);
-            }
-            Err(e) => debug!(topic = %index, "WAL disk search returned no results: {}", e),
-        }
-        // Realtime indexer writes to `{data}/index/{topic}[-part]/`
-        let realtime_path = base_path.replace("tantivy_indexes", "index");
-        match search_wal_indices_for_topic(&realtime_path, &index, &request).await {
-            Ok(hits) => {
-                if !hits.is_empty() || std::path::Path::new(&realtime_path).exists() {
-                    have_any_cold_source = true;
-                }
-                cold_hits.extend(hits);
-            }
-            Err(e) => debug!(topic = %index, "Realtime disk search returned no results: {}", e),
-        }
-    }
-
-    // Object-store cold segments — the WalIndexer's ACTUAL output. The two
-    // on-disk reads above miss these: the WalIndexer writes each segment's
-    // Tantivy index as a nested `{topic}/partition-N/segment-*.tar.gz` archive
-    // THROUGH the object store (not to the on-disk `index_base_path`), so
-    // Kafka-produced searchable topics were served only by the decaying hot
-    // index (regression 0e37747). Always consulted: a leftover `{data}/index`
-    // directory (RealtimeIndexer, removed in 08b1c58) is frozen at the day that
-    // indexer stopped, and skipping the archives whenever it answered served
-    // the topic from that stale copy. Records found in both are deduplicated
-    // when the page is cut (`crate::ranking::page`).
+    // The topic's archives (the WalIndexer's segments in the object store).
     // The hot index first: it holds the newest records, which win ties, so
     // its page bounds what an archive must beat (crate::ranking::Floor).
     let segments = match api.wal_indexer() {
@@ -639,77 +574,6 @@ pub async fn search_index(
     Ok(Json(response))
 }
 
-/// Search WAL-created Tantivy indices from disk
-/// v2.5.4: Like `search_wal_indices` but filtered to a single topic.
-///
-/// Used by `search_index` to search auto-created topics' on-disk Tantivy
-/// indexes (realtime and WAL) when the REST-registered in-memory index
-/// map has no entry. Fixes the "POST /:topic/_search returns 404" gap
-/// for Kafka-produced topics when the hot path is disabled or cold.
-///
-/// WAL/realtime index directories are named `{topic}` or `{topic}-{partition}`.
-async fn search_wal_indices_for_topic(
-    base_path: &str,
-    topic: &str,
-    request: &SearchRequest,
-) -> Result<Vec<Hit>> {
-    use std::fs;
-    use std::path::Path;
-    use tantivy::Index;
-
-    let mut all_hits = Vec::new();
-    let base = Path::new(base_path);
-    if !base.exists() {
-        return Ok(all_hits);
-    }
-
-    let entries = fs::read_dir(base)
-        .map_err(|e| Error::Internal(format!("Failed to read index directory: {}", e)))?;
-
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-
-        // Match either "topic" or "topic-N". We start with starts_with(topic)
-        // then confirm the suffix is empty or begins with '-' to avoid
-        // matching "topicfoo" when asked about "topic".
-        if !dir_name.starts_with(topic) {
-            continue;
-        }
-        let suffix = &dir_name[topic.len()..];
-        if !suffix.is_empty() && !suffix.starts_with('-') {
-            continue;
-        }
-
-        match Index::open_in_dir(&path) {
-            Ok(index) => {
-                chronik_storage::register_analyzer(&index);
-                match query_searcher(&index)
-                    .and_then(|s| search_tantivy_index(topic, &index, &s, request))
-                {
-                    Ok(mut hits) => {
-                        // Normalize _index to the queried topic name (strip "-N" suffix)
-                        for h in &mut hits {
-                            h._index = topic.to_string();
-                        }
-                        all_hits.append(&mut hits);
-                    }
-                    Err(e) => debug!("Search error in {}: {}", dir_name, e),
-                }
-            }
-            Err(e) => debug!("Could not open index at {}: {}", path.display(), e),
-        }
-    }
-    Ok(all_hits)
-}
-
-
 /// Per topic, the BM25 statistics of every index a scored search reads: its
 /// hot partitions and each archive it may match (crate::corpus_stats). Empty
 /// for a search that does not rank by relevance (`match_all`, no sort), or
@@ -802,14 +666,9 @@ async fn search_stats(
 
 /// Search a topic's cold Tantivy segments via the WalIndexer's object store.
 ///
-/// This is the fix for the 0e37747 regression: the WalIndexer writes each
-/// sealed segment's Tantivy index as a nested `{topic}/partition-N/segment-*.tar.gz`
-/// archive THROUGH the object store (local dir or S3), registering it in the
-/// segment index. The on-disk `search_wal_indices*` readers never see these —
-/// they scan `index_base_path` on the filesystem, which is a different physical
-/// location and a different (flat, unarchived) layout. So Kafka-produced
-/// searchable topics were served only by the in-memory hot-text index, which
-/// ages out — making documents silently disappear from search over time.
+/// The WalIndexer writes each sealed segment's Tantivy index as an archive
+/// `{topic}/partition-N/segment-*.tar` through the object store (local dir or
+/// S3), registering it in the segment index.
 ///
 /// The segments are opened through the node's [`ColdSegmentCache`] and
 /// searched in parallel on blocking threads, newest first.
@@ -1602,92 +1461,9 @@ fn parse_time_value(raw: &str) -> Option<std::time::Duration> {
     }
 }
 
-/// A searcher for an on-disk index opened for one query. The default reload
-/// policy would start a thread to watch the directory for the reader's
-/// lifetime; a query does not live long enough to want new commits.
-fn query_searcher(index: &tantivy::Index) -> Result<tantivy::Searcher> {
-    index
-        .reader_builder()
-        .reload_policy(tantivy::ReloadPolicy::Manual)
-        .try_into()
-        .map(|r: tantivy::IndexReader| r.searcher())
-        .map_err(|e| Error::Internal(format!("Failed to create index reader: {}", e)))
-}
-
-async fn search_wal_indices(base_path: &str, request: &SearchRequest) -> Result<Vec<Hit>> {
-    use std::fs;
-    use std::path::Path;
-    use tantivy::Index;
-
-    let mut all_hits = Vec::new();
-    let base = Path::new(base_path);
-
-    if !base.exists() {
-        debug!("WAL index base path does not exist: {}", base_path);
-        return Ok(all_hits);
-    }
-
-    // Discover all index directories (format: topic-partition)
-    let entries = fs::read_dir(base)
-        .map_err(|e| Error::Internal(format!("Failed to read index directory: {}", e)))?;
-
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| Error::Internal(format!("Failed to read directory entry: {}", e)))?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            let index_name = path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            debug!("Attempting to open WAL-created index at: {}", path.display());
-
-            // Try to open the Tantivy index
-            match Index::open_in_dir(&path) {
-                Ok(index) => {
-                    chronik_storage::register_analyzer(&index);
-                    debug!("Successfully opened index: {}", index_name);
-
-                    // Search this index
-                    match query_searcher(&index)
-                        .and_then(|s| search_tantivy_index(&index_name, &index, &s, request))
-                    {
-                        Ok(mut hits) => {
-                            debug!("Found {} hits in index {}", hits.len(), index_name);
-                            all_hits.append(&mut hits);
-                        }
-                        Err(e) => {
-                            error!("Error searching WAL index {}: {}", index_name, e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    debug!("Could not open index at {}: {}", path.display(), e);
-                }
-            }
-        }
-    }
-
-    debug!("Total hits from WAL indices: {}", all_hits.len());
-    Ok(all_hits)
-}
-
-/// Search a Tantivy index directly (for WAL-created indices)
-///
-/// Synchronous and CPU-bound: the cold path runs it on a blocking thread.
-fn search_tantivy_index(
-    index_name: &str,
-    index: &tantivy::Index,
-    searcher: &tantivy::Searcher,
-    request: &SearchRequest,
-) -> Result<Vec<Hit>> {
-    search_tantivy_index_within(index_name, index, searcher, request, None, false)
-}
-
-/// [`search_tantivy_index`] for a source whose sorted hits merge with a page
-/// other sources hold: `sort_floor` is the first sort key of that page's
+/// Search one archived index (synchronous and CPU-bound: the cold path runs
+/// it on a blocking thread). For a source whose sorted hits merge with a page
+/// other sources hold, `sort_floor` is the first sort key of that page's
 /// worst hit (`crate::sort::top_sorted_within`). `remote`: an archive read by range
 /// (its hits' documents are fetched at once).
 fn search_tantivy_index_within(
@@ -1792,9 +1568,7 @@ fn hits_of_docs(
         // a record a different `_source` once it was archived — `_value` as a
         // list of byte numbers, no `offset` or `timestamp`. Present it the way
         // the hot index does.
-        if let Some(source) = archived_record_source(index_name, &schema, &doc)
-            .or_else(|| legacy_record_source(index_name, &schema, &doc))
-        {
+        if let Some(source) = archived_record_source(index_name, &schema, &doc) {
             let id = format!(
                 "{}-{}",
                 source.get("partition").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1918,59 +1692,6 @@ fn archived_record_source(
             "value".to_string(),
             serde_json::Value::String(String::from_utf8_lossy(value).into_owned()),
         );
-    }
-    Some(source)
-}
-
-/// `_source` for a document of a leftover `{data_dir}/index/{topic}` index,
-/// written by the RealtimeIndexer removed in 08b1c58 (`_topic`, `_partition`,
-/// `_offset`, `_timestamp`, `_key`/`_value` as text), in the same shape as a
-/// hot or archived hit. Those indexes are still read, and their raw documents
-/// carried no `partition`/`offset`/`timestamp`, so they could neither be
-/// ordered nor deduplicated against the same record from an archive — paging
-/// a topic with one of them repeated and dropped records. `None` for any other
-/// schema.
-fn legacy_record_source(
-    index_name: &str,
-    schema: &tantivy::schema::Schema,
-    doc: &tantivy::TantivyDocument,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let partition_field = schema.get_field("_partition").ok()?;
-    let offset_field = schema.get_field("_offset").ok()?;
-    let ts_field = schema.get_field("_timestamp").ok()?;
-    let offset = doc.get_first(offset_field).and_then(|v| v.as_i64())?;
-    let partition = doc.get_first(partition_field).and_then(|v| v.as_i64())?;
-
-    let text = |name: &str| {
-        schema
-            .get_field(name)
-            .ok()
-            .and_then(|f| doc.get_first(f).and_then(|v| v.as_str().map(str::to_string)))
-    };
-    let mut source = serde_json::Map::new();
-    let topic = text("_topic").unwrap_or_else(|| index_name.to_string());
-    source.insert("topic".to_string(), serde_json::Value::String(topic));
-    source.insert("partition".to_string(), partition.into());
-    source.insert("offset".to_string(), offset.into());
-    if let Some(ts) = doc.get_first(ts_field).and_then(|v| v.as_datetime()) {
-        source.insert("timestamp".to_string(), ts.into_timestamp_millis().into());
-    }
-    if let Some(key) = text("_key") {
-        source.insert("key".to_string(), serde_json::Value::String(key));
-    }
-    // The body went to `_value`, or — for JSON records — only to the
-    // `_json_content` object (what thunderbird's leftover indexes hold).
-    let value = text("_value").or_else(|| {
-        let field = schema.get_field("_json_content").ok()?;
-        let owned: tantivy::schema::OwnedValue = doc.get_first(field)?.into();
-        match owned {
-            // Stored as the record's JSON text: already the value.
-            tantivy::schema::OwnedValue::Str(s) => Some(s),
-            other => serde_json::to_string(&other).ok(),
-        }
-    });
-    if let Some(value) = value {
-        source.insert("value".to_string(), serde_json::Value::String(value));
     }
     Some(source)
 }
@@ -4372,7 +4093,7 @@ mod archived_hit_tests {
             "query": {"match": {"marker": "quixoticbellwether"}}
         }))
         .unwrap();
-        let hits = search_tantivy_index("orders", &index, &query_searcher(&index).unwrap(), &request).unwrap();
+        let hits = search_tantivy_index_within("orders", &index, &index.reader().unwrap().searcher(), &request, None, false).unwrap();
         assert_eq!(hits.len(), 1, "the field query reaches the archive");
         let hit = &hits[0];
         assert_eq!(hit._id, "2-104", "same id format as hot hits, for dedup");
@@ -4516,147 +4237,6 @@ mod unranked_stop_tests {
     }
 }
 
-#[cfg(test)]
-mod legacy_index_tests {
-    use super::*;
-    use chronik_storage::canonical_record::{
-        CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType,
-    };
-    use chronik_storage::tantivy_segment::TantivySegmentWriter;
-    use tantivy::schema::{DateOptions, NumericOptions, Schema, STORED, STRING, TEXT};
-
-    const PER_PARTITION: i64 = 40;
-
-    /// Same timestamp for every record of a batch, as producers send them —
-    /// so ties are broken by partition and offset.
-    fn ts(offset: i64) -> i64 {
-        1_700_000_000_000 + offset / 10
-    }
-
-    /// The index the removed RealtimeIndexer wrote: one per topic, every
-    /// partition in it (schema copied from 08b1c58^).
-    fn legacy_index() -> tantivy::Index {
-        let mut b = Schema::builder();
-        let id = b.add_text_field("_id", STRING | STORED);
-        let topic = b.add_text_field("_topic", STRING | STORED | tantivy::schema::FAST);
-        let fast_i64 = || NumericOptions::default().set_indexed().set_stored().set_fast();
-        let partition = b.add_i64_field("_partition", fast_i64());
-        let offset = b.add_i64_field("_offset", fast_i64());
-        let timestamp = b.add_date_field("_timestamp", DateOptions::default().set_indexed().set_stored().set_fast());
-        let key = b.add_text_field("_key", STRING | STORED);
-        let value = b.add_text_field("_value", TEXT | STORED);
-        let index = tantivy::Index::create_in_ram(b.build());
-        let mut w: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
-        for p in 0..3i64 {
-            for o in 0..PER_PARTITION {
-                let mut doc = tantivy::TantivyDocument::default();
-                doc.add_text(id, format!("orders-{p}-{o}"));
-                doc.add_text(topic, "orders");
-                doc.add_i64(partition, p);
-                doc.add_i64(offset, o);
-                doc.add_date(timestamp, tantivy::DateTime::from_timestamp_millis(ts(o)));
-                doc.add_text(key, format!("k{o}"));
-                doc.add_text(value, format!("{{\"n\":{o}}}"));
-                w.add_document(doc).unwrap();
-            }
-        }
-        w.commit().unwrap();
-        index
-    }
-
-    /// The same records, archived by the WalIndexer: one index per partition.
-    fn archives() -> Vec<tantivy::Index> {
-        (0..3i32)
-            .map(|p| {
-                let records = (0..PER_PARTITION)
-                    .map(|o| CanonicalRecordEntry {
-                        offset: o,
-                        timestamp: ts(o),
-                        key: Some(format!("k{o}").into_bytes()),
-                        value: Some(format!("{{\"n\":{o}}}").into_bytes()),
-                        headers: vec![],
-                        attributes: 0,
-                    })
-                    .collect();
-                let batch = CanonicalRecord {
-                    base_offset: 0,
-                    partition_leader_epoch: 0,
-                    producer_id: -1,
-                    producer_epoch: -1,
-                    base_sequence: -1,
-                    is_transactional: false,
-                    is_control: false,
-                    compression: CompressionType::None,
-                    timestamp_type: TimestampType::CreateTime,
-                    base_timestamp: ts(0),
-                    max_timestamp: ts(PER_PARTITION - 1),
-                    records,
-                    compressed_records_wire_bytes: None,
-                    original_v1_wire_format: None,
-                    original_v2_wire_format: None,
-                };
-                let mut w = TantivySegmentWriter::new_in_ram("orders".to_string(), p, 0).unwrap();
-                w.write_batch(&batch).unwrap();
-                w.commit().unwrap().0
-            })
-            .collect()
-    }
-
-    /// One page across `sources`, the way search_index assembles it: each
-    /// source's top `from + size`, then one cut.
-    fn page_of(sources: &[tantivy::Index], from: usize, size: usize) -> Vec<String> {
-        let window: SearchRequest =
-            serde_json::from_value(serde_json::json!({"from": 0, "size": from + size})).unwrap();
-        let mut hits = Vec::new();
-        for idx in sources {
-            hits.extend(search_tantivy_index("orders", idx, &query_searcher(idx).unwrap(), &window).unwrap());
-        }
-        crate::ranking::page(hits, from, size, None).0.into_iter().map(|h| h._id).collect()
-    }
-
-    #[test]
-    fn legacy_hits_have_the_common_shape() {
-        let idx = legacy_index();
-        let r: SearchRequest = serde_json::from_value(serde_json::json!({"size": 1})).unwrap();
-        let hit = &search_tantivy_index("orders-dir", &idx, &query_searcher(&idx).unwrap(), &r).unwrap()[0];
-        assert_eq!(hit._index, "orders", "the topic, not the directory name");
-        let s = &hit._source;
-        for k in ["topic", "partition", "offset", "timestamp", "key", "value"] {
-            assert!(s.get(k).is_some(), "{k} missing from {s}");
-        }
-        assert_eq!(
-            hit._id,
-            format!("{}-{}", s["partition"].as_i64().unwrap(), s["offset"].as_i64().unwrap())
-        );
-    }
-
-    #[test]
-    fn pages_over_a_legacy_index_and_archives_tile_every_record_once() {
-        let mut sources = vec![legacy_index()];
-        sources.extend(archives());
-        let total = (3 * PER_PARTITION) as usize;
-        let all = page_of(&sources, 0, total + 10);
-        assert_eq!(all.len(), total, "each record once, though two sources hold it");
-        let mut paged = Vec::new();
-        for from in (0..total + 10).step_by(17) {
-            paged.extend(page_of(&sources, from, 17));
-        }
-        assert_eq!(paged, all, "pages in order equal one search");
-        // The legacy index alone pages the same way (nodes without archives).
-        let legacy = [legacy_index()];
-        let alone = page_of(&legacy, 0, total);
-        let mut paged = Vec::new();
-        for from in (0..total).step_by(13) {
-            paged.extend(page_of(&legacy, from, 13));
-        }
-        assert_eq!(paged, alone);
-        assert_eq!(alone, all, "and in the same order as with the archives");
-    }
-}
-
-/// `x.keyword` decides per archive from the column's distinct values whether
-/// the words alone answer, and answers exactly what checking every candidate
-/// against the column did.
 #[cfg(test)]
 mod keyword_plan_tests {
     use super::*;
