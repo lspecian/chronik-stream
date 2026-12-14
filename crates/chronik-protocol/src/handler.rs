@@ -2,7 +2,7 @@
 
 use bytes::{Bytes, BytesMut, Buf};
 use chronik_common::{Result, Error};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use crate::error_codes;
@@ -2036,12 +2036,9 @@ impl ProtocolHandler {
         tracing::info!("Creating metadata response - topics requested: {:?}, auto_create: {}",
             request.topics, request.allow_auto_topic_creation);
 
-        // Phase 2: Handle auto-topic creation if enabled
-        if request.allow_auto_topic_creation {
-            if let Some(requested_topics) = &request.topics {
-                self.auto_create_topics(requested_topics).await?;
-            }
-        }
+        // Requested topics were auto-created (if allowed) by the server before
+        // this call, through the catalog: its placement, its replication
+        // factor and its caught-up gate.
 
         // Phase 3: Get topics from metadata store (including newly created ones)
         let mut topics = match self.get_topics_from_metadata(&request.topics).await {
@@ -2079,15 +2076,6 @@ impl ProtocolHandler {
                 .collect();
         }
 
-        // Phase 4: Ensure at least one topic exists for client compatibility
-        // CRITICAL FIX: Kafka clients require at least one topic in metadata responses
-        //
-        // Skipped when an authorization filter is in force: inventing a topic to
-        // satisfy a client would hand it a name the filter just withheld.
-        if topics.is_empty() && request.allow_auto_topic_creation && authorized.is_none() {
-            topics = self.ensure_default_topic_exists(&request.topics).await?;
-        }
-
         // Phase 5: Get brokers from metadata store with fallback
         let brokers = BrokerRetriever::get_brokers(
             self.metadata_store.clone(),
@@ -2119,45 +2107,6 @@ impl ProtocolHandler {
         Ok(Self::make_response(&header, ApiKey::Metadata, body_buf.freeze()))
     }
 
-    /// Ensure at least one default topic exists for client compatibility
-    ///
-    /// Complexity: < 15 (auto-create default topic with fallback)
-    async fn ensure_default_topic_exists(
-        &self,
-        requested_topics: &Option<Vec<String>>,
-    ) -> Result<Vec<crate::types::MetadataTopic>> {
-        tracing::info!("No topics exist, creating default topic 'chronik-default' for client compatibility");
-
-        // Create a default topic
-        if let Err(e) = self.auto_create_topics(&["chronik-default".to_string()]).await {
-            tracing::error!("Failed to auto-create default topic: {:?}", e);
-        }
-
-        // Try to get topics again after creating default
-        match self.get_topics_from_metadata(requested_topics).await {
-            Ok(topics) => Ok(topics),
-            Err(e) => {
-                tracing::error!("Failed to get topics after creating default: {:?}", e);
-
-                // As a last resort, return a fake topic so clients can at least connect
-                Ok(vec![crate::types::MetadataTopic {
-                    error_code: 0,
-                    name: "chronik-default".to_string(),
-                    is_internal: false,
-                    partitions: vec![crate::types::MetadataPartition {
-                        error_code: 0,
-                        partition_index: 0,
-                        leader_id: self.broker_id,
-                        leader_epoch: 0,
-                        replica_nodes: vec![self.broker_id],
-                        isr_nodes: vec![self.broker_id],
-                        offline_replicas: vec![],
-                    }],
-                }])
-            }
-        }
-    }
-    
     /// Parse a produce request from bytes
     pub fn parse_produce_request(
         &self,
@@ -6362,150 +6311,6 @@ impl ProtocolHandler {
         } else {
             Ok(vec![])
         }
-    }
-    
-    /// Auto-create topics that don't exist
-    async fn auto_create_topics(&self, requested_topics: &[String]) -> Result<()> {
-        if let Some(metadata_store) = &self.metadata_store {
-            // Get list of existing topics
-            let existing_topics = metadata_store.list_topics().await
-                .map_err(|e| Error::Internal(format!("Failed to list topics: {:?}", e)))?;
-            
-            let existing_topic_names: HashSet<String> = 
-                existing_topics.into_iter().map(|t| t.name).collect();
-            
-            // Find topics that don't exist
-            let topics_to_create: Vec<&String> = requested_topics
-                .iter()
-                .filter(|t| !existing_topic_names.contains(*t))
-                .collect();
-            
-            if !topics_to_create.is_empty() {
-                tracing::info!("Auto-creating {} topics: {:?}", topics_to_create.len(), topics_to_create);
-                
-                // Get default configuration values (should be configurable)
-                let default_num_partitions = 3;
-                let default_replication_factor = 1;
-                let default_retention_ms = 604800000; // 7 days
-                let default_segment_bytes = 1073741824; // 1GB
-                
-                for topic_name in topics_to_create {
-                    // Create topic configuration
-                    let mut config_map = HashMap::new();
-                    config_map.insert("compression.type".to_string(), "none".to_string());
-                    config_map.insert("cleanup.policy".to_string(), "delete".to_string());
-                    config_map.insert("min.insync.replicas".to_string(), "1".to_string());
-
-                    // v2.3.1: Include searchable/columnar/vector defaults from env vars
-                    // so auto-created topics match the server's configured defaults.
-                    // Without this, auto-creation on a follower node creates a bare topic
-                    // that races with the real CreateTopics event, and the real event's
-                    // config is silently ignored by the idempotent check in apply_event().
-                    if std::env::var("CHRONIK_DEFAULT_SEARCHABLE")
-                        .map(|v| v.eq_ignore_ascii_case("true"))
-                        .unwrap_or(false)
-                    {
-                        config_map.insert("searchable".to_string(), "true".to_string());
-                    }
-                    if std::env::var("CHRONIK_DEFAULT_COLUMNAR")
-                        .map(|v| v.eq_ignore_ascii_case("true"))
-                        .unwrap_or(false)
-                    {
-                        config_map.insert("columnar.enabled".to_string(), "true".to_string());
-                    }
-                    if std::env::var("CHRONIK_DEFAULT_VECTOR_ENABLED")
-                        .map(|v| v.eq_ignore_ascii_case("true"))
-                        .unwrap_or(false)
-                    {
-                        config_map.insert("vector.enabled".to_string(), "true".to_string());
-                    }
-                    
-                    let config = chronik_common::metadata::TopicConfig {
-                        partition_count: default_num_partitions,
-                        replication_factor: default_replication_factor,
-                        retention_ms: Some(default_retention_ms),
-                        segment_bytes: default_segment_bytes,
-                        config: config_map,
-                    };
-                    
-                    // Get broker ID for assignment - use owned broker IDs to avoid lifetime issues
-                    let brokers = metadata_store.list_brokers().await
-                        .map_err(|e| Error::Internal(format!("Failed to list brokers: {:?}", e)))?;
-
-                    let mut online_broker_ids: Vec<i32> = brokers.iter()
-                        .filter(|b| b.status == chronik_common::metadata::BrokerStatus::Online)
-                        .map(|b| b.broker_id)
-                        .collect();
-
-                    // v2.2.23: Self-register this broker if no online brokers found (startup race condition fix)
-                    if online_broker_ids.is_empty() {
-                        tracing::warn!("No online brokers found for auto-topic creation, registering broker {}", self.broker_id);
-
-                        // Check if broker already registered but not online
-                        if metadata_store.get_broker(self.broker_id).await
-                            .map_err(|e| Error::Internal(format!("Failed to get broker: {:?}", e)))?
-                            .is_none()
-                        {
-                            let broker_metadata = chronik_common::metadata::BrokerMetadata {
-                                broker_id: self.broker_id,
-                                host: self.advertised_host.clone(),
-                                port: self.advertised_port,
-                                rack: None,
-                                status: chronik_common::metadata::BrokerStatus::Online,
-                                created_at: chronik_common::Utc::now(),
-                                updated_at: chronik_common::Utc::now(),
-                            };
-                            metadata_store.register_broker(broker_metadata).await
-                                .map_err(|e| Error::Internal(format!("Failed to register broker: {:?}", e)))?;
-
-                            tracing::info!("Self-registered broker {} for auto-topic creation", self.broker_id);
-                        }
-
-                        // Recount online brokers after self-registration
-                        let brokers_updated = metadata_store.list_brokers().await
-                            .map_err(|e| Error::Internal(format!("Failed to list brokers: {:?}", e)))?;
-                        online_broker_ids = brokers_updated.iter()
-                            .filter(|b| b.status == chronik_common::metadata::BrokerStatus::Online)
-                            .map(|b| b.broker_id)
-                            .collect();
-                    }
-
-                    if online_broker_ids.is_empty() {
-                        tracing::warn!("No online brokers available for auto-topic creation even after self-registration");
-                        continue;
-                    }
-
-                    // Build list of all replica node IDs (for cluster mode)
-                    // No replica lists: the catalog places the partitions.
-                    let assignments = Vec::new();
-                    let mut offsets = Vec::new();
-                    for partition in 0..default_num_partitions {
-                        offsets.push((partition, 0i64, 0i64)); // partition, high_watermark, log_start_offset
-                    }
-                    
-                    // Create topic with assignments.
-                    //
-                    // The `auto_` variant: this partition count is a default,
-                    // not a request, and recording that is what stops it
-                    // overwriting a topic someone created with a different one.
-                    match metadata_store.auto_create_topic_with_assignments(
-                        topic_name,
-                        config,
-                        assignments,
-                        offsets,
-                    ).await {
-                        Ok(topic_meta) => {
-                            tracing::info!("Auto-created topic '{}' with ID {} and {} partitions",
-                                topic_name, topic_meta.id, default_num_partitions);
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to auto-create topic '{}': {:?}", topic_name, e);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 
