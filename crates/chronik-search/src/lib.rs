@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod handlers;
+pub mod keyword_query;
 pub mod aggregations;
 pub mod cache;
 pub mod client;
@@ -12,10 +13,15 @@ pub mod ranking;
 pub mod corpus_stats;
 pub mod sort;
 pub mod filtered_query;
+pub mod range_filter;
 pub mod prefilter;
 pub mod legacy_index;
 pub mod topic_aggs;
 pub mod result_cache;
+pub mod term_patterns;
+pub mod warmup;
+#[cfg(test)]
+mod test_archives;
 
 pub use api::SearchApi;
 

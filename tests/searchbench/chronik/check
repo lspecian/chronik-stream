@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Ready = the API answers and, once a load finished, a search sees every loaded
+# row (a cold query is then timed against the complete corpus, not a node
+# still warming up).
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+curl -fsS -m 5 "$API/health" >/dev/null
+[[ -f "$RUN_DIR/loaded" ]] || exit 0
+want=$(cat "$RUN_DIR/loaded")
+have=$(curl -fsS -m 60 -X POST "$API/$CHRONIK_TOPIC/_search" -H 'Content-Type: application/json' \
+  -d '{"query":{"match_all":{}},"size":0,"track_total_hits":true}' | jq -r '.hits.total.value')
+[[ "$have" == "$want" ]]

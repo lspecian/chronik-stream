@@ -18,10 +18,16 @@ pub mod checksum;
 pub mod text_analysis;
 pub mod json_index;
 pub mod term_filter;
+pub mod pattern_terms;
+pub mod column_bounds;
+pub mod segment_files;
 pub mod tar_directory;
+pub mod remote_archive;
 pub mod archive_merge;
 pub mod reindex;
 pub mod archive_health;
+pub mod scratch;
+pub mod build_memory;
 // v2.2.7 Phase 5: Deleted metadata_wal_adapter.rs (old WAL adapter, replaced by Raft)
 
 pub use canonical_record::{

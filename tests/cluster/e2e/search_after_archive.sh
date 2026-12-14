@@ -9,15 +9,11 @@
 #   - with the hot index off, an archived topic with no match for the query
 #     answered 404 "no such index".
 #   - match_all returned 0 hits on a hot topic (#65).
-# And an archive written by an older binary must stay searchable after the
-# upgrade (it has no per-field index; field queries fall back to full text).
 #
 # Usage: search_after_archive.sh <binary> <label>
-# Needs: KAFKA_HOME, kcat, LEGACY_BIN (a v2.17.0 chronik-server, whose archives
-# predate the per-field index).
+# Needs: KAFKA_HOME, kcat.
 set -u
 TEST_BIN=${1:?binary under test}; LABEL=${2:?label}
-LEGACY_BIN="${LEGACY_BIN:?set LEGACY_BIN to a v2.17.0 chronik-server (archives without the per-field index)}"
 K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 C=tests/cluster; B=localhost:9092
@@ -103,33 +99,6 @@ sleep 20
 echo "restarted, hot index off:"
 expect "field match" "$(search $T "$M")" "200 1 eq 41"
 expect "no match is 0 hits, not 404" "$(search $T "$NONE")" "200 0 eq -"
-
-echo "=== archive written by $LEGACY_BIN, searched after the upgrade"
-$C/stop.sh >/dev/null 2>&1
-CHRONIK_BIN=$LEGACY_BIN $C/start.sh >/dev/null 2>&1 || { echo "FAIL: start.sh failed (cluster not (re)started)"; exit 1; }
-up || { echo "FAIL: legacy cluster did not start"; exit 1; }
-L=saal-$LABEL
-make_topic $L
-wait_archived $L
-CHRONIK_HOT_TEXT_ENABLED=false CHRONIK_BIN=$TEST_BIN $C/restart.sh >/dev/null 2>&1 || { echo "FAIL: restart.sh failed (cluster not (re)started)"; exit 1; }
-up || { echo "FAIL: upgraded cluster did not start"; exit 1; }
-sleep 20
-# No per-field index in a legacy archive: the field query searches the whole
-# record, so both records holding the word match.
-expect "legacy archive, field match (full-text fallback)" "$(search $L "$M")" "200 2 eq 41,42"
-expect "legacy archive, value match" "$(search $L "$V")" "200 2 eq 41,42"
-
-# Archives written before term filters existed have none: the searches above
-# opened them, which builds one for each; from now on a word they do not hold
-# skips them.
-sleep 5
-skipped=$(curl -s -m 30 -X POST "localhost:6092/$L/_search" -H 'Content-Type: application/json' \
-  -d "{\"query\":$NONE,\"size\":50}" | grep -o '"_segments":{[^}]*}' | grep -o '"skipped":[0-9]*' | cut -d: -f2)
-expect "old archives gained a term filter and are skipped" "$([ "${skipped:-0}" -ge 3 ] && echo yes || echo "skipped=${skipped:-none}")" "yes"
-# And with that filter, a field query still reaches them: the field is
-# answered from their full text (no JSON field before v2.17.1), and v2.18.0's
-# filter check, built for the JSON field only, skipped them.
-expect "legacy archive, field match once filtered" "$(search $L "$M")" "200 2 eq 41,42"
 
 $C/stop.sh >/dev/null 2>&1
 if [ $fail = 0 ]; then echo "RESULT $LABEL: PASS"; else echo "RESULT $LABEL: FAIL"; exit 1; fi

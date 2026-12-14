@@ -44,8 +44,14 @@ pub struct ColdSegmentCache {
     root: PathBuf,
     budget_bytes: u64,
     max_open: usize,
+    /// Heap bytes for term filters copied into memory (remote stores).
+    filter_budget: usize,
+    /// Term filters read from disk or the store so far.
+    filter_loads: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
     filters: Mutex<Filters>,
+    /// Which archives are read by range (`CHRONIK_SEARCH_RANGE_READS`).
+    range_reads: RangeReads,
 }
 
 /// Term filters of archives, by archive key: present, or known to be absent
@@ -54,6 +60,8 @@ pub struct ColdSegmentCache {
 #[derive(Default)]
 struct Filters {
     entries: HashMap<String, (Option<Arc<TermFilter>>, u64)>,
+    /// The file each mapped filter was read from.
+    mapped_paths: HashMap<String, PathBuf>,
     bytes: usize,
     clock: u64,
 }
@@ -108,6 +116,12 @@ impl ColdSegmentCache {
         base.parent().unwrap_or(base).join("search-cache")
     }
 
+    /// Read archives by range as `mode` says, whatever `CHRONIK_SEARCH_RANGE_READS` says.
+    pub fn with_range_reads(mut self, mode: RangeReads) -> Self {
+        self.range_reads = mode;
+        self
+    }
+
     pub fn new(root: PathBuf, budget_bytes: u64, max_open: usize) -> Self {
         // Nothing in it is durable: start empty, so the budget accounts for
         // every byte in the directory.
@@ -119,9 +133,14 @@ impl ColdSegmentCache {
         if let Err(e) = std::fs::create_dir_all(&root) {
             warn!(dir = %root.display(), "could not create the search cache: {}", e);
         }
+        // Decoded term dictionary blocks, for every index of the process:
+        // a lookup otherwise decompresses and decodes its block each time.
+        let term_blocks = chronik_common::env::bytes("CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES").unwrap_or(256 * 1024 * 1024) as usize;
+        tantivy_sstable::set_block_cache_bytes(term_blocks);
         info!(
             dir = %root.display(),
             budget_mb = budget_bytes / (1024 * 1024),
+            term_block_cache_mb = term_blocks / (1024 * 1024),
             max_open,
             "search cache for archived segments"
         );
@@ -129,6 +148,9 @@ impl ColdSegmentCache {
             root,
             budget_bytes,
             max_open: max_open.max(1),
+            filter_budget: chronik_common::env::bytes("CHRONIK_SEARCH_TERM_FILTER_BYTES").unwrap_or(256 * 1024 * 1024) as usize,
+            filter_loads: Default::default(),
+            range_reads: range_reads(),
             state: Mutex::new(State::default()),
             filters: Mutex::new(Filters::default()),
         }
@@ -178,11 +200,13 @@ impl ColdSegmentCache {
     ) -> std::result::Result<Arc<TantivySegmentReader>, String> {
         let known = self.state.lock().unwrap().entries.contains_key(&key);
         let local = store.local_path(&key);
-        let (opened, dir) = open_archive(store.clone(), &key, &self.root, local).await;
+        let (opened, dir, ranged) = open_archive(store.clone(), &key, &self.root, local, self.range_reads).await;
         // Checked against its checksums the first time it is opened here: a
-        // damaged archive could answer with wrong hits or fail partway.
+        // damaged archive could answer with wrong hits or fail partway. Not
+        // one read by range: checking reads every byte, the download ranged
+        // reads exist to avoid (Tantivy still checks each file's footer).
         let opened = match opened {
-            Ok(reader) if !known => {
+            Ok(reader) if !known && !ranged => {
                 let k = key.clone();
                 tokio::task::spawn_blocking(move || chronik_storage::archive_health::check(&k, &reader).map(|()| reader))
                     .await
@@ -233,7 +257,7 @@ impl ColdSegmentCache {
                         }
                     });
                 }
-                if !known {
+                if !known && !ranged {
                     self.build_missing_filter(store, key, reader.clone());
                 }
                 Ok(reader)
@@ -242,8 +266,10 @@ impl ColdSegmentCache {
     }
 
     /// The term filter of the archive at `object_key`, or `None` when it has
-    /// none (yet). Loaded from the store on first use and kept in memory,
-    /// within `CHRONIK_SEARCH_TERM_FILTER_BYTES` (default 256MB).
+    /// none (yet), loaded on first use and kept. A filter on local disk is
+    /// mapped and read in place (checked once), at most `max_open` of them;
+    /// one fetched from a remote store is copied into memory, within
+    /// `CHRONIK_SEARCH_TERM_FILTER_BYTES` (default 256MB).
     pub async fn term_filter(&self, store: &dyn ObjectStore, object_key: &str) -> Option<Arc<TermFilter>> {
         {
             let mut f = self.filters.lock().unwrap();
@@ -254,19 +280,27 @@ impl ColdSegmentCache {
                 return entry.0.clone();
             }
         }
-        let loaded = match store.get(&term_filter_key(object_key)).await {
-            Ok(bytes) => TermFilter::from_bytes(&bytes).map(Arc::new),
-            Err(_) => None,
+        self.filter_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let filter_key = term_filter_key(object_key);
+        let local = store.local_path(&filter_key);
+        let loaded = match local.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || TermFilter::from_file(&path).map(Arc::new))
+                .await
+                .unwrap_or(None),
+            None => match store.get(&filter_key).await {
+                Ok(bytes) => TermFilter::from_bytes(&bytes).map(Arc::new),
+                Err(_) => None,
+            },
         };
-        self.remember_filter(object_key, loaded.clone());
+        let mapped_from = local.filter(|_| loaded.as_ref().is_some_and(|t| t.is_mapped()));
+        self.remember_filter(object_key, loaded.clone(), mapped_from);
         loaded
     }
 
-    fn remember_filter(&self, object_key: &str, filter: Option<Arc<TermFilter>>) {
-        static BUDGET: OnceLock<usize> = OnceLock::new();
-        let budget = *BUDGET.get_or_init(|| {
-            chronik_common::env::bytes("CHRONIK_SEARCH_TERM_FILTER_BYTES").unwrap_or(256 * 1024 * 1024) as usize
-        });
+    /// Keep `filter` for `object_key`; `mapped_from` is the file a mapped
+    /// filter was read from.
+    fn remember_filter(&self, object_key: &str, filter: Option<Arc<TermFilter>>, mapped_from: Option<PathBuf>) {
+        let budget = self.filter_budget;
         let mut f = self.filters.lock().unwrap();
         f.clock += 1;
         let now = f.clock;
@@ -275,12 +309,20 @@ impl ColdSegmentCache {
             f.bytes = f.bytes.saturating_sub(old.map_or(0, |t| t.memory_bytes()));
         }
         f.bytes += size;
-        // Over budget: drop the least recently used (they reload on demand).
-        while f.bytes > budget && f.entries.len() > 1 {
+        match mapped_from {
+            Some(path) => f.mapped_paths.insert(object_key.to_string(), path),
+            None => f.mapped_paths.remove(object_key),
+        };
+        // Over budget: drop the least recently used copies in memory (they
+        // reload on demand). Mapped filters cost the heap nothing, so only
+        // their number is bounded, as open archives are: a mapping keeps a
+        // deleted (merged away) filter's disk space until it is dropped.
+        let mapped = |e: &(Option<Arc<TermFilter>>, u64)| e.0.as_ref().is_some_and(|t| t.is_mapped());
+        while f.bytes > budget {
             let Some(victim) = f
                 .entries
                 .iter()
-                .filter(|(k, _)| k.as_str() != object_key)
+                .filter(|(k, e)| k.as_str() != object_key && e.0.as_ref().is_some_and(|t| t.memory_bytes() > 0))
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| k.clone())
             else {
@@ -289,6 +331,49 @@ impl ColdSegmentCache {
             if let Some((old, _)) = f.entries.remove(&victim) {
                 f.bytes = f.bytes.saturating_sub(old.map_or(0, |t| t.memory_bytes()));
             }
+        }
+        if f.mapped_paths.len() > self.max_open {
+            // Those whose file is gone (archives merged away or deleted)
+            // first: live ones evicted in a fixed visiting order would all
+            // reload on the next search.
+            let gone: Vec<String> = f
+                .mapped_paths
+                .iter()
+                .filter(|(k, p)| k.as_str() != object_key && !p.exists())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in gone {
+                f.entries.remove(&k);
+                f.mapped_paths.remove(&k);
+            }
+        }
+        while f.mapped_paths.len() > self.max_open {
+            let Some(victim) = f
+                .entries
+                .iter()
+                .filter(|(k, e)| k.as_str() != object_key && mapped(e))
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            f.entries.remove(&victim);
+            f.mapped_paths.remove(&victim);
+        }
+        // Known-absent entries (archives without a filter) are a few bytes
+        // each; bound them so a long-running node does not keep one per
+        // archive it ever saw.
+        while f.entries.len() > 4 * self.max_open.max(1024) {
+            let Some(victim) = f
+                .entries
+                .iter()
+                .filter(|(k, e)| k.as_str() != object_key && e.0.is_none())
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            f.entries.remove(&victim);
         }
     }
 
@@ -319,7 +404,7 @@ impl ColdSegmentCache {
                     if let Err(e) = store.put(&key, bytes::Bytes::from(filter.to_bytes())).await {
                         debug!(object_key = %key, "could not store a term filter: {}", e);
                     }
-                    this.remember_filter(&object_key, Some(Arc::new(filter)));
+                    this.remember_filter(&object_key, Some(Arc::new(filter)), None);
                 }
                 Ok(Err(e)) => debug!(object_key = %object_key, "could not build a term filter: {}", e),
                 Err(e) => debug!(object_key = %object_key, "term filter task failed: {}", e),
@@ -408,6 +493,20 @@ fn closed(reader: &TantivySegmentReader) {
     crate::ranking::forget_segments(reader.searcher().segment_readers().iter().map(|s| s.segment_id()));
 }
 
+/// Publishes the ranged-read counters ([`chronik_storage::remote_archive`]) as
+/// metrics when dropped: a search holds one, so they are current once it ends.
+pub struct PublishRemoteReads;
+
+impl Drop for PublishRemoteReads {
+    fn drop(&mut self) {
+        let (reads, bytes) = chronik_storage::remote_archive::remote_read_stats();
+        let cache = chronik_storage::remote_archive::RangeCache::shared().stats().1;
+        chronik_monitoring::MetricsRecorder::set_search_remote_reads(reads, bytes, cache);
+        chronik_monitoring::MetricsRecorder::set_search_remote_read_bytes_by_kind(chronik_storage::remote_archive::remote_read_bytes_by_kind());
+        chronik_monitoring::MetricsRecorder::set_search_term_block_cache_bytes(tantivy_sstable::block_cache_used_bytes() as u64);
+    }
+}
+
 /// Which entries an eviction may choose from.
 #[derive(Clone, Copy)]
 enum Pick {
@@ -418,9 +517,64 @@ enum Pick {
 }
 
 /// Open the archive at `key`: a local plain tar in place (no cache copy,
-/// `None`); otherwise through the cache directory — a downloaded plain tar
-/// kept as one file, or a `.tar.gz` (written by an earlier version) unpacked.
+/// `None`); a remote one with a hotcache by range (nothing cached on disk,
+/// `true`: [`chronik_storage::remote_archive`]); otherwise through the cache
+/// directory — a downloaded plain tar kept as one file, or a `.tar.gz`
+/// (written by an earlier version) unpacked.
 async fn open_archive(
+    store: Arc<dyn ObjectStore>,
+    key: &str,
+    root: &Path,
+    local_path: Option<PathBuf>,
+    range_reads: RangeReads,
+) -> (chronik_common::Result<TantivySegmentReader>, Option<PathBuf>, bool) {
+    if range_reads.wanted(local_path.as_ref().is_some_and(|p| p.is_file())) {
+        let cache = chronik_storage::remote_archive::RangeCache::shared();
+        match chronik_storage::remote_archive::open(store.clone(), key, cache).await {
+            Ok(Some(files)) => {
+                let opened = tokio::task::spawn_blocking(move || TantivySegmentReader::open_remote(&files))
+                    .await
+                    .unwrap_or_else(|e| Err(chronik_common::Error::Internal(format!("open task: {e}"))));
+                return (opened, None, true);
+            }
+            Ok(None) => {} // written before hotcaches: whole, below
+            Err(e) => return (Err(chronik_common::Error::Internal(format!("open {key}: {e}"))), None, true),
+        }
+    }
+    let (opened, dir) = open_archive_whole(store, key, root, local_path).await;
+    (opened, dir, false)
+}
+
+/// When archives are read by range (`CHRONIK_SEARCH_RANGE_READS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeReads {
+    /// Archives on a remote store (the default); local ones are mapped.
+    Remote,
+    /// Every archive, local ones included (tests, measuring).
+    Always,
+    /// None: remote archives are downloaded whole, as before.
+    Never,
+}
+
+impl RangeReads {
+    fn wanted(self, local: bool) -> bool {
+        match self {
+            RangeReads::Remote => !local,
+            RangeReads::Always => true,
+            RangeReads::Never => false,
+        }
+    }
+}
+
+fn range_reads() -> RangeReads {
+    match std::env::var("CHRONIK_SEARCH_RANGE_READS").as_deref().map(str::trim) {
+        Ok("always") => RangeReads::Always,
+        Ok("never") | Ok("false") => RangeReads::Never,
+        _ => RangeReads::Remote,
+    }
+}
+
+async fn open_archive_whole(
     store: Arc<dyn ObjectStore>,
     key: &str,
     root: &Path,
@@ -663,6 +817,41 @@ mod tests {
         assert_eq!(other.term_filter(store.as_ref(), &keys[0]).await.as_deref(), Some(&stored));
     }
 
+    /// Read by range, an archive is searched without a copy in the cache
+    /// directory, without the whole-archive checksum pass or a term filter
+    /// built from it. An archive with
+    /// no hotcache (a `.tar.gz` here) is still downloaded whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archives_with_a_hotcache_are_read_by_range() {
+        let (_d, store, keys) = archives(3, false).await;
+        let root = tempfile::tempdir().unwrap();
+        let cache = Arc::new(ColdSegmentCache::new(root.path().join("c"), u64::MAX, 10).with_range_reads(RangeReads::Always));
+        let (_, before) = chronik_storage::remote_archive::remote_read_stats();
+        for key in &keys {
+            let reader = cache.reader(store.clone(), key).await.unwrap();
+            let hits = tokio::task::spawn_blocking(move || {
+                let base = reader.metadata().base_offset;
+                (reader.searcher().num_docs(), reader.query_by_offset_range(base + 10, base + 20).unwrap().len())
+            })
+            .await
+            .unwrap();
+            assert_eq!(hits, (50, 10));
+        }
+        let read = chronik_storage::remote_archive::remote_read_stats().1 - before;
+        // (These archives are smaller than the tail read that finds the hotcache,
+        // so they are read whole; chronik-storage checks a large one is not.)
+        assert!(read > 0, "read by range");
+        assert_eq!(cache.stats().1, 0, "nothing copied into the cache");
+        assert_eq!(std::fs::read_dir(root.path().join("c")).unwrap().count(), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(store.get(&term_filter_key(&keys[0])).await.is_err(), "no term filter built by reading the archive");
+
+        let (_d2, gz_store, gz_keys) = archives(1, true).await;
+        let reader = cache.reader(gz_store, &gz_keys[0]).await.unwrap();
+        assert_eq!(reader.searcher().num_docs(), 50);
+        assert!(cache.stats().1 > 0, "unpacked into the cache as before");
+    }
+
     /// A plain-tar archive on local disk is opened where it is: nothing is
     /// copied into the cache, and closing its reader forgets it entirely.
     #[tokio::test]
@@ -687,14 +876,68 @@ mod tests {
     async fn a_remote_plain_tar_is_cached_as_one_file() {
         let (_d, store, keys) = archives(1, false).await;
         let root = tempfile::tempdir().unwrap();
-        let (opened, dir) = open_archive(store.clone(), &keys[0], root.path(), None).await;
+        let (opened, dir) = open_archive_whole(store.clone(), &keys[0], root.path(), None).await;
         assert_eq!(opened.unwrap().searcher().num_docs(), 50);
         let dir = dir.expect("a cache copy");
         assert!(dir.join("archive.tar").is_file());
         assert!(!dir.join("index").exists(), "not unpacked");
         // Reopened from the cached copy without downloading again.
-        let (again, _) = open_archive(store, &keys[0], root.path(), None).await;
+        let (again, _) = open_archive_whole(store, &keys[0], root.path(), None).await;
         assert_eq!(again.unwrap().searcher().num_docs(), 50);
+    }
+
+    /// Filters on local disk are mapped and checked once: a node whose
+    /// filters outgrow the heap budget (748 MB over 381 archives at 1B
+    /// records, 256 MB budget) read and checksummed every one of them on
+    /// every search, since searches visit archives in the same order and a
+    /// smaller least-recently-used set never hits: a 300 ms floor under
+    /// every ranked search.
+    #[tokio::test]
+    async fn local_term_filters_are_mapped_and_read_once() {
+        let (_d, store, keys) = archives(6, false).await;
+        let mut expected = Vec::new();
+        for key in &keys {
+            let path = store.local_path(key).unwrap();
+            let reader = TantivySegmentReader::open_tar_file(&path).unwrap().unwrap();
+            let filter = TermFilter::build(reader.index()).unwrap();
+            store.put(&term_filter_key(key), bytes::Bytes::from(filter.to_bytes())).await.unwrap();
+            expected.push(filter);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut cache = ColdSegmentCache::new(root.path().join("c"), u64::MAX, 100);
+        cache.filter_budget = 1; // far below what the filters take
+        let cache = Arc::new(cache);
+        for _ in 0..3 {
+            for (key, want) in keys.iter().zip(&expected) {
+                let got = cache.term_filter(store.as_ref(), key).await.expect("a filter");
+                assert!(got.is_mapped());
+                assert_eq!(&*got, want, "answers as the filter it was built as");
+            }
+        }
+        // Each read once, in three searches, although they total more than
+        // the heap budget: they take none of it.
+        assert_eq!(cache.filter_loads.load(std::sync::atomic::Ordering::Relaxed), 6);
+        assert_eq!(cache.filters.lock().unwrap().bytes, 0, "mapped filters take no heap");
+
+        // A mapping keeps a deleted file's space, so mapped filters are
+        // bounded (by the open-archive cap); filters of archives merged away
+        // go first, live ones stay.
+        let small = Arc::new(ColdSegmentCache::new(root.path().join("d"), u64::MAX, 4));
+        for key in &keys[..4] {
+            small.term_filter(store.as_ref(), key).await.unwrap();
+        }
+        for key in &keys[..2] {
+            std::fs::remove_file(store.local_path(&term_filter_key(key)).unwrap()).unwrap();
+        }
+        for key in &keys[4..] {
+            small.term_filter(store.as_ref(), key).await.unwrap();
+        }
+        let f = small.filters.lock().unwrap();
+        let mut held: Vec<_> = f.mapped_paths.keys().cloned().collect();
+        held.sort();
+        let mut live: Vec<_> = keys[2..].to_vec();
+        live.sort();
+        assert_eq!(held, live, "the deleted ones were released, the live ones kept");
     }
 
     #[test]

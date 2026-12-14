@@ -2,6 +2,7 @@
 
 pub mod env;
 pub mod error;
+pub mod kafka_lz4;
 pub mod metrics;
 pub mod types;
 pub mod metadata;

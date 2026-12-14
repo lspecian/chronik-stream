@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"; . ./env.sh
+"$CHRONIK_BIN" version 2>&1 | grep -o 'Chronik Server v[0-9.]*' | head -1 | sed 's/Chronik Server v//'

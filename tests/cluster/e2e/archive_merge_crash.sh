@@ -34,6 +34,11 @@ produce() { # topic first last
 }
 nodes_alive() { local n; n=$(pgrep -fc "start --config $REPO/$C/node[123].toml" 2>/dev/null); echo "${n:-0}"; }
 boot_until_abort() { # what
+  # One partition at a time, in catalogue order: topic A (amca) merges first
+  # and its merge is the one that aborts. Partitions merge concurrently (a
+  # quarter of the cores, up to 8), so on a large machine topic B's merge
+  # could reach the abort first and A's never ran (got '6 7 6').
+  CHRONIK_ARCHIVE_MERGE_CONCURRENCY=1 \
   CHRONIK_HOT_TEXT_ENABLED=false CHRONIK_ARCHIVE_MERGE_DELAY_SECS=5 CHRONIK_TEST_ARCHIVE_MERGE_ABORT=$1 \
     CHRONIK_BIN=$TEST_BIN $C/restart.sh >/dev/null 2>&1
   # restart.sh may report the nodes dead: they abort on purpose, seconds in.

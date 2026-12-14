@@ -117,7 +117,12 @@ start
 for _ in $(seq 20); do grep -q "cannot be rebuilt" "$LOG-server.log" && break; sleep 1; done
 expect "listed as damaged" "$(damaged)" "[\"$(basename "$victim")\"]"
 expect "reason given" "$(curl -s localhost:6092/admin/reindex | jq -r '.damaged[0].reason' | grep -c checksum)" "1"
-expect "searches still answer, as incomplete" "$(search '{"size":0}' | jq -c '[.hits.total.value > 0, .hits.total.relation]')" '[true,"gte"]'
+expect "searches still answer, as incomplete" "$(search '{"size":0}' | jq -c '[.hits.total.value > 0, .hits.total.relation, ._shards.failed]')" '[true,"gte",1]'
+# A page of hits larger than the matches: every hit it found is on the page,
+# yet the damaged archive's are missing. It answered "eq", an exact total, up
+# to v2.22.x (only counts and aggregations knew they were partial).
+page=$(search "{\"size\":10000,\"query\":{\"match\":{\"message\":\"timeout\"}}}" | jq -c "[.hits.total.value < $want_timeout, .hits.total.relation, ._shards.failed]")
+expect "a page of hits answers as incomplete" "$page" '[true,"gte",1]'
 expect "still serving" "$(curl -s -o /dev/null -w '%{http_code}' localhost:6092/health)" "200"
 
 if [ $fail = 0 ]; then echo "RESULT $LABEL: PASS"; else echo "RESULT $LABEL: FAIL"; exit 1; fi

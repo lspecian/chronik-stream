@@ -7,6 +7,471 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Objects over 5 GB upload to S3.** Every upload was a single PUT, which
+  S3 refuses above 5 GB (`EntityTooLarge`), so an archive merge whose
+  result passed it (`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` above 5 GB, or a
+  reindex of a large archive) failed and was redone on every pass: on AWS
+  with 1B records, 16 merges of ~5.9 GB each were rebuilt and refused every
+  20 minutes for 5 hours. SeaweedFS accepted them. Objects above 16 MB now go
+  up in parts of 16 MB (more for very large ones, to stay within S3's 10,000
+  parts), 4 at once. An archive file is read part by part instead of whole
+  into memory first. A failed upload is aborted, so S3 does not keep its
+  parts.
+
+- **Leading-wildcard patterns read a few blocks of an archive's term list,
+  not all of it.** A pattern with no fixed start (`*tion`, `*nnec*`) is
+  matched against the archive's pattern term list, which was fetched whole
+  from a remote store for every query: 319 MB per archive at `Body` with
+  62M log records, 5 GB for 16 archives, and both queries hit the 10 s
+  timeout. The list now carries a trigram index: a literal the pattern
+  requires is looked up by its trigrams and only the candidate terms' blocks
+  are read (`nnec`: 16 candidates of 18.75M terms). Trigrams are indexed
+  rarest first until their postings reach the path's term count, which
+  leaves out the very common ones (the hex digits of identifiers); a literal
+  made of those only, or shorter than three characters, scans the list as
+  before. On 1B records (16 archives) the two queries answer in 0.52 s and
+  0.48 s cold, reading 31 MB and 63 MB, with the same counts. On a remote
+  archive a pattern with a fixed start (`c.che`) now uses the list too when
+  its literal is indexed. Archives written before this version are searched by
+  walking the term dictionary until they are reindexed (`POST
+  /admin/reindex {"force": true}`).
+
+- **A reindexed archive is one Tantivy segment.** A reindex (and the
+  automatic repair of a damaged archive, which rebuilds it the same way)
+  packed the index as its indexing threads had flushed it: a merged archive
+  of 62M records, one segment before, came back as 6. Every query on it
+  then read 6 term dictionaries, columns and posting lists; on a remote
+  store a cold count made 5 times the GETs (1B records, 83 queries cold:
+  86,588 GETs and geomean 2.10 s; one segment: 40,306 GETs, 1.02 s), and it
+  stayed that way, as merges only join runs of archives. A rebuild now
+  merges its index into one segment before packing it (with background
+  merges off, so each record is rewritten once).
+
+- **Fuzzy, wildcard and regexp queries on remote archives fetch ahead.**
+  Their walk of the term dictionary read each dictionary block and posting
+  list synchronously, each waiting for its own GET: a `fuzzy` query at
+  distance 2 over 1B records merged into 16 archives did not finish in
+  10 s, at under half a core. They now fetch the dictionary blocks their
+  automaton can reach and the matching postings first, concurrently, and
+  then walk. Only gaps under 256 KB between those blocks are fetched with
+  them: Tantivy's 4 MB rule fetched a path's whole dictionary, as a
+  distance-2 walk reaches runs of blocks a few hundred KB apart (146 MB per
+  archive at `Body` for 2.5 MB of blocks), more than the block cache kept
+  for 16 archives. Fuzzy distance 2: 1.6 s, 1.1 GB, 3,680 GETs. A pattern answered from an archive's pattern list
+  fetches its matching terms' postings at once too. Archives written from
+  this version also record opening the pattern list and column bounds files
+  in their hotcache (three waits per archive and query before).
+
+- **Warm-ups of remote archives no longer evict each other.** A count or
+  aggregation over archives on a remote store fetches each archive's
+  columns and postings into the block cache before its query runs there.
+  Archives searched at once evicted each other's blocks before their
+  queries read them, so each query fetched them again, one GET at a time.
+  This happened once archives were large: on 1B records merged into 16
+  archives, a date histogram made 9,252 GETs and hit the 10 s timeout. A
+  warm-up now looks up the size of what it will fetch, reserves that much
+  of the cache (three quarters of `CHRONIK_SEARCH_REMOTE_CACHE_BYTES` for
+  all warm-ups; it waits while others hold it), and keeps the blocks until
+  its query is done. The same histogram now takes 277 GETs and 1.6 s.
+
+- **`CHRONIK_ARCHIVE_MERGE_TARGET_BYTES` and `_TIER_BASE_BYTES` take sizes
+  (`8GB`, `16MB`).** They were read as plain byte counts, and a value with a
+  unit was ignored without a warning: merges ran at the 1 GB default. They
+  now take `KB`/`MB`/`GB` or bytes like the other size settings, and warn
+  when the value is not a size.
+
+- **A search missing an archive says its answer is partial.** A page of
+  hits skipped an archive it could not search (damaged, or unreadable from
+  the store) and still
+  answered with an exact total (`"relation": "eq"`): a search whose matches
+  were all in that archive answered "0 hits, exact". Only counts and
+  aggregations knew they were partial. Such an answer now says `gte` and
+  `_shards.failed: 1`, Elasticsearch's mark of a partial result, on one node
+  and through the cluster merge, which recounted the total and dropped the
+  mark. A cluster search missing a whole node counted it in `_shards.failed`
+  and now also answers `gte`. Test: `tests/cluster/e2e/archive_damage.sh`.
+
+- **A produce batch that does not fit in the produce-memory budget waits
+  for room instead of being refused.** The broker refused it at once with
+  `KAFKA_STORAGE_ERROR`, logged at ERROR, and the client backed off and
+  resent a batch it would have taken a moment later: a 1B-record bulk load
+  into one node logged 132,700 of them. It now waits up to
+  `CHRONIK_PRODUCE_MEMORY_MAX_WAIT_MS` (10 s) and is refused only after
+  that; a batch larger than the whole budget goes through alone (it was
+  refused on every retry). A 100M-record load into one node (32 cores,
+  NVMe): 3,558 and 14,127 refusals in two runs before, none after, and the
+  load took 210–240 s instead of 270–340 s. Metrics
+  `chronik_produce_memory_wait_ms_total`,
+  `chronik_produce_memory_rejections_total`.
+
+- **Concurrent saves of the archive catalogue no longer fail.** Every save
+  wrote one temporary file and renamed it; two at once (the indexer and a
+  merge) collided, the second failing with "Failed to rename index file"
+  after its change was made in memory, and the file could keep the older
+  state: after a restart the catalogue could name archives a merge had
+  replaced, which the orphan sweep then deleted. Saves are serialized and
+  each writes the state it snapshots under the lock.
+- **LZ4 batches from librdkafka clients are accepted.** Kafka carries LZ4
+  in the LZ4 frame format; Chronik read it as the size-prefixed block
+  format, so every LZ4 batch from librdkafka (confluent-kafka, kcat,
+  rdkafka; record batches and the old magic 0/1 message sets) was refused
+  as corrupt ("LZ4 decompression failed: the offset to copy is not
+  contained in the decompressed buffer"): the producer retried until its
+  delivery timeout and nothing was written. Batches Chronik compresses
+  itself are now frames as well, and the zstd codec Chronik used when
+  re-encoding a batch without its original bytes wrote zlib (snappy and
+  LZ4 were refused there); one codec (`kafka_records::compress_payload`)
+  now serves every encoder. Test: `tests/cluster/e2e/compression_codecs.sh`
+  (every codec from the Java client and librdkafka, read back by both).
+- **`match` honours `operator` and `minimum_should_match`.** Only the
+  query text was read, so every `match` ran as OR: `{"match": {"Body":
+  {"query": "failed order", "operator": "and"}}}` counted records holding
+  either word (800 instead of 600 in the test). `minimum_should_match`
+  takes a count, a negative count, or a percentage, as in Elasticsearch.
+- **`x.keyword` is the exact value.** A `term` on a JSON string matches
+  every value holding its words (`frontend` also finds `frontend-proxy`);
+  `term`/`match` on `ServiceName.keyword` now matches only the exact,
+  case-sensitive value, from the JSON field's raw column. `term` also takes
+  Elasticsearch's long form `{"field": {"value": v}}`.
+
+### Added
+
+- **Metrics for archive merges**: `chronik_archive_merge_passes_total`, and
+  `chronik_archive_merge_last_pass_runs`, the runs the last pass merged,
+  lost to a race, failed or deferred. 0 means a pass found nothing to merge:
+  the archives have settled. The SearchBench adapter's `load` waits for it
+  (two passes after every row is searchable, the last at 0), so its load
+  time includes the merges its queries run on; it was told only by a quiet
+  log, an empty scratch directory and idle CPUs, which a long merge built
+  in memory also shows.
+
+- **`fuzzy` queries** (`{"fuzzy": {"Body": {"value": "connection",
+  "fuzziness": 1}}}`): terms within 0, 1 or 2 edits, or `AUTO`, a
+  transposition counting one unless `transpositions: false`. They were
+  refused with 422: six of SearchBench's 83 queries failed. The value is
+  analyzed like the field (`connection` is `connect`), so it is compared
+  with indexed terms as `match` compares words; several words must each
+  match. Every term within the distance counts (Elasticsearch stops at
+  `max_expansions`), matches score alike, and `prefix_length` is refused.
+
+- **`chronik_search_remote_read_file_bytes_total{kind}`**: bytes of ranged
+  archive reads by the kind of file they fell in (`idx` postings, `pos`
+  positions, `term` dictionaries, `store` documents, `fast` columns, ours:
+  `patterns`, `bounds`; `other` for tar headers). It showed that columns
+  were 90% of what ranked searches over 1B records read from S3.
+
+- **Archives on S3, GCS or Azure are searched by byte range.** A search
+  downloaded every archive it opened whole into the search cache: up to a
+  gigabyte for a query that needs a few hundred kilobytes, and a 4 GB cache
+  could not hold a large topic, so cold searches read most of it again.
+  Archives now end with a hotcache (where each file sits in the tar, and the
+  bytes Tantivy reads whenever it opens the index, about 200 KB for a 540 MB
+  archive) and a search reads only the ranges Tantivy asks for: opening an
+  archive is one suffix read of its tail, the rest goes through a block cache
+  (`CHRONIK_SEARCH_REMOTE_CACHE_BYTES`, 1 GB; 0 keeps none). 400K records on
+  SeaweedFS: a term query read 2.0 MB of 29.8 MB of archives, with the same
+  answers as a whole download for terms, phrases, keyword filters, ranges,
+  aggregations, sorts, match_all and wildcards. Archives written before
+  hotcaches are still downloaded whole (a reindex rewrites them); older
+  binaries read the new archives (they skip the extra tar entry). Up to 32
+  archives are searched at once on a remote store (8 on local disk).
+  `CHRONIK_SEARCH_RANGE_READS=never` restores whole downloads. Metrics
+  `chronik_search_remote_reads_total`, `_read_bytes_total`,
+  `chronik_search_range_cache_bytes`. Test:
+  `tests/cluster/e2e/search_s3_ranges.sh`.
+
+- **Search result cache metrics**: `chronik_search_result_cache_hits_total`,
+  `_misses_total`, `_bytes` and `_entries` (per-archive and archive-set count
+  and aggregation results; the SQL result cache already had its own).
+
+- **`match_phrase`, `prefix`, `wildcard` and `regexp` queries**, on JSON
+  fields and on the record's text, from the hot index and from archives
+  (no reindex: archives already hold positions). They were refused. A
+  phrase takes `slop`; a stop word inside a phrase is a gap any word fills.
+  Patterns match indexed terms, which are lowercased and stemmed (`charg.*`
+  finds "charge" and "charging"; `*tion` does not find "connection",
+  indexed as `connect`); `case_insensitive` is accepted. Test:
+  `tests/cluster/e2e/search_query_dsl.sh`.
+
+- **Per-topic `searchable.value.index=false`: JSON records indexed by field
+  only.** A searchable topic indexes a JSON-object record twice: field by
+  field (`Body`, `user.name`) and again as one text under `value`. For a
+  topic whose queries name their fields, the second index is a fifth of
+  every archive and a large share of the indexing CPU. With the setting
+  `false`, archives and the hot index skip it for JSON-object values: their
+  fields stay searchable by name, a query on `value` no longer finds them,
+  and values that are not JSON objects are still indexed under `value`.
+  On by default (nothing changes unless a topic sets it); applies to records
+  indexed after it is set. The SearchBench adapter sets it.
+
+### Changed
+
+- **Ranked and sorted searches on remote archives read less and wait less.**
+  Three changes, measured cold on 1B records in 16 archives on SeaweedFS
+  (SearchBench's 83 queries, the same answers): geomean 1,017 → 776–785 ms,
+  49.4 → 39.8 GB read, 40.3K → 32.0K GETs; ranked queries about twice as
+  fast (Q78 5.1 → 2.5 s, Q52 5.3 → 2.6 s), sorted ones about three times
+  (Q23 5.4 → 1.8 s, Q49 6.4 → 2.0 s).
+  - A ranked hit's second and offset come from the archive's block bounds
+    when they settle them (a 1,024-document block within one second, or of
+    consecutive offsets, as merged newest-first archives are), instead of a
+    column read: on a cold remote archive each read was a GET of its own,
+    one after the other.
+  - The newest archive is searched alone first, to set a floor for the
+    others, only when its records are all at least as new as the next
+    archive's (as old as, for an ascending time sort). Archives covering the
+    same time span start together instead: with 16 such archives, the first
+    one alone was 1.7 s of Q78's 4.2 s.
+  - Bounds files (`<segment>.bounds`) lead with a directory of their
+    columns, so a search reads the one column it needs instead of all of
+    them (Q78: 94 → 50 MB of bounds). The directory is in the archive's
+    hotcache, so it costs no GET of its own. Format `CKB2`; archives
+    written up to v2.22.x hold `CKB1`, which is not read (their ranges and
+    sorts take the slow path): rebuild them with `POST /admin/reindex {"force": true}`.
+
+- **A count's time window over a whole archive fetches no column.** Before
+  a count runs on a remote archive, the columns its filters read are fetched
+  ahead; a range the archive's bounds decide (every record inside it, or
+  none) never reads its column, and it was fetched whole all the same: a
+  6-hour window over 1B records fetched the `Timestamp` column of all 16
+  archives, 1.6 GB per count. It is now left out; the words' postings are
+  still fetched. Cold on SeaweedFS, same answers: Q30 0.91 → 0.17 s (1.78 GB
+  → 140 MB), Q32 0.91 → 0.25 s, Q31 1.69 → 0.76 s; 83-query geomean 780 →
+  751 ms.
+
+- **Columns of archives on a remote store are read by row, not whole.**
+  Tantivy read a fast-field column in full when it opened it: a ranked
+  search over 1B records on S3 fetched every segment's timestamp and offset
+  columns (1.2 GB of the 1.5 GB one term read), and a keyword filter its
+  whole column. The Tantivy fork now fetches the 64 KB chunks of a column
+  the rows read fall in, keeping them for the rest of the query (see
+  docs/TANTIVY_FORK.md). 1B records on SeaweedFS, SearchBench's 77
+  answered queries cold: 115.5 → 57.5 GB read, ranked and keyword queries
+  3–8x fewer bytes and up to 30% faster (Q80 6.3 → 4.5 s); aggregations
+  still read their columns whole. Local archives are unchanged.
+
+- **Ranges on JSON numbers are decided from the archive's column bounds.**
+  Tantivy answers a range on a fast field by opening its column, which
+  reads all of it: on archives read by range from a remote store, a
+  six-hour time window over 1B records fetched the whole `Timestamp`
+  column of every archive (1.6 GB) though the window held every record.
+  Each segment's stored bounds now decide it first: every value inside the
+  range, in a column every document has a value in (one byte read), and it
+  matches every document; every value outside, and it matches none; either
+  way the column is not opened (`range_filter.rs`). SearchBench Q78 cold on
+  SeaweedFS: 3.2 → 1.6 GB read. Ranking also takes each block's newest
+  second from the bounds instead of a pass over the timestamp column, and
+  passes over equal-scoring documents that cannot place without reading
+  their timestamps (a term in a JSON field scores alike everywhere).
+
+- **Archives' term dictionaries are sstables.** Tantivy read a field's whole
+  FST dictionary the first time a query used it (34 MB of the JSON field per
+  1B-record archive), which on S3 had to be fetched before the first posting. An sstable dictionary reads one
+  block per term looked up (a lookup read 0.9% of a test dictionary; the FST
+  read 16%). 100M records on SeaweedFS, cold queries after a restart and a
+  page-cache drop: geomean 2.86 s → 2.04 s, 67 of 77 queries faster. On local
+  disk it costs: cold 131 → 165 ms, hot 46 → 70 ms, many-word matches,
+  phrases and regexps up to 6x slower hot. **Older archives cannot be read**
+  and are not detected (a binary of the other format finds no terms and
+  answers 0 hits): rebuild them from the raw tier with
+  `POST /admin/reindex {"force": true}` on each node. Older binaries cannot
+  read the new archives.
+  Decoded dictionary blocks are now kept between lookups (Tantivy fork,
+  `CHRONIK_SEARCH_TERM_BLOCK_CACHE_BYTES`, default 256 MB): a lookup
+  decompressed its block and decoded every term up to its own, half the CPU
+  of a repeated term query. A block is kept once a third lookup reads it (a
+  query reads its terms' blocks about twice; keeping them on the second cost
+  cold queries 5%). A pattern on a JSON path whose fixed start is shorter
+  than the literal every match holds (`c.che`) is matched against the
+  pattern term lists instead of walking from its start, except on an archive
+  read by range, where the list is fetched whole. Local disk, 100M records:
+  hot geomean 69 → 61 ms, cold 172 → 167 ms, `c.che` 2.5x faster; on
+  SeaweedFS unchanged (cold 238–247 → 235–243 ms, hot 23 ms); answers
+  identical.
+
+- **Searches over archives on a remote store fetch what they will read ahead,
+  all at once.** Tantivy reads synchronously: on an archive read by range
+  each read waited for its own GET and only then learned the next (a term's
+  dictionary block, its postings, its positions), so a cold query was a chain
+  of round trips per segment and term (77 cold SearchBench queries made 173K
+  GETs moving 100 MB/s). Before a query runs on such an archive, its terms'
+  postings (and positions where it needs them) and the columns it reads (an
+  exact `x.keyword` term's; for counts and aggregations also range filters'
+  and the aggregations' fields) are fetched concurrently into the block cache
+  (`warmup.rs`). A count of a single term is its document frequency and
+  fetches nothing; a page of hits leaves range columns to the query, which
+  reads a block or two of them. 100M records on SeaweedFS with archives
+  merged (16), cold queries after a restart: geomean 290–300 → 259 ms,
+  phrases and multi-word matches about 2x faster (Q12 430 → 192 ms), hot
+  queries unchanged (22–23 ms). Merging matters more: the same data in 156
+  unmerged archives took 2.04 s. Local archives are not affected.
+  A page of hits then fetches its hits' documents at once (each waited for
+  its own GET, 100 one after another), a page sorted by a number fetches
+  nothing ahead (it reads a few blocks of each match list; fetching them
+  whole was 300 MB for a common word), and reads of one block running
+  together fetch it once: geomean 262 → 237 ms, top-100 pages 1.3–1.7 →
+  0.7–1.1 s, answers identical.
+
+- **The hot index merges only small segments.** Every commit closes a segment
+  and Tantivy's default policy merged them up to millions of documents, so
+  records the hot index trims after about 100,000 were rewritten several times
+  first: merges were 28% of the broker's CPU while loading 100M records into a
+  searchable topic. Segments now merge only under 10,000 documents
+  (`CHRONIK_HOT_TEXT_MERGE_MAX_DOCS`; 0 never merges): 100M records took 6,752
+  CPU-seconds instead of 8,052, were all searchable after 280 s instead of
+  321, and peak memory fell from 29.0 to 17.0 GiB.
+
+- **Archives store each record once, in zstd blocks.** An archive stored a
+  record's value twice (the raw bytes hits are read from, and the indexed
+  text copy, stored as well) and compressed its stored documents with LZ4
+  in 16 KB blocks. The text copy is now indexed only, and stored documents
+  are zstd (level 3) in 64 KB blocks. A 100M-record load of OpenTelemetry
+  logs: archives 191 → 132 bytes per record, data directory 29 → 20 GB,
+  25% less written to disk, same CPU. Earlier archives stay readable and
+  are never merged with new ones; a plain `POST /admin/reindex` rewrites
+  them in the new layout. A binary up to v2.22.2 cannot read the new
+  archives (no zstd in its Tantivy build).
+
+- **Archives are built in memory.** An archive build (indexer, merge,
+  reindex) kept its Tantivy index in the scratch directory on the data
+  disk: every index file was written, Tantivy's own segment merges rewrote
+  them, and the tar was written again from them, while the WAL and the
+  records waiting for their archive shared that disk. Builds now keep the
+  index in memory (Tantivy's `RamDirectory`) and only the finished tar is
+  written, then moved into a local store. They share one memory budget,
+  `CHRONIK_ARCHIVE_BUILD_MEMORY_BYTES` (default an eighth of the memory the
+  process may use, its cgroup's limit included); a build reserves about
+  twice its expected index and one that does not fit is built on disk as
+  before. A 100M-record load into one node (32 cores, NVMe): 109–112 GiB
+  written to the disk → 33–34 GiB, total build time 6,772 → 4,056 s, the
+  slowest build 183 → 76 s, every record searchable after 379–384 s
+  instead of 532–562 s; peak memory 51.1 → 52.5 GiB.
+- **Archives are moved into a local store, not copied.** Each archive was
+  written three times: its index files, the tar of them, and a copy of the
+  tar into the store (the indexer read the tar into memory first; a merge
+  read up to 1 GB). A local store now renames the tar into place
+  (`ObjectStore::put_file`; from another filesystem it is copied beside its
+  key and renamed, so the key never holds part of it). Remote stores
+  upload as before. A 100M-record load wrote 109–114 GiB to the disk
+  instead of 119–129 GiB and spent 12% less time building archives.
+- **Merges stand aside while the indexer is behind.** With more sealed
+  segments waiting than the indexer prepares at once, a merge pass starts
+  no further merge (and no archive upgrade) and resumes once it has caught
+  up, at most `CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS` (1800) later: during a
+  bulk load, 1 GB merges rewrote already searchable archives with the disk
+  and CPU the unarchived records needed.
+- **An indexing run takes the partitions in turn, the most behind first.**
+  Runs sorted their segments by topic and partition and were cut at
+  `max_segments_per_run`: with a longer backlog, partition 0 archived all
+  of its segments before partition 15 began, and the partitions last in
+  line filled their hot indexes. Each partition's segments still go oldest
+  first.
+- **Sorted searches share one floor across archives, and ascending sorts
+  stop early.** Each archive collected its own top `from + size` with no
+  regard for the page other archives (or the hot index) already held, so a
+  timestamp sort read the newest second of every archive: at 1 billion
+  records 381 archives. Now the first sort key of the page's worst hit so
+  far is passed to every later archive, which collects only documents that
+  tie or beat it; an archive whose catalogue entry proves it cannot (a sort
+  on the record timestamp) is not opened. Blocks of 1,024 documents are
+  read best bound first instead of in document order, so an ascending sort
+  over an archive kept newest first starts from its last blocks rather than
+  reading every match to reach them. SearchBench 1B (one node, same
+  answers): Q73 840 → 52 ms, Q69 491 → 52 ms, Q74 443 → 108 ms; ascending
+  variants 0.8–8 s → 70–130 ms; `match_all` sorted ascending by timestamp
+  timed out at 10 s and answers in 60 ms.
+- **Term filters of local archives are read in place.** Each search loaded
+  every archive's term filter (`<archive>.terms`) into memory within the
+  256 MB budget; at 1 billion records (381 archives, 750 MB of filters) the
+  budget held a fraction of them and every search reloaded most of them
+  from disk. A filter on a local store is now mapped from its
+  file (checked against its CRC once) and costs no budget; remote stores
+  still load within `CHRONIK_SEARCH_TERM_FILTER_BYTES`. Mapped filters are
+  bounded by `CHRONIK_SEARCH_CACHE_OPEN_SEGMENTS`, those of deleted archives
+  dropped first.
+- **Ranked phrase searches stop once nothing later can place.** A
+  `match_phrase` ranked by score matched and scored every document holding
+  the phrase, even when every match scored the same and the page was full
+  after the first hundred: Tantivy gives phrases no way to skip. The
+  Tantivy fork now bounds a phrase's score per stretch of documents from
+  its words' skip entries (a phrase occurs at most as often as each of its
+  words, and the JSON field has no length norms), so stretches that cannot
+  place are passed without being read. SearchBench 100M, same hits: top
+  100 for `place order` 86 → 4 ms, `failed to place order` 84 → 11 ms,
+  with a time filter 75 → 16 ms. Phrases with `slop` read as before.
+- **Exact keyword matches check the column only where it can matter.** A
+  `term` on `x.keyword` found the documents holding the value's words and
+  then looked up each one's value in the column, half the CPU of a query
+  like `failed` and service `frontend` (10.8M of 100M records), although
+  almost no candidate failed it. Each index segment now reads the column's
+  distinct values first: when the value is absent nothing matches, when no
+  other value holds all its words (`frontend-proxy` does for `frontend`)
+  the words alone answer, and only otherwise is each candidate checked.
+  SearchBench 100M, cold, same answers: that query 244 → 94 ms, with a
+  severity aggregation 283 → 122 ms.
+- **Sorted searches stop once nothing later can place.** A search sorted by
+  a numeric field read every match to keep its page: `error` sorted by
+  `Timestamp` read 8.8M records for 100. Each archive now carries, per block
+  of 1,024 documents, every numeric column's lowest and highest value
+  (`<segment>.bounds`, `column_bounds.rs`), so once a page is held the first
+  block that cannot beat it ends the archive; in newest-first archives a
+  timestamp sort reads a block or two. Archives written before (and the hot
+  index) bound the column with one pass over it. 100M log records
+  (SearchBench, dell-2), the eight sorted queries: hot 128–957 ms → 20–60
+  ms, cold after a restart 137–978 ms → 50–92 ms, same hits.
+- **Leading wildcards no longer walk the whole term dictionary.** A pattern
+  with no fixed start on a JSON path (`*tion`, `*nnec*`) decoded every term
+  at the path from Tantivy's dictionary, ~0.5 s per archive whose log bodies
+  hold a million distinct terms, whether anything matched or not. Each
+  archive now carries its segments' string terms laid out flat
+  (`<segment>.patterns` inside the archive, with Tantivy's footer and
+  checksum, checked with the archive; `pattern_terms.rs`): terms holding the
+  pattern's longest literal are found by substring search, only they run the
+  automaton, and each match is looked up in the dictionary. 100M log records
+  (SearchBench, dell-2): `*tion` 3.8 s → 36 ms, `*nnec*` 3.5 s → 48 ms, same
+  counts; the lists add 2.9% to the archives. Archives written before this
+  (reindex rewrites them) and the hot index walk as before.
+- **Bool filters cost only what they can exclude.** A filter matching every
+  document of an archive (a time range holding all of it) is left out
+  there, one matching nothing skips the archive, and a count with nothing
+  left to restrict reads the scoring clause's document count; up to v2.22.2
+  every filter was intersected, so `error` within such a window visited all
+  8.9M `error` records. A bool of filters alone stops reading an archive as
+  soon as the page needs nothing more from it (archives keep the newest
+  first), instead of reading every match. SearchBench 100M: `error` + time
+  range, count, 190 -> 7 ms; a `term` + range filter, top 100, 344 -> 18 ms.
+- **Archive indexing is ~5x faster.** 20M log records into 16 partitions
+  (one node, 32 cores, NVMe) were all searchable 96 s after the load
+  began, 46 s after the last was produced; it was 529 s and 478 s. The
+  SearchBench 100M load (produce until every row is searchable) went from
+  2,889 s to 382 s, the same query results.
+  - Archives were built, merged and unpacked in the system temporary
+    directory, usually not the data disk: on a host with its data on NVMe
+    and its root on a spinning disk every build wrote there, and the CPUs
+    sat in iowait. Temporary files now go to `{data_dir}/tmp`
+    (`CHRONIK_SCRATCH_DIR`), emptied at boot.
+  - `CHRONIK_ARCHIVE_BUILD_CONCURRENCY` defaults to half the cores, at
+    most 16 (was a quarter, at most 4).
+  - Each archive writer has 2 threads sharing 256 MB (was 3 sharing
+    50 MB, whose many small segments made merging ~30% of the CPU).
+  - Segments sealed while an indexing run goes on join it: a burst's first
+    partition to reach indexing pressure no longer runs alone while the
+    others wait for the next run.
+  - English stemming remembers each thread's recent words (same terms as
+    before; stemming was ~12% of the CPU on log data).
+- **Archives of mixed sizes merge.** A merge run had to be of one fixed size
+  tier (factors of 4 from 16 MB); a burst archives a partition in pieces of
+  whatever size its seals cut, which straddle tiers, so 96 archives of
+  36–452 MB (100M records, 16 partitions) never merged and aggregations
+  over them took up to twice as long. A run is now at least 4 contiguous
+  archives under the target, none more than half the result (a merged byte
+  lands in an archive at least twice as large, so rewriting stays
+  logarithmic). A pass also runs 30 s after an indexing run created
+  archives, not only every 15 minutes, and partitions merge concurrently
+  (`CHRONIK_ARCHIVE_MERGE_CONCURRENCY`, default a quarter of the cores).
+
 ## [2.22.2] - 2026-12-06
 
 ### Fixed

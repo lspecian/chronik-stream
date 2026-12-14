@@ -108,6 +108,22 @@ impl TopicConfig {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
+    /// `searchable.value.index=false`: a record whose value is a JSON object
+    /// is indexed by its fields only, not a second time as one text under
+    /// `value` (archives and the hot index). Its fields stay searchable by
+    /// name (`Body`, `user.name`); a query on `value` no longer finds it, and
+    /// still finds records whose value is not a JSON object. On by default:
+    /// the whole-text index is a fifth of an archive and a large share of
+    /// the indexing CPU, for topics whose queries name their fields.
+    ///
+    /// Only consulted when `is_searchable()` is already true.
+    pub fn is_value_text_indexed(&self) -> bool {
+        !self
+            .config
+            .get("searchable.value.index")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    }
+
     /// Create a searchable topic config
     pub fn with_searchable(mut self, searchable: bool) -> Self {
         self.config.insert("searchable".to_string(), searchable.to_string());

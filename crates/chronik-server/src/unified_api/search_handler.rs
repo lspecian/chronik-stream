@@ -149,7 +149,7 @@ fn finish_counts(
     unanswered: usize,
 ) {
     let Some(partial) = merged._chronik_partial.take() else { return };
-    let exact = unanswered == 0 && !merged.timed_out;
+    let exact = unanswered == 0 && !merged.timed_out && merged._shards.failed == 0;
     merged.hits.total = chronik_search::api::TotalHits {
         value: partial.count,
         relation: if exact { "eq" } else { "gte" }.to_string(),

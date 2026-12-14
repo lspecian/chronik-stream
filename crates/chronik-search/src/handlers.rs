@@ -74,7 +74,10 @@ fn extract_simple_query_text(dsl: &QueryDsl) -> Option<String> {
                 .field_value
                 .keys()
                 .next()
-                .is_some_and(|f| matches!(f.as_str(), "value" | "_value" | "_all")) =>
+                .is_some_and(|f| matches!(f.as_str(), "value" | "_value" | "_all"))
+                // The simple path matches any word: an AND or
+                // minimum_should_match query goes structured.
+                && m.field_value.values().next().is_some_and(MatchOptions::is_any_word) =>
         {
             m.field_value.values().next().and_then(|v| match v {
                 serde_json::Value::String(s) => Some(s.clone()),
@@ -274,6 +277,7 @@ pub async fn search_all(
     Json(request): Json<SearchRequest>,
 ) -> SearchResult {
     let start = SystemTime::now();
+    let _publish = crate::cold_cache::PublishRemoteReads;
     let deadline = search_deadline(&request, tokio::time::Instant::now());
     if let Err(reason) = crate::ranking::check_result_window(request.from, request.size) {
         return Err(result_window_error(&reason));
@@ -376,11 +380,13 @@ pub async fn search_all(
     let stats = search_stats(&api, segments.as_deref().unwrap_or_default(), &hot_topics, &request, deadline).await;
     let hot_hits = if hot_enabled { Some(search_hot_all(&api, &request, &stats).await) } else { None };
     let seed = hot_hits.as_deref().and_then(|h| floor_of(h, request.from.saturating_add(request.size)));
+    let mut unsearched = 0;
     if let Some(segments) = segments {
-        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats).await;
+        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         timed_out = cold.timed_out;
         _segments = Some(cold.stats());
         all_hits.extend(cold.hits);
+        unsearched = cold.failed;
     }
 
     // Filter by index/topic name if specified in request body
@@ -407,14 +413,14 @@ pub async fn search_all(
         timed_out,
         _shards: ShardInfo {
             total: total_shards,
-            successful: total_shards,
+            successful: total_shards.saturating_sub(u32::from(unsearched > 0)),
             skipped: 0,
-            failed: 0,
+            failed: u32::from(unsearched > 0),
         },
         hits: HitsInfo {
             total: TotalHits {
                 value: found as u64,
-                relation: total_relation(found, request.from + request.size, timed_out).to_string(),
+                relation: total_relation(found, request.from + request.size, timed_out || unsearched > 0).to_string(),
             },
             max_score: all_hits.first().and_then(|h| h._score),
             hits: all_hits,
@@ -440,6 +446,7 @@ pub async fn search_index(
     Json(request): Json<SearchRequest>,
 ) -> SearchResult {
     let start = SystemTime::now();
+    let _publish = crate::cold_cache::PublishRemoteReads;
     let deadline = search_deadline(&request, tokio::time::Instant::now());
     if let Err(reason) = crate::ranking::check_result_window(request.from, request.size) {
         return Err(result_window_error(&reason));
@@ -541,8 +548,9 @@ pub async fn search_index(
     let seed = hot_hits.as_deref().and_then(|h| floor_of(h, request.from.saturating_add(request.size)));
     let mut timed_out = false;
     let mut _segments = None;
+    let mut unsearched = 0;
     if let Some(segments) = segments {
-        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats).await;
+        let cold = search_cold_segments(&api, segments, &request, deadline, seed, &stats, hot_hits.as_deref().unwrap_or_default()).await;
         // Archived segments exist: the topic is known even when none of them
         // matches. Counting it only when it returned hits turned every
         // no-match query on an archived topic into "no such index" once the
@@ -553,6 +561,7 @@ pub async fn search_index(
         timed_out = cold.timed_out;
         _segments = Some(cold.stats());
         cold_hits.extend(cold.hits);
+        unsearched = cold.failed;
     }
 
     // If no cold source was found AND the hot path is off, preserve the
@@ -574,7 +583,7 @@ pub async fn search_index(
     // through the REST document API answers its own, above).
     let mut total = TotalHits {
         value: found as u64,
-        relation: total_relation(found, request.from + request.size, timed_out).to_string(),
+        relation: total_relation(found, request.from + request.size, timed_out || unsearched > 0).to_string(),
     };
     let mut partial = None;
     let topic_aggs_req = request.aggs.as_ref().or(request.aggregations.as_ref());
@@ -586,6 +595,10 @@ pub async fn search_index(
             Err(e) => return Err(error_response("illegal_argument_exception", &e.to_string(), StatusCode::BAD_REQUEST)),
         };
         let (counted, complete) = count_and_aggregate(&api, &index, &request, prepared.as_ref(), deadline).await;
+        // An archive the count could not read leaves the answer partial, as in the hits.
+        if !complete && tokio::time::Instant::now() < deadline {
+            unsearched = unsearched.max(1);
+        }
         timed_out |= !complete && tokio::time::Instant::now() >= deadline;
         if request._chronik_partial {
             partial = Some(counted);
@@ -609,9 +622,9 @@ pub async fn search_index(
         timed_out,
         _shards: ShardInfo {
             total: 1,
-            successful: 1,
+            successful: u32::from(unsearched == 0),
             skipped: 0,
-            failed: 0,
+            failed: u32::from(unsearched > 0),
         },
         hits: HitsInfo {
             total,
@@ -768,7 +781,7 @@ async fn search_stats(
                 Some((topic, path, reader))
             }
         }))
-        .buffer_unordered(cold_search_concurrency());
+        .buffer_unordered(cold_search_concurrency(wal_indexer.object_store().as_ref()));
         loop {
             match tokio::time::timeout_at(deadline, opened.next()).await {
                 Ok(Some(Some((topic, path, reader)))) => {
@@ -816,6 +829,7 @@ async fn search_cold_segments(
     deadline: tokio::time::Instant,
     seed: Option<crate::ranking::Floor>,
     stats: &TopicStats,
+    hot: &[Hit],
 ) -> ColdSearch {
     use futures::stream::{self, StreamExt};
 
@@ -864,11 +878,23 @@ async fn search_cold_segments(
     // the CPU of a text query over 48 archives, for 10 hits kept of 480 read.
     // A `sort` (crate::sort) orders each segment by its sort keys instead,
     // and its hits carry their sort values for the merge.
-    let sort = crate::sort::SortSpec::of(request.sort.as_deref());
+    let sort = crate::sort::SortSpec::of(request.sort.as_deref()).map(Arc::new);
     let two_phase = sort.is_none();
     // The `window`-th best (score, second) ranked so far: later segments pass
     // over what cannot beat it (crate::ranking::Floor).
     let floor = Arc::new(std::sync::Mutex::new(seed));
+    // For a sort, the first key of the `window`-th best hit so far (the hot
+    // index's page, then the archives searched): later archives collect only
+    // documents that tie or beat it, and an archive whose catalogue entry
+    // proves it cannot (a record-time sort) is not opened. Without it every
+    // archive read its own top `window` to the end of the tied second: at 1B
+    // records, a timestamp sort read 381 archives for one second's records.
+    let sort_floor = Arc::new(std::sync::Mutex::new(sort.as_ref().and_then(|s| crate::sort::floor_of(hot, s, window))));
+    if sort.as_ref().is_some_and(|s| !s.first_desc()) {
+        // Oldest first for an ascending sort, whose best hits are most often
+        // the oldest (an ascending timestamp); the floor forms sooner.
+        segments.reverse();
+    }
     let request = Arc::new(request.clone());
 
     // Results come back in segment order (`buffered`, not `buffer_unordered`),
@@ -876,13 +902,25 @@ async fn search_cold_segments(
     // list — which is what makes the early stop below exact. `Ok(None)` is a
     // segment its term filter ruled out.
     let search_one = |seg: chronik_storage::segment_index::SegmentMetadata| {
-        let (cache, store, request, requirement, floor) =
-            (cache.clone(), store.clone(), request.clone(), requirement.clone(), floor.clone());
+        let (cache, store, request, requirement, floor, sort, sort_floor) = (
+            cache.clone(),
+            store.clone(),
+            request.clone(),
+            requirement.clone(),
+            floor.clone(),
+            sort.clone(),
+            sort_floor.clone(),
+        );
         let stats_of_topic = stats.get(&seg.topic).cloned();
         // Opened (and past its term filter) for the statistics already.
         let opened = stats.opened.get(&seg.object_store_path).cloned();
         async move {
             let stats = stats_of_topic;
+            if let (Some(spec), Some(f)) = (sort.as_deref(), *sort_floor.lock().unwrap()) {
+                if spec.first_is_record_time() && !archive_can_reach(&seg, f, spec.first_desc()) {
+                    return Ok(None);
+                }
+            }
             let reader = match opened {
                 Some(reader) => reader,
                 None => {
@@ -900,6 +938,16 @@ async fn search_cold_segments(
             };
             tokio::task::spawn_blocking(move || {
                 let searcher = reader.searcher();
+                // A page sorted by a number reads a few blocks of each match
+                // list; fetching them whole (300 MB for a common word) cost more.
+                let by_block = sort.as_deref().is_some_and(|s| crate::sort::reads_by_block(s, &searcher));
+                // Held until this archive's search is done.
+                let _warmed = (reader.is_remote() && !by_block)
+                    .then(|| index_query(&seg.topic, reader.index(), &request))
+                    .flatten()
+                    .map(|query| {
+                        crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits)
+                    });
                 if two_phase {
                     let Some(query) = index_query(&seg.topic, reader.index(), &request) else {
                         return Ok(Some(Found::Hits(Vec::new())));
@@ -923,7 +971,8 @@ async fn search_cold_segments(
                         )));
                     }
                 }
-                let mut hits = search_tantivy_index(&seg.topic, reader.index(), &searcher, &request)?;
+                let sort_floor = *sort_floor.lock().unwrap();
+                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor, reader.is_remote())?;
                 for h in &mut hits {
                     h._index = seg.topic.clone();
                 }
@@ -937,11 +986,27 @@ async fn search_cold_segments(
     // segment alone first: it usually fills the page, and its floor lets
     // every older segment skip what cannot beat it. Started together, the
     // first `concurrency` segments each ranked every match without one.
-    let alone = usize::from(!unranked && seed.is_none() && two_phase).min(segments.len());
+    // A sort without a floor (from the hot index) likewise. Only when the
+    // newest segment's records are all at least as new as the next one's: on
+    // archives that span the same time (one per partition after merges) its
+    // floor rules out little, and running it alone first cost 1.7 s of a
+    // 4.2 s ranked search over 16 archives of 1B records.
+    let no_floor = if two_phase { seed.is_none() } else { sort_floor.lock().unwrap().is_none() };
+    // (Ascending record-time sorts run oldest first: the mirror image. Sorts
+    // on other keys gain from the floor whatever the times.)
+    let leads = match (segments.as_slice(), sort.as_deref()) {
+        (_, Some(spec)) if !spec.first_is_record_time() => true,
+        ([first, next, ..], Some(spec)) if !spec.first_desc() => {
+            first.max_timestamp.div_euclid(1000) <= next.min_timestamp.div_euclid(1000)
+        }
+        ([first, next, ..], _) => first.min_timestamp.div_euclid(1000) >= next.max_timestamp.div_euclid(1000),
+        _ => true,
+    };
+    let alone = usize::from(!unranked && no_floor && leads).min(segments.len());
     let rest = segments.split_off(alone);
     let mut searches = stream::iter(segments.into_iter().map(&search_one))
         .buffered(1)
-        .chain(stream::iter(rest.into_iter().map(&search_one)).buffered(cold_search_concurrency()));
+        .chain(stream::iter(rest.into_iter().map(&search_one)).buffered(cold_search_concurrency(wal_indexer.object_store().as_ref())));
 
     let mut candidates: Vec<Candidate> = Vec::new();
     loop {
@@ -953,7 +1018,19 @@ async fn search_cold_segments(
             Ok(None) => break,
             Ok(Some(result)) => {
                 match result {
-                    Ok(Some(Found::Hits(mut hits))) => out.hits.append(&mut hits),
+                    Ok(Some(Found::Hits(mut hits))) => {
+                        out.hits.append(&mut hits);
+                        if let Some(spec) = sort.as_deref() {
+                            if let Some(f) = crate::sort::floor_of(&out.hits, spec, window) {
+                                let mut current = sort_floor.lock().unwrap();
+                                *current = Some(match *current {
+                                    Some(old) if spec.first_desc() => old.max(f),
+                                    Some(old) => old.min(f),
+                                    None => f,
+                                });
+                            }
+                        }
+                    }
                     Ok(Some(Found::Ranked(mut ranked))) => {
                         candidates.append(&mut ranked);
                         if candidates.len() >= window {
@@ -965,14 +1042,17 @@ async fn search_cold_segments(
                         }
                     }
                     Ok(None) => out.skipped += 1,
-                    Err(e) => debug!("cold segment skipped: {}", e),
+                    Err(e) => {
+                        debug!("cold segment skipped: {}", e);
+                        out.failed += 1;
+                    }
                 }
                 out.searched += 1;
                 // Only the top `window` can reach the page; keep a margin for
                 // duplicates the merge will drop, and bound memory on a
                 // ranked query that reads thousands of segments.
                 if out.hits.len() > window.saturating_mul(2) {
-                    crate::ranking::order_hits(&mut out.hits, sort.as_ref());
+                    crate::ranking::order_hits(&mut out.hits, sort.as_deref());
                     out.hits.truncate(window.saturating_mul(2));
                 }
                 if unranked {
@@ -1013,7 +1093,9 @@ fn required_time_window(query: Option<&QueryDsl>) -> (i64, i64) {
                     if !matches!(field.as_str(), "timestamp" | "_ts" | "_timestamp") {
                         continue;
                     }
-                    let n = |v: &Option<serde_json::Value>| v.as_ref().and_then(|v| v.as_i64());
+                    let n = |v: &Option<serde_json::Value>| {
+                        v.as_ref().and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_es_date_millis)))
+                    };
                     if let Some(v) = n(&c.gte) {
                         *lo = (*lo).max(v);
                     }
@@ -1047,6 +1129,22 @@ fn required_time_window(query: Option<&QueryDsl>) -> (i64, i64) {
 /// whose catalogue entry has no timestamps (0) is always searched.
 fn segment_in_window(seg: &chronik_storage::segment_index::SegmentMetadata, (lo, hi): (i64, i64)) -> bool {
     seg.max_timestamp <= 0 || (seg.max_timestamp >= lo && seg.min_timestamp <= hi)
+}
+
+/// Whether an archived segment can hold a record whose timestamp, by the
+/// second as sorts compare it (`crate::sort`), ties or beats `floor` (epoch
+/// ms) in a descending (`desc`) or ascending record-time sort. A segment
+/// whose catalogue entry has no timestamps (0) always can.
+fn archive_can_reach(seg: &chronik_storage::segment_index::SegmentMetadata, floor: f64, desc: bool) -> bool {
+    if seg.max_timestamp <= 0 {
+        return true;
+    }
+    let second = |ms: i64| (ms.div_euclid(1000) * 1000) as f64;
+    if desc {
+        second(seg.max_timestamp) >= floor
+    } else {
+        second(seg.min_timestamp) <= floor
+    }
 }
 
 /// A topic's exact count, and aggregations when `aggs` is set, over every
@@ -1131,7 +1229,9 @@ async fn count_and_aggregate(
                             None => Box::new(AllQuery),
                         };
                         let aggs = aggs.map(|a| a.for_schema(&schema)).transpose()?;
-                        collect(&reader.searcher(), &*query, aggs)
+                        let searcher = reader.searcher();
+                        let _warmed = crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Count(aggs.as_ref()));
+                        collect(&searcher, &*query, aggs)
                     })
                     .await
                     .map_err(|e| Error::Internal(format!("count task failed: {}", e)))?;
@@ -1141,7 +1241,7 @@ async fn count_and_aggregate(
                     part
                 }
             }))
-            .buffered(cold_search_concurrency());
+            .buffered(cold_search_concurrency(wal_indexer.object_store().as_ref()));
             loop {
                 match tokio::time::timeout_at(deadline, parts.next()).await {
                     Err(_) => {
@@ -1366,7 +1466,7 @@ fn read_candidates(candidates: Vec<Candidate>) -> Vec<Hit> {
     }
     let mut hits = Vec::new();
     for (source, docs) in by_source {
-        match hits_of_docs(&source.topic, source.reader.index(), &source.searcher, docs) {
+        match hits_of_docs(&source.topic, source.reader.index(), &source.searcher, docs, source.reader.is_remote()) {
             Ok(found) => hits.extend(found.into_iter().map(|mut h| {
                 h._index = source.topic.clone();
                 h
@@ -1391,6 +1491,10 @@ struct ColdSearch {
     /// or older than a page another source already filled): not in
     /// `searched`.
     pruned: usize,
+    /// Archives that could not be searched: damaged, or unreadable from the
+    /// store. Their records are missing
+    /// from the answer, which is then partial (`gte`, `_shards.failed`).
+    failed: usize,
     /// The time limit stopped the search before every segment was searched.
     timed_out: bool,
 }
@@ -1440,18 +1544,24 @@ fn is_unranked(request: &SearchRequest) -> bool {
 
 /// Segments searched at once (`CHRONIK_SEARCH_CONCURRENCY`, default: the
 /// cores the process may use, at most 8).
-fn cold_search_concurrency() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("CHRONIK_SEARCH_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
-            })
+/// Archives searched at once per request (`CHRONIK_SEARCH_CONCURRENCY`): by
+/// default the cores the process may use, at most 8, on local disk; 32 on a
+/// remote store, where an archive's search mostly waits on ranged reads.
+fn cold_search_concurrency(store: &dyn chronik_storage::object_store::ObjectStore) -> usize {
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("CHRONIK_SEARCH_CONCURRENCY").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
+    });
+    set.unwrap_or_else(|| {
+        if store.local_path("").is_some() {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        } else {
+            REMOTE_SEARCH_CONCURRENCY
+        }
     })
 }
+
+const REMOTE_SEARCH_CONCURRENCY: usize = 32;
 
 /// When a search has to answer: the request's `timeout`, or
 /// `CHRONIK_SEARCH_TIMEOUT_MS` (default 10 s). Comfortably inside the 30 s a
@@ -1573,6 +1683,21 @@ fn search_tantivy_index(
     searcher: &tantivy::Searcher,
     request: &SearchRequest,
 ) -> Result<Vec<Hit>> {
+    search_tantivy_index_within(index_name, index, searcher, request, None, false)
+}
+
+/// [`search_tantivy_index`] for a source whose sorted hits merge with a page
+/// other sources hold: `sort_floor` is the first sort key of that page's
+/// worst hit (`crate::sort::top_sorted_within`). `remote`: an archive read by range
+/// (its hits' documents are fetched at once).
+fn search_tantivy_index_within(
+    index_name: &str,
+    index: &tantivy::Index,
+    searcher: &tantivy::Searcher,
+    request: &SearchRequest,
+    sort_floor: Option<f64>,
+    remote: bool,
+) -> Result<Vec<Hit>> {
     // Handle size=0: return empty hits (caller just wants count)
     // Tantivy's TopDocs collector panics if limit is 0
     if request.size == 0 {
@@ -1587,13 +1712,13 @@ fn search_tantivy_index(
     // (crate::ranking). Skipping `from` here skipped it once per segment.
     let window = request.from.saturating_add(request.size);
     if let Some(spec) = crate::sort::SortSpec::of(request.sort.as_deref()) {
-        let sorted = crate::sort::top_sorted(searcher, &*query, &spec, window, None)
+        let sorted = crate::sort::top_sorted_within(searcher, &*query, &spec, window, None, sort_floor)
             .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
-        return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs));
+        return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs, remote));
     }
     let top_docs = crate::ranking::top_docs(searcher, &*query, window)
         .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
-    hits_of_docs(index_name, index, searcher, top_docs)
+    hits_of_docs(index_name, index, searcher, top_docs, remote)
 }
 
 /// Hits for sorted documents (crate::sort), each with its sort values:
@@ -1647,7 +1772,14 @@ fn hits_of_docs(
     index: &tantivy::Index,
     searcher: &tantivy::Searcher,
     top_docs: impl IntoIterator<Item = (tantivy::Score, tantivy::DocAddress)>,
+    remote: bool,
 ) -> Result<Vec<Hit>> {
+    let top_docs: Vec<(tantivy::Score, tantivy::DocAddress)> = top_docs.into_iter().collect();
+    if remote {
+        // Read one at a time below, each a GET of its block: fetch them all
+        // at once first.
+        crate::warmup::warm_docs(searcher, top_docs.iter().map(|(_, addr)| *addr));
+    }
     let schema = index.schema();
     // Collect results
     let mut hits = Vec::new();
@@ -1988,6 +2120,15 @@ enum FieldTarget {
     LegacyFullText(tantivy::schema::Field),
 }
 
+/// The column of `field_name` when it is a path in the record's JSON value
+/// (`_json.Timestamp`), as fast fields and column bounds name it.
+pub(crate) fn json_path_column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
+    match resolve_target(schema, field_name).ok()? {
+        FieldTarget::JsonPath(json, path) => Some(format!("{}.{}", schema.get_field_name(json), path)),
+        _ => None,
+    }
+}
+
 /// Resolve a query's field name against one index's schema.
 ///
 /// Order: an exact (or underscore-aliased) schema field wins, so `value`,
@@ -2010,6 +2151,57 @@ fn resolve_target(
         }
     }
     Err(Error::InvalidInput(format!("Field {} not found", field_name)))
+}
+
+/// The columns (fast fields) a query reads besides postings, as Tantivy names
+/// them (`_json.level`, `_ts`): an exact `x.keyword` term's raw column and a
+/// range's, but not that of a range `decided` says is never read (its
+/// archive's bounds decide it). A count's warm-up fetches them ahead on
+/// archives read by range (`crate::warmup`).
+pub(crate) fn query_columns(
+    dsl: &QueryDsl,
+    schema: &tantivy::schema::Schema,
+    decided: &dyn Fn(&crate::api::RangeQueryDsl) -> bool,
+) -> Vec<String> {
+    fn column(schema: &tantivy::schema::Schema, field_name: &str) -> Option<String> {
+        match resolve_target(schema, field_name).ok()? {
+            FieldTarget::Schema(f) => {
+                schema.get_field_entry(f).is_fast().then(|| schema.get_field_name(f).to_string())
+            }
+            FieldTarget::JsonPath(json, path) => schema
+                .get_field_entry(json)
+                .is_fast()
+                .then(|| format!("{}.{}", schema.get_field_name(json), path)),
+            FieldTarget::LegacyFullText(_) => None,
+        }
+    }
+    fn visit(
+        q: &QueryDsl,
+        schema: &tantivy::schema::Schema,
+        decided: &dyn Fn(&crate::api::RangeQueryDsl) -> bool,
+        out: &mut Vec<String>,
+    ) {
+        match q {
+            QueryDsl::Term(t) => {
+                out.extend(t.field_value.keys().filter_map(|k| k.strip_suffix(".keyword")).filter_map(|b| column(schema, b)))
+            }
+            QueryDsl::Range(r) if decided(r) => {}
+            QueryDsl::Range(r) => out.extend(
+                r.field_range.keys().filter_map(|k| column(schema, k.strip_suffix(".keyword").unwrap_or(k))),
+            ),
+            QueryDsl::Bool(b) => {
+                for q in b.must.iter().chain(&b.should).chain(&b.must_not).chain(&b.filter) {
+                    visit(q, schema, decided, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(dsl, schema, decided, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Analyze `text` with the tokenizer `field` is indexed with.
@@ -2086,6 +2278,39 @@ fn terms_query(terms: Vec<Term>, occur: Occur) -> Box<dyn TantivyQuery> {
     }
 }
 
+/// Epoch milliseconds of a date as Elasticsearch's default date format takes
+/// it: RFC 3339 (`2025-09-23T06:00:00Z`, `...+02:00`, fractions), the same
+/// without a zone (UTC), with a space for the `T`, or a bare `2025-09-23`.
+pub(crate) fn parse_es_date_millis(s: &str) -> Option<i64> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, format) {
+            return Some(dt.and_utc().timestamp_millis());
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp_millis())
+}
+
+fn range_clause_bounds(clause: &crate::api::RangeClause) -> impl Iterator<Item = &serde_json::Value> {
+    [&clause.gte, &clause.gt, &clause.lte, &clause.lt].into_iter().flatten()
+}
+
+/// A bound of the range is a date string.
+fn range_has_date_bound(clause: &crate::api::RangeClause) -> bool {
+    range_clause_bounds(clause).any(|v| v.as_str().is_some_and(|s| parse_es_date_millis(s).is_some()))
+}
+
+/// Every bound of the range is a date string.
+fn range_all_date_strings(clause: &crate::api::RangeClause) -> bool {
+    range_clause_bounds(clause).all(|v| v.as_str().is_some_and(|s| parse_es_date_millis(s).is_some()))
+}
+
 /// Lower and upper bounds of a range clause, built by `make` from each bound
 /// value. `gt`/`lt` are exclusive, `gte`/`lte` inclusive; a missing side is
 /// unbounded.
@@ -2145,8 +2370,29 @@ fn json_match_query(
     json: tantivy::schema::Field,
     path: &str,
     value: &serde_json::Value,
+    required: Required,
 ) -> Result<Box<dyn TantivyQuery>> {
     with_query_index(schema, index, |idx| {
+        if let serde_json::Value::String(s) = value {
+            let mut text_terms = json_text_terms(idx, json, path, s)?;
+            if text_terms.is_empty() {
+                debug!("Query '{}' on {} has only stop words, matching all", s, path);
+                return Ok(Box::new(AllQuery) as Box<dyn TantivyQuery>);
+            }
+            text_terms.sort();
+            text_terms.dedup();
+            return Ok(required.combine(
+                text_terms
+                    .into_iter()
+                    .map(|t| {
+                        Box::new(TermQuery::new(t, tantivy::schema::IndexRecordOption::WithFreqs))
+                            as Box<dyn TantivyQuery>
+                    })
+                    .collect(),
+            ));
+        }
+        // A number or boolean is one value: its typed term, or the same
+        // characters held as a string.
         let mut terms = Vec::new();
         let text = match value {
             serde_json::Value::Number(n) => {
@@ -2227,6 +2473,518 @@ fn legacy_term_query(
     })
 }
 
+/// How many of a `match` query's words a document must hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Required {
+    /// Any one (`"operator": "or"`, the default).
+    Any,
+    /// Every one (`"operator": "and"`).
+    All,
+    /// `minimum_should_match` as a count; negative = all but that many.
+    Count(i64),
+    /// `minimum_should_match` as a percentage of the words, rounded down;
+    /// negative = all but that share.
+    Percent(i64),
+}
+
+impl Required {
+    /// How many of `n` clauses must match: at least one, at most all.
+    fn of(self, n: usize) -> usize {
+        let n_i = n as i64;
+        let k = match self {
+            Required::Any => 1,
+            Required::All => n_i,
+            Required::Count(c) if c >= 0 => c,
+            Required::Count(c) => n_i + c,
+            Required::Percent(p) if p >= 0 => n_i * p / 100,
+            Required::Percent(p) => n_i - n_i * (-p) / 100,
+        };
+        k.clamp(1, n_i.max(1)) as usize
+    }
+
+    /// The clauses combined so that `self.of(len)` of them must match.
+    fn combine(self, mut clauses: Vec<Box<dyn TantivyQuery>>) -> Box<dyn TantivyQuery> {
+        if clauses.len() == 1 {
+            return clauses.pop().expect("one clause");
+        }
+        let k = self.of(clauses.len());
+        if k >= clauses.len() {
+            return Box::new(BooleanQuery::new(clauses.into_iter().map(|q| (Occur::Must, q)).collect()));
+        }
+        let should = clauses.into_iter().map(|q| (Occur::Should, q)).collect();
+        if k <= 1 {
+            Box::new(BooleanQuery::new(should))
+        } else {
+            Box::new(BooleanQuery::with_minimum_required_clauses(should, k))
+        }
+    }
+
+    /// `minimum_should_match`: `2`, `"2"`, `"-1"`, `"75%"`, `"-25%"`.
+    /// Elasticsearch's combinations (`"3<90%"`) are refused.
+    fn parse_minimum(value: &serde_json::Value) -> Result<Self> {
+        let bad = || {
+            Error::InvalidInput(format!(
+                "minimum_should_match must be an integer or a percentage, got {}",
+                value
+            ))
+        };
+        match value {
+            serde_json::Value::Number(n) => n.as_i64().map(Required::Count).ok_or_else(bad),
+            serde_json::Value::String(s) => {
+                let s = s.trim();
+                match s.strip_suffix('%') {
+                    Some(p) => p.trim().parse().map(Required::Percent).map_err(|_| bad()),
+                    None => s.parse().map(Required::Count).map_err(|_| bad()),
+                }
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// A `match` clause's value: the text, and how many of its words must match.
+struct MatchOptions<'a> {
+    query: &'a serde_json::Value,
+    required: Required,
+}
+
+impl<'a> MatchOptions<'a> {
+    fn parse(raw: &'a serde_json::Value) -> Result<Self> {
+        let serde_json::Value::Object(o) = raw else {
+            return Ok(Self { query: raw, required: Required::Any });
+        };
+        let query = o
+            .get("query")
+            .ok_or_else(|| Error::InvalidInput("match needs a query".to_string()))?;
+        let and = match o.get("operator") {
+            None => false,
+            Some(serde_json::Value::String(op)) if op.eq_ignore_ascii_case("and") => true,
+            Some(serde_json::Value::String(op)) if op.eq_ignore_ascii_case("or") => false,
+            Some(other) => {
+                return Err(Error::InvalidInput(format!("match operator must be \"and\" or \"or\", got {}", other)))
+            }
+        };
+        let required = if and {
+            Required::All
+        } else {
+            match o.get("minimum_should_match") {
+                Some(m) => Required::parse_minimum(m)?,
+                None => Required::Any,
+            }
+        };
+        Ok(Self { query, required })
+    }
+
+    /// Whether this is a plain any-word match, which the hot index's simple
+    /// text path can answer.
+    fn is_any_word(raw: &serde_json::Value) -> bool {
+        MatchOptions::parse(raw).is_ok_and(|o| o.required == Required::Any)
+    }
+}
+
+/// `term`/`match` on `x.keyword`: documents whose JSON value at `x` is exactly
+/// the given string (case and every character), as on an Elasticsearch
+/// keyword field. `None` when the field is not of that form or not a JSON path
+/// here; the caller then treats the name as usual.
+///
+/// The value's analyzed tokens narrow the documents through the inverted
+/// index; the JSON field's raw column decides exactness (a `term` on the
+/// analyzed field alone also matched `frontend-proxy` for `frontend`), where
+/// a segment holds another value with the same words (`keyword_query.rs`).
+fn keyword_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    field_name: &str,
+    value: &serde_json::Value,
+) -> Result<Option<Box<dyn TantivyQuery>>> {
+    let Some(base) = field_name.strip_suffix(".keyword") else {
+        return Ok(None);
+    };
+    let FieldTarget::JsonPath(json, path) = resolve_target(schema, base)? else {
+        return Ok(None);
+    };
+    let serde_json::Value::String(s) = value else {
+        // Numbers and booleans are typed terms: already exact.
+        return json_term_query(schema, index, json, &path, value).map(Some);
+    };
+    if !schema.get_field_entry(json).field_type().is_fast() {
+        return Err(Error::InvalidInput(format!(
+            "Exact matches on JSON fields ({}) need an index written with JSON columns",
+            path
+        )));
+    }
+    let mut exact = Term::from_field_json_path(json, &path, true);
+    exact.append_type_and_str(s);
+    let exact: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(
+        std::ops::Bound::Included(exact.clone()),
+        std::ops::Bound::Included(exact),
+    ));
+    let (words, analyzer) = with_query_index(schema, index, |idx| {
+        let analyzer = idx
+            .tokenizer_for_field(json)
+            .map_err(|e| Error::Internal(format!("tokenizer for field: {}", e)))?;
+        Ok((analyzed_tokens(idx, json, s)?, analyzer))
+    })?;
+    if words.is_empty() {
+        return Ok(Some(exact));
+    }
+    let by_words: Vec<(Occur, Box<dyn TantivyQuery>)> = words
+        .iter()
+        .map(|word| {
+            let mut term = Term::from_field_json_path(json, &path, true);
+            term.append_type_and_str(word);
+            (Occur::Must, Box::new(TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>)
+        })
+        .collect();
+    let mut checked: Vec<(Occur, Box<dyn TantivyQuery>)> = by_words.iter().map(|(o, q)| (*o, q.box_clone())).collect();
+    checked.push((Occur::Must, exact));
+    let column = format!("{}.{}", schema.get_field_name(json), path);
+    let query = crate::keyword_query::KeywordQuery::new(
+        column,
+        s.clone(),
+        words,
+        analyzer,
+        // One word alone: a term query counts from its document frequency.
+        if by_words.len() == 1 { by_words.into_iter().next().unwrap().1 } else { Box::new(BooleanQuery::new(by_words)) },
+        Box::new(BooleanQuery::new(checked)),
+    );
+    Ok(Some(Box::new(tantivy::query::ConstScoreQuery::new(Box::new(query), 1.0))))
+}
+
+/// Analyzed tokens of `text` with their positions (stop words leave gaps).
+fn analyzed_tokens_with_positions(
+    index: &tantivy::Index,
+    field: tantivy::schema::Field,
+    text: &str,
+) -> Result<Vec<(usize, String)>> {
+    let mut analyzer = index
+        .tokenizer_for_field(field)
+        .map_err(|e| Error::Internal(format!("tokenizer for field: {}", e)))?;
+    let mut stream = analyzer.token_stream(text);
+    let mut tokens = Vec::new();
+    while let Some(token) = stream.next() {
+        tokens.push((token.position, token.text.clone()));
+    }
+    Ok(tokens)
+}
+
+/// `match_phrase`: the analyzed words of `text` in order, at their relative
+/// positions, at most `slop` moves apart. A stop word in the phrase is a gap
+/// any word fills (stop words are not indexed). Only stop words: matches all,
+/// like `match`.
+fn phrase_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    field_name: &str,
+    text: &str,
+    slop: u32,
+) -> Result<Box<dyn TantivyQuery>> {
+    if field_name == "_all" {
+        return Err(Error::InvalidInput("match_phrase needs a field, not _all".to_string()));
+    }
+    let (field, json_path) = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("match_phrase needs a text field, {} is not", field_name)));
+            }
+            (f, None)
+        }
+        FieldTarget::JsonPath(json, path) => (json, Some(path)),
+    };
+    let tokens = with_query_index(schema, index, |idx| analyzed_tokens_with_positions(idx, field, text))?;
+    let Some(first) = tokens.first().map(|(p, _)| *p) else {
+        return Ok(Box::new(AllQuery));
+    };
+    let mut terms: Vec<(usize, Term)> = tokens
+        .into_iter()
+        .map(|(pos, tok)| {
+            let term = match &json_path {
+                Some(path) => {
+                    let mut t = Term::from_field_json_path(field, path, true);
+                    t.append_type_and_str(&tok);
+                    t
+                }
+                None => Term::from_field_text(field, &tok),
+            };
+            (pos - first, term)
+        })
+        .collect();
+    if terms.len() == 1 {
+        let (_, term) = terms.pop().expect("one term");
+        return Ok(Box::new(TermQuery::new(term, tantivy::schema::IndexRecordOption::WithFreqs)));
+    }
+    Ok(Box::new(tantivy::query::PhraseQuery::new_with_offset_and_slop(terms, slop)))
+}
+
+/// A `prefix`/`wildcard`/`regexp` clause: field, pattern text, and whether it
+/// is case-insensitive. Short form `{"f": "x"}`, long form
+/// `{"f": {"<key>": "x", "case_insensitive": true}}` (`value` is accepted for
+/// every kind).
+fn pattern_clause(q: &crate::api::MatchQuery, kind: &str, key: &str) -> Result<(String, String, bool)> {
+    let (field, raw) = q
+        .field_value
+        .iter()
+        .next()
+        .ok_or_else(|| Error::InvalidInput(format!("{} must specify a field", kind)))?;
+    let (value, ci) = match raw {
+        serde_json::Value::String(s) => (s.clone(), false),
+        serde_json::Value::Object(o) => {
+            let v = o
+                .get(key)
+                .or_else(|| o.get("value"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::InvalidInput(format!("{} needs a string {}", kind, key)))?;
+            let ci = o.get("case_insensitive").and_then(|c| c.as_bool()).unwrap_or(false);
+            (v.to_string(), ci)
+        }
+        other => return Err(Error::InvalidInput(format!("{} value must be a string, got {}", kind, other))),
+    };
+    Ok((field.clone(), value, ci))
+}
+
+/// A term-pattern query on `field_name` (see `term_patterns`).
+fn pattern_query(
+    schema: &tantivy::schema::Schema,
+    field_name: &str,
+    pattern: &str,
+) -> Result<Box<dyn TantivyQuery>> {
+    use crate::term_patterns::TermPatternQuery;
+    Ok(match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("Pattern queries need a text field, {} is not", field_name)));
+            }
+            Box::new(TermPatternQuery::on_field(f, pattern)?)
+        }
+        FieldTarget::JsonPath(json, path) => Box::new(TermPatternQuery::on_json_path(json, &path, pattern)?),
+    })
+}
+
+/// A `fuzzy` query: `{"field": "word"}` or `{"field": {"value": "word",
+/// "fuzziness": 0 | 1 | 2 | "AUTO" | "AUTO:low,high", "transpositions": bool}}`
+/// (Elasticsearch's defaults: `AUTO`, transpositions counting one edit).
+///
+/// The value is analyzed as the field is (lowercased and stemmed:
+/// `connection` is `connect`), as the terms it is compared with were; an
+/// indexed term within the distance of it matches, and with several words
+/// each must. Every term within the distance counts (Elasticsearch stops at
+/// `max_expansions`, 50 by default) and matches score alike, so equal
+/// scores rank newest first. `prefix_length` other than 0 is refused.
+fn fuzzy_query(
+    schema: &tantivy::schema::Schema,
+    index: Option<&tantivy::Index>,
+    q: &crate::api::MatchQuery,
+) -> Result<Box<dyn TantivyQuery>> {
+    let (field_name, raw) =
+        q.field_value.iter().next().ok_or_else(|| Error::InvalidInput("fuzzy must specify a field".to_string()))?;
+    let (value, fuzziness, transpositions) = match raw {
+        serde_json::Value::String(s) => (s.clone(), None, true),
+        serde_json::Value::Object(o) => {
+            let value = o
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::InvalidInput("fuzzy needs a string value".to_string()))?;
+            match o.get("prefix_length").map(|p| p.as_u64()) {
+                None | Some(Some(0)) => {}
+                Some(_) => return Err(Error::InvalidInput("fuzzy prefix_length is not supported".to_string())),
+            }
+            let transpositions = match o.get("transpositions") {
+                None => true,
+                Some(t) => t
+                    .as_bool()
+                    .ok_or_else(|| Error::InvalidInput(format!("fuzzy transpositions must be true or false, got {}", t)))?,
+            };
+            (value.to_string(), o.get("fuzziness").cloned(), transpositions)
+        }
+        other => return Err(Error::InvalidInput(format!("fuzzy value must be a string, got {}", other))),
+    };
+    let (field, path) = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(f) | FieldTarget::LegacyFullText(f) => {
+            if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
+                return Err(Error::InvalidInput(format!("fuzzy needs a text field, {} is not", field_name)));
+            }
+            (f, None)
+        }
+        FieldTarget::JsonPath(json, path) => (json, Some(path)),
+    };
+    let tokens = with_query_index(schema, index, |idx| analyzed_tokens(idx, field, &value))?;
+    let mut clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let distance = fuzzy_distance(fuzziness.as_ref(), &token)?;
+        let term = match &path {
+            Some(path) => {
+                let mut term = Term::from_field_json_path(field, path, true);
+                term.append_type_and_str(&token);
+                term
+            }
+            None => Term::from_field_text(field, &token),
+        };
+        let fuzzy = tantivy::query::FuzzyTermQuery::new(term, distance, transpositions);
+        clauses.push((Occur::Must, Box::new(crate::warmup::WarmedFuzzyQuery::new(field, fuzzy))));
+    }
+    Ok(match clauses.len() {
+        0 => Box::new(tantivy::query::EmptyQuery),
+        1 => clauses.pop().unwrap().1,
+        _ => Box::new(BooleanQuery::new(clauses)),
+    })
+}
+
+/// The edit distance of a fuzzy `fuzziness` for `word`: 0, 1 or 2, given
+/// as a number or a string, or `AUTO[:low,high]` (Elasticsearch's: 0 below
+/// `low` characters, 1 below `high`, else 2; 3 and 6 by default).
+fn fuzzy_distance(fuzziness: Option<&serde_json::Value>, word: &str) -> Result<u8> {
+    let bad = |f: &serde_json::Value| Error::InvalidInput(format!("fuzzy fuzziness must be 0, 1, 2 or AUTO, got {}", f));
+    let auto = |low: usize, high: usize| {
+        let len = word.chars().count();
+        if len < low {
+            0
+        } else if len < high {
+            1
+        } else {
+            2
+        }
+    };
+    let Some(f) = fuzziness else { return Ok(auto(3, 6)) };
+    let text = match f {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        _ => return Err(bad(f)),
+    };
+    if let Some(rest) = text.strip_prefix("AUTO").or_else(|| text.strip_prefix("auto")) {
+        if rest.is_empty() {
+            return Ok(auto(3, 6));
+        }
+        let (low, high) = rest
+            .strip_prefix(':')
+            .and_then(|r| r.split_once(','))
+            .and_then(|(l, h)| Some((l.trim().parse::<usize>().ok()?, h.trim().parse::<usize>().ok()?)))
+            .filter(|(l, h)| l <= h)
+            .ok_or_else(|| bad(f))?;
+        return Ok(auto(low, high));
+    }
+    match text.parse::<f64>() {
+        Ok(d) if d == 0.0 || d == 1.0 || d == 2.0 => Ok(d as u8),
+        _ => Err(bad(f)),
+    }
+}
+
+/// A `range` query on one field (see `build_tantivy_query`).
+fn build_range(range_query: &crate::api::RangeQueryDsl, schema: &tantivy::schema::Schema) -> Result<Box<dyn TantivyQuery>> {
+    let (field_name, range_clause) = range_query.field_range.iter().next()
+        .ok_or_else(|| Error::InvalidInput("Range query must specify a field".to_string()))?;
+
+    let field = match resolve_target(schema, field_name)? {
+        FieldTarget::Schema(field) => field,
+        // Tantivy runs a range over a JSON path only when the JSON
+        // field is fast (columnar). Indexes written since it is
+        // (json_index::json_field_options) answer; older archives are
+        // refused here, so that source contributes nothing rather
+        // than failing inside the search.
+        FieldTarget::JsonPath(json, path) => {
+            if !schema.get_field_entry(json).field_type().is_fast() {
+                return Err(Error::InvalidInput(format!(
+                    "Range queries on JSON fields ({}) need an index written with JSON columns",
+                    path
+                )));
+            }
+            let string_term = |s: &str| {
+                let mut term = Term::from_field_json_path(json, &path, true);
+                term.append_type_and_str(s);
+                term
+            };
+            // Dates, as Elasticsearch takes them for a date field: a
+            // bound that is a date also matches the epoch
+            // milliseconds it stands for (a timestamp held as a
+            // number); when every bound is a date, the strings in
+            // the range match too (a timestamp held as ISO text).
+            if range_has_date_bound(range_clause) {
+                let (lower, upper) = range_bounds(range_clause, |v| match v {
+                    serde_json::Value::Number(n) => json_number_term(json, &path, n),
+                    serde_json::Value::String(s) => match parse_es_date_millis(s) {
+                        Some(ms) => json_number_term(json, &path, &ms.into()),
+                        None => Err(Error::InvalidInput(format!(
+                            "Range bound {s:?} mixes a date with a non-date"
+                        ))),
+                    },
+                    other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
+                })?;
+                let millis: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                if !range_all_date_strings(range_clause) {
+                    return Ok(millis);
+                }
+                let (lower, upper) = range_bounds(range_clause, |v| {
+                    Ok(string_term(v.as_str().expect("checked: date strings")))
+                })?;
+                let text: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(lower, upper));
+                // An RFC 3339 string in the JSON is indexed as a typed date.
+                let (lower, upper) = range_bounds(range_clause, |v| {
+                    let ms = parse_es_date_millis(v.as_str().expect("checked: date strings"))
+                        .expect("checked: dates");
+                    let mut term = Term::from_field_json_path(json, &path, true);
+                    term.append_type_and_fast_value(tantivy::DateTime::from_timestamp_millis(ms));
+                    Ok(term)
+                })?;
+                return Ok(Box::new(BooleanQuery::new(vec![
+                    (Occur::Should, millis),
+                    (Occur::Should, text),
+                    (Occur::Should, Box::new(RangeQuery::new(lower, upper))),
+                ])));
+            }
+            let (lower, upper) = range_bounds(range_clause, |v| match v {
+                serde_json::Value::Number(n) => json_number_term(json, &path, n),
+                serde_json::Value::String(s) => Ok(string_term(s)),
+                other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
+            })?;
+            return Ok(Box::new(RangeQuery::new(lower, upper)));
+        }
+        FieldTarget::LegacyFullText(_) => {
+            return Err(Error::InvalidInput(format!(
+                "Field {} is not indexed by field in this index",
+                field_name
+            )));
+        }
+    };
+
+    let field_type = schema.get_field_entry(field).field_type();
+    match field_type {
+        FieldType::I64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_i64()
+                    .map(|i| Term::from_field_i64(field, i))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be an integer".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        FieldType::U64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_u64()
+                    .map(|u| Term::from_field_u64(field, u))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be a non-negative integer".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        FieldType::F64(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_f64()
+                    .map(|f| Term::from_field_f64(field, f))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be a number".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        // The record timestamp (`timestamp` -> `_ts`): epoch millis.
+        FieldType::Date(_) => {
+            let (lower, upper) = range_bounds(range_clause, |v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(parse_es_date_millis))
+                    .map(|ms| Term::from_field_date(field, tantivy::DateTime::from_timestamp_millis(ms)))
+                    .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds or a date".to_string()))
+            })?;
+            Ok(Box::new(RangeQuery::new(lower, upper)))
+        }
+        _ => Err(Error::InvalidInput("Range queries only supported for numeric fields".to_string())),
+    }
+}
+
 /// Build Tantivy query from Elasticsearch query DSL.
 ///
 /// Exposed crate-wide so the hot text index can build structured queries
@@ -2242,15 +3000,19 @@ pub(crate) fn build_tantivy_query(
 
         QueryDsl::Match(match_query) => {
             // Get the field and value from the match query
-            let (field_name, value) = match_query.field_value.iter().next()
+            let (field_name, raw) = match_query.field_value.iter().next()
                 .ok_or_else(|| Error::InvalidInput("Match query must specify a field".to_string()))?;
-            // Long form `{"field": {"query": "text", ...}}` means the same as
-            // `{"field": "text"}`; without this the object's JSON text was
-            // searched for literally.
-            let value = match value {
-                serde_json::Value::Object(o) => o.get("query").unwrap_or(value),
-                _ => value,
-            };
+            // Long form `{"field": {"query": "text", "operator": "and", ...}}`.
+            // Up to v2.22.2 only `query` was read: `operator` and
+            // `minimum_should_match` were ignored, so every match ran as OR
+            // and an AND search counted documents holding any one word.
+            let options = MatchOptions::parse(raw)?;
+            let value = options.query;
+
+            // `x.keyword` is the exact value, as on an Elasticsearch keyword field.
+            if let Some(exact) = keyword_query(schema, index, field_name, value)? {
+                return Ok(exact);
+            }
 
             // Handle _all meta-field: search across all TEXT and JSON fields
             let fields = if field_name == "_all" {
@@ -2270,7 +3032,7 @@ pub(crate) fn build_tantivy_query(
                 match resolve_target(schema, field_name)? {
                     FieldTarget::Schema(field) | FieldTarget::LegacyFullText(field) => vec![field],
                     FieldTarget::JsonPath(json, path) => {
-                        return json_match_query(schema, index, json, &path, value);
+                        return json_match_query(schema, index, json, &path, value, options.required);
                     }
                 }
             };
@@ -2313,30 +3075,86 @@ pub(crate) fn build_tantivy_query(
                 query_parser.parse_query(&query_text)
                     .map_err(|e| Error::InvalidInput(format!("Invalid query: {}", e)))?
             } else {
-                // Create per-word sub-queries and OR them together,
-                // skipping words that are stop words
-                let mut sub_queries: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
+                // One sub-query per word, skipping stop words, combined as
+                // the operator / minimum_should_match asks.
+                let mut sub_queries: Vec<Box<dyn TantivyQuery>> = Vec::new();
                 for word in &words {
                     if chronik_storage::text_analysis::has_tokens(word) {
                         if let Ok(sub_q) = query_parser.parse_query(word) {
-                            sub_queries.push((Occur::Should, sub_q));
+                            sub_queries.push(sub_q);
                         }
                     }
                 }
                 if sub_queries.is_empty() {
                     Box::new(AllQuery)
                 } else {
-                    Box::new(BooleanQuery::new(sub_queries))
+                    options.required.combine(sub_queries)
                 }
             };
 
             Ok(query)
         },
+
+        QueryDsl::MatchPhrase(phrase) => {
+            let (field_name, raw) = phrase.field_value.iter().next()
+                .ok_or_else(|| Error::InvalidInput("match_phrase must specify a field".to_string()))?;
+            let (text, slop) = match raw {
+                serde_json::Value::Object(o) => {
+                    let text = o.get("query").ok_or_else(|| {
+                        Error::InvalidInput("match_phrase needs a query".to_string())
+                    })?;
+                    let slop = match o.get("slop") {
+                        None => 0,
+                        Some(s) => s.as_u64().and_then(|s| u32::try_from(s).ok()).ok_or_else(|| {
+                            Error::InvalidInput(format!("match_phrase slop must be a non-negative integer, got {}", s))
+                        })?,
+                    };
+                    (text, slop)
+                }
+                other => (other, 0),
+            };
+            let text = match text {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => text.to_string(),
+                other => return Err(Error::InvalidInput(format!("match_phrase query must be text, got {}", other))),
+            };
+            phrase_query(schema, index, field_name, &text, slop)
+        }
+
+        QueryDsl::Prefix(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "prefix", "value")?;
+            let value = if case_insensitive { value.to_lowercase() } else { value };
+            pattern_query(schema, &field_name, &crate::term_patterns::prefix_regex(&value))
+        }
+
+        QueryDsl::Wildcard(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "wildcard", "wildcard")?;
+            let value = if case_insensitive { value.to_lowercase() } else { value };
+            pattern_query(schema, &field_name, &crate::term_patterns::wildcard_regex(&value))
+        }
+
+        QueryDsl::Regexp(q) => {
+            let (field_name, value, case_insensitive) = pattern_clause(q, "regexp", "value")?;
+            let pattern = if case_insensitive { format!("(?i){}", value) } else { value };
+            pattern_query(schema, &field_name, &pattern)
+        }
+
+        QueryDsl::Fuzzy(q) => fuzzy_query(schema, index, q),
         
         QueryDsl::Term(term_query) => {
             let (field_name, value) = term_query.field_value.iter().next()
                 .ok_or_else(|| Error::InvalidInput("Term query must specify a field".to_string()))?;
-            
+            // Elasticsearch's long form `{"field": {"value": v}}`.
+            let value = match value {
+                serde_json::Value::Object(o) => o.get("value").ok_or_else(|| {
+                    Error::InvalidInput("Term query needs a value".to_string())
+                })?,
+                v => v,
+            };
+            if let Some(exact) = keyword_query(schema, index, field_name, value)? {
+                return Ok(exact);
+            }
+
             let field = match resolve_target(schema, field_name)? {
                 FieldTarget::Schema(field) => field,
                 // A JSON string field is analyzed text, so an exact term is
@@ -2367,79 +3185,8 @@ pub(crate) fn build_tantivy_query(
         },
         
         QueryDsl::Range(range_query) => {
-            let (field_name, range_clause) = range_query.field_range.iter().next()
-                .ok_or_else(|| Error::InvalidInput("Range query must specify a field".to_string()))?;
-
-            let field = match resolve_target(schema, field_name)? {
-                FieldTarget::Schema(field) => field,
-                // Tantivy runs a range over a JSON path only when the JSON
-                // field is fast (columnar). Indexes written since it is
-                // (json_index::json_field_options) answer; older archives are
-                // refused here, so that source contributes nothing rather
-                // than failing inside the search.
-                FieldTarget::JsonPath(json, path) => {
-                    if !schema.get_field_entry(json).field_type().is_fast() {
-                        return Err(Error::InvalidInput(format!(
-                            "Range queries on JSON fields ({}) need an index written with JSON columns",
-                            path
-                        )));
-                    }
-                    let (lower, upper) = range_bounds(range_clause, |v| match v {
-                        serde_json::Value::Number(n) => json_number_term(json, &path, n),
-                        serde_json::Value::String(s) => {
-                            let mut term = Term::from_field_json_path(json, &path, true);
-                            term.append_type_and_str(s);
-                            Ok(term)
-                        }
-                        other => Err(Error::InvalidInput(format!("Range bound must be a number or string, got {}", other))),
-                    })?;
-                    return Ok(Box::new(RangeQuery::new(lower, upper)));
-                }
-                FieldTarget::LegacyFullText(_) => {
-                    return Err(Error::InvalidInput(format!(
-                        "Field {} is not indexed by field in this index",
-                        field_name
-                    )));
-                }
-            };
-
-            let field_type = schema.get_field_entry(field).field_type();
-            match field_type {
-                FieldType::I64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_i64()
-                            .map(|i| Term::from_field_i64(field, i))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be an integer".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                FieldType::U64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_u64()
-                            .map(|u| Term::from_field_u64(field, u))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be a non-negative integer".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                FieldType::F64(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_f64()
-                            .map(|f| Term::from_field_f64(field, f))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be a number".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                // The record timestamp (`timestamp` -> `_ts`): epoch millis.
-                FieldType::Date(_) => {
-                    let (lower, upper) = range_bounds(range_clause, |v| {
-                        v.as_i64()
-                            .map(|ms| Term::from_field_date(field, tantivy::DateTime::from_timestamp_millis(ms)))
-                            .ok_or_else(|| Error::InvalidInput("Range bound must be epoch milliseconds".to_string()))
-                    })?;
-                    Ok(Box::new(RangeQuery::new(lower, upper)))
-                }
-                _ => Err(Error::InvalidInput("Range queries only supported for numeric fields".to_string())),
-            }
+            let query = build_range(range_query, schema)?;
+            Ok(crate::range_filter::bounded(query, range_query, schema))
         },
         
         QueryDsl::Bool(bool_query) => {
@@ -2473,6 +3220,11 @@ pub(crate) fn build_tantivy_query(
                 .collect::<Result<Vec<_>>>()?;
             if filters.is_empty() {
                 return Ok(Box::new(BooleanQuery::new(clauses)));
+            }
+            if clauses.is_empty() {
+                // Filters alone: every hit scores 0, collected newest first
+                // and stopped once the page is full (crate::filtered_query).
+                return Ok(Box::new(crate::filtered_query::FilteredQuery::filters_only(filters)));
             }
             if bool_query.must.is_empty() {
                 // Without `must`, `should` clauses only score (Elasticsearch's
@@ -3166,6 +3918,10 @@ mod json_field_tests {
     /// An index shaped like the hot/archive schemas: whole value as text,
     /// offset, and (unless `legacy`) the JSON field.
     fn index(legacy: bool) -> tantivy::Index {
+        index_of(DOCS, legacy)
+    }
+
+    fn index_of(docs: &[&str], legacy: bool) -> tantivy::Index {
         let mut b = Schema::builder();
         let value = b.add_text_field("value", TEXT | STORED);
         let offset = b.add_i64_field("offset", INDEXED | STORED);
@@ -3178,7 +3934,7 @@ mod json_field_tests {
         let index = tantivy::Index::create_in_ram(b.build());
         chronik_storage::register_analyzer(&index);
         let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
-        for (i, raw) in DOCS.iter().enumerate() {
+        for (i, raw) in docs.iter().enumerate() {
             let mut doc = tantivy::TantivyDocument::default();
             doc.add_text(value, raw);
             doc.add_i64(offset, i as i64);
@@ -3213,6 +3969,42 @@ mod json_field_tests {
         out
     }
 
+    #[test]
+    fn date_bounds_match_epoch_millis_and_iso_text() {
+        use serde_json::json;
+        // 2025-09-23T00:00:00Z = 1758585600000.
+        let idx = index_of(
+            &[
+                r#"{"Timestamp":1758585599999,"At":"2025-09-22T23:59:59.999Z"}"#,
+                r#"{"Timestamp":1758585600000,"At":"2025-09-23T00:00:00Z"}"#,
+                r#"{"Timestamp":1758589200000,"At":"2025-09-23T01:00:00Z"}"#,
+                r#"{"Timestamp":1758607200000,"At":"2025-09-23T06:00:00Z"}"#,
+                r#"{"Timestamp":1758607200001,"At":"2025-09-23T06:00:00.001Z"}"#,
+            ],
+            false,
+        );
+        let window = |field: &str, gte: serde_json::Value, lte: serde_json::Value| {
+            hits(&idx, json!({"range": {field: {"gte": gte, "lte": lte}}}))
+        };
+        // Elasticsearch's default format (no zone = UTC), RFC 3339, and a bare date.
+        assert_eq!(window("Timestamp", json!("2025-09-23T00:00:00"), json!("2025-09-23T06:00:00")), vec![1, 2, 3]);
+        assert_eq!(window("Timestamp", json!("2025-09-23T02:00:00+02:00"), json!("2025-09-23T06:00:00Z")), vec![1, 2, 3]);
+        assert_eq!(window("Timestamp", json!("2025-09-23"), json!(1758589200000i64)), vec![1, 2]);
+        // Epoch milliseconds as before.
+        assert_eq!(window("Timestamp", json!(1758585600000i64), json!(1758607200000i64)), vec![1, 2, 3]);
+        // A timestamp held as ISO text matches the same window.
+        assert_eq!(window("At", json!("2025-09-23T00:00:00Z"), json!("2025-09-23T06:00:00Z")), vec![1, 2, 3]);
+        let exclusive = hits(&idx, json!({"range": {"Timestamp": {"gt": "2025-09-23T00:00:00", "lt": "2025-09-23T06:00:00"}}}));
+        assert_eq!(exclusive, vec![2]);
+        let mixed: QueryDsl = serde_json::from_value(json!({"range": {"Timestamp": {"gte": "2025-09-23", "lte": "soon"}}})).unwrap();
+        assert!(build_tantivy_query(&mixed, &idx.schema(), Some(&idx)).is_err());
+        assert_eq!(parse_es_date_millis("2025-09-23T00:00:00.5"), Some(1758585600500));
+        assert_eq!(parse_es_date_millis("2025-09-23 00:00:00"), Some(1758585600000));
+        assert_eq!(parse_es_date_millis("frontend"), None);
+        // The record-timestamp window used to skip archives reads dates too.
+        let q: QueryDsl = serde_json::from_value(json!({"range": {"timestamp": {"gte": "2025-09-23", "lt": "2025-09-23T00:00:01"}}})).unwrap();
+        assert_eq!(required_time_window(Some(&q)), (1758585600000, 1758585600999));
+    }
     #[test]
     fn match_on_a_json_field_honours_the_field() {
         let idx = index(false);
@@ -3309,6 +4101,218 @@ mod json_field_tests {
         assert_eq!(extract_simple_query_text(&q), None);
         let q: QueryDsl = serde_json::from_value(serde_json::json!({"match": {"value": "x"}})).unwrap();
         assert_eq!(extract_simple_query_text(&q), Some("x".to_string()));
+    }
+}
+
+/// `match` operators, `match_phrase`, exact keyword values and term patterns,
+/// on log-shaped records (the shapes SearchBench's queries use).
+#[cfg(test)]
+mod query_dsl_tests {
+    use super::*;
+    use tantivy::schema::{Schema, INDEXED, STORED, TEXT};
+
+    const DOCS: &[&str] = &[
+        r#"{"Body":"failed to place order","ServiceName":"frontend"}"#,
+        r#"{"Body":"failed order lookup","ServiceName":"frontend-proxy"}"#,
+        r#"{"Body":"charge card failed cache","ServiceName":"payment"}"#,
+        r#"{"Body":"place the order failed","ServiceName":"checkout"}"#,
+        r#"{"Body":"connection refused","ServiceName":"Frontend"}"#,
+        "failed to place order now",
+    ];
+
+    fn index(legacy: bool) -> tantivy::Index {
+        let mut b = Schema::builder();
+        let value = b.add_text_field("value", TEXT | STORED);
+        let offset = b.add_i64_field("offset", INDEXED | STORED);
+        let json = (!legacy).then(|| {
+            b.add_json_field(
+                chronik_storage::json_index::JSON_FIELD,
+                chronik_storage::json_index::json_field_options(),
+            )
+        });
+        let index = tantivy::Index::create_in_ram(b.build());
+        chronik_storage::register_analyzer(&index);
+        let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
+        for (i, raw) in DOCS.iter().enumerate() {
+            let mut doc = tantivy::TantivyDocument::default();
+            doc.add_text(value, raw);
+            doc.add_i64(offset, i as i64);
+            if let (Some(json), Some(obj)) =
+                (json, chronik_storage::json_index::json_object(str::as_bytes(raw)))
+            {
+                doc.add_object(json, obj.into_iter().map(|(k, v)| (k, v.into())).collect());
+            }
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        index
+    }
+
+    fn build(index: &tantivy::Index, dsl: serde_json::Value) -> Result<Box<dyn TantivyQuery>> {
+        let dsl: QueryDsl = serde_json::from_value(dsl).unwrap();
+        build_tantivy_query(&dsl, &index.schema(), Some(index))
+    }
+
+    fn hits(index: &tantivy::Index, dsl: serde_json::Value) -> Vec<i64> {
+        let query = build(index, dsl).unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let offset = index.schema().get_field("offset").unwrap();
+        let mut out: Vec<i64> = searcher
+            .search(&*query, &TopDocs::with_limit(100).order_by_score())
+            .unwrap()
+            .into_iter()
+            .map(|(_, addr)| {
+                let doc: tantivy::TantivyDocument = searcher.doc(addr).unwrap();
+                doc.get_first(offset).and_then(|v| v.as_i64()).unwrap()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn required_counts_follow_elasticsearch() {
+        assert_eq!(Required::Any.of(4), 1);
+        assert_eq!(Required::All.of(4), 4);
+        assert_eq!(Required::Count(2).of(4), 2);
+        assert_eq!(Required::Count(-1).of(4), 3);
+        assert_eq!(Required::Count(9).of(4), 4);
+        assert_eq!(Required::Count(0).of(4), 1);
+        assert_eq!(Required::Percent(75).of(4), 3);
+        assert_eq!(Required::Percent(50).of(3), 1);
+        assert_eq!(Required::Percent(-25).of(4), 3);
+        assert_eq!(Required::parse_minimum(&json!("75%")).unwrap(), Required::Percent(75));
+        assert_eq!(Required::parse_minimum(&json!("-1")).unwrap(), Required::Count(-1));
+        assert_eq!(Required::parse_minimum(&json!(2)).unwrap(), Required::Count(2));
+        assert!(Required::parse_minimum(&json!("3<90%")).is_err());
+    }
+
+    /// Up to v2.22.2 `operator` and `minimum_should_match` were ignored: an
+    /// AND match counted documents holding any one word.
+    #[test]
+    fn match_operator_and_minimum_should_match_are_honoured() {
+        let idx = index(false);
+        let body = |q: serde_json::Value| hits(&idx, json!({"match": {"Body": q}}));
+        assert_eq!(body(json!({"query": "failed order", "operator": "and"})), vec![0, 1, 3]);
+        assert_eq!(body(json!({"query": "failed order", "operator": "AND"})), vec![0, 1, 3]);
+        assert_eq!(body(json!({"query": "failed charge", "operator": "or"})), vec![0, 1, 2, 3]);
+        assert_eq!(body(json!("failed charge")), vec![0, 1, 2, 3]);
+        assert_eq!(body(json!({"query": "charge connection zzz cache", "minimum_should_match": 2})), vec![2]);
+        assert_eq!(body(json!({"query": "charge card failed order", "minimum_should_match": "75%"})), vec![2]);
+        assert_eq!(body(json!({"query": "refused order cache", "minimum_should_match": "-1"})), Vec::<i64>::new());
+        assert_eq!(body(json!({"query": "failed order cache", "minimum_should_match": "-1"})), vec![0, 1, 2, 3]);
+        // On the whole record's text too.
+        assert_eq!(hits(&idx, json!({"match": {"value": {"query": "place order", "operator": "and"}}})), vec![0, 3, 5]);
+        assert!(build(&idx, json!({"match": {"Body": {"query": "x", "operator": "xor"}}})).is_err());
+        // An AND match on the whole record does not take the hot index's any-word path.
+        let q: QueryDsl = serde_json::from_value(json!({"match": {"value": {"query": "a b", "operator": "and"}}})).unwrap();
+        assert_eq!(extract_simple_query_text(&q), None);
+        let q: QueryDsl = serde_json::from_value(json!({"match": {"value": {"query": "a b", "operator": "or"}}})).unwrap();
+        assert_eq!(extract_simple_query_text(&q), Some("a b".to_string()));
+    }
+
+    #[test]
+    fn match_phrase_needs_the_words_in_order() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "failed to place order"}})), vec![0]);
+        // "place the order": the stop word leaves a gap, so it is a phrase only with slop.
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "place order"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": {"query": "place order", "slop": 1}}})), vec![0, 3]);
+        let near = hits(&idx, json!({"match_phrase": {"Body": {"query": "failed order", "slop": 2}}}));
+        assert!(near.contains(&0) && near.contains(&1) && !near.contains(&2), "{near:?}");
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "order"}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"value": "failed to place order"}})), vec![0, 5]);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"ServiceName": "failed order"}})), Vec::<i64>::new());
+        assert!(build(&idx, json!({"match_phrase": {"Body": {"query": "a b", "slop": -1}}})).is_err());
+        // Inside a bool, as SearchBench's Q14/Q15 use it.
+        let q = json!({"bool": {"must": [{"match_phrase": {"Body": "failed to place order"}}, {"match": {"Body": "charge"}}]}});
+        assert_eq!(hits(&idx, q), Vec::<i64>::new());
+        let q = json!({"bool": {"should": [{"match_phrase": {"Body": "failed to place order"}}, {"match": {"Body": "charge"}}], "minimum_should_match": 1}});
+        assert_eq!(hits(&idx, q), vec![0, 2]);
+    }
+
+    /// A `term` on an analyzed JSON string holds every token: `frontend`
+    /// also finds `frontend-proxy` and `Frontend`. `x.keyword` is exact.
+    #[test]
+    fn keyword_values_are_exact() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName": "frontend"}})), vec![0, 1, 4]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "frontend"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": {"value": "frontend"}}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "Frontend"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "frontend-proxy"}})), vec![1]);
+        assert_eq!(hits(&idx, json!({"match": {"ServiceName.keyword": "frontend"}})), vec![0]);
+        assert_eq!(hits(&idx, json!({"term": {"ServiceName.keyword": "front"}})), Vec::<i64>::new());
+        // As a bool filter beside a text clause (SearchBench Q31/Q66).
+        let q = json!({"bool": {"must": [{"match": {"Body": "failed"}}], "filter": [{"term": {"ServiceName.keyword": "frontend"}}]}});
+        assert_eq!(hits(&idx, q), vec![0]);
+    }
+
+    #[test]
+    fn prefix_wildcard_and_regexp_match_indexed_terms() {
+        let idx = index(false);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "charg"}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": {"value": "charg"}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "CHARG"}})), Vec::<i64>::new());
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": {"value": "CHARG", "case_insensitive": true}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"ServiceName": "front"}})), vec![0, 1, 4]);
+        assert_eq!(hits(&idx, json!({"wildcard": {"Body": "*nnec*"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"wildcard": {"Body": {"wildcard": "c?nnect*"}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": "ord.*"}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": "c.ch"}})), vec![2]); // "cache" indexes as `cach`
+        assert_eq!(hits(&idx, json!({"regexp": {"Body": {"value": "C.CH", "case_insensitive": true}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"prefix": {"value": "charg"}})), vec![2]);
+        assert!(build(&idx, json!({"regexp": {"Body": "(unclosed"}})).is_err());
+        assert!(build(&idx, json!({"prefix": {"offset": "1"}})).is_err());
+    }
+
+    /// `fuzzy` compares the analyzed word (`connection` is `connect`) with
+    /// indexed terms within the distance, as SearchBench's Q22–Q24 use it.
+    #[test]
+    fn fuzzy_matches_terms_within_the_distance() {
+        let idx = index(false);
+        let none = Vec::<i64>::new();
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": "connection"}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection", "fuzziness": 1}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection", "fuzziness": 0}}})), none);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "ordr", "fuzziness": "1"}}})), vec![0, 1, 3]);
+        // A transposition is one edit unless turned off.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "odrer", "fuzziness": 1}}})), vec![0, 1, 3]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "odrer", "fuzziness": 1, "transpositions": false}}})), none);
+        // AUTO: one edit from 3 characters, none below `low`.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "cad", "fuzziness": "AUTO"}}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "cad", "fuzziness": "AUTO:4,7"}}})), none);
+        // Several words: each within the distance.
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection refusd", "fuzziness": 1}}})), vec![4]);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"Body": {"value": "conection ordr", "fuzziness": 1}}})), none);
+        assert_eq!(hits(&idx, json!({"fuzzy": {"ServiceName": {"value": "frontnd", "fuzziness": 1}}})), vec![0, 1, 4]);
+        // Q24: inside a bool with a prefix.
+        let q = json!({"bool": {"must": [{"fuzzy": {"Body": {"value": "connection", "fuzziness": 2}}}, {"prefix": {"Body": "conn"}}]}});
+        assert_eq!(hits(&idx, q), vec![4]);
+        for bad in [
+            json!({"fuzzy": {"Body": {"value": "x", "fuzziness": 3}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "fuzziness": "AUTO:7,3"}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "prefix_length": 2}}}),
+            json!({"fuzzy": {"Body": {"value": "x", "transpositions": "yes"}}}),
+            json!({"fuzzy": {"Body": {"value": 7}}}),
+            json!({"fuzzy": {"offset": "1"}}),
+        ] {
+            assert!(build(&idx, bad.clone()).is_err(), "{bad}");
+        }
+        // Archives from before field-level indexing: the whole record's text.
+        assert_eq!(hits(&index(true), json!({"fuzzy": {"Body": {"value": "ordr", "fuzziness": 1}}})), vec![0, 1, 3, 5]);
+    }
+
+    /// Archives from before field-level indexing answer phrase and pattern
+    /// queries from the whole record's text, as they do `match`.
+    #[test]
+    fn legacy_indexes_answer_from_full_text() {
+        let idx = index(true);
+        assert_eq!(hits(&idx, json!({"match_phrase": {"Body": "failed to place order"}})), vec![0, 5]);
+        assert_eq!(hits(&idx, json!({"prefix": {"Body": "charg"}})), vec![2]);
+        assert_eq!(hits(&idx, json!({"match": {"Body": {"query": "failed order", "operator": "and"}}})), vec![0, 1, 3, 5]);
     }
 }
 
@@ -3421,6 +4425,15 @@ mod search_limit_tests {
         assert!(!segment_in_window(&seg(100, 199), (200, 300)));
         assert!(!segment_in_window(&seg(100, 199), (0, 99)));
         assert!(segment_in_window(&seg(0, 0), (200, 300)), "unknown timestamps are searched");
+
+        // A record-time sort's floor, by the second: an archive of records
+        // 10.000–10.999 s ties a floor of 10 s either way.
+        let s = seg(10_000, 10_999);
+        assert!(archive_can_reach(&s, 10_000.0, true));
+        assert!(!archive_can_reach(&s, 11_000.0, true));
+        assert!(archive_can_reach(&s, 10_000.0, false));
+        assert!(!archive_can_reach(&s, 9_000.0, false));
+        assert!(archive_can_reach(&seg(0, 0), 1e15, true), "unknown timestamps are searched");
     }
 
     #[test]
@@ -3638,5 +4651,83 @@ mod legacy_index_tests {
         }
         assert_eq!(paged, alone);
         assert_eq!(alone, all, "and in the same order as with the archives");
+    }
+}
+
+/// `x.keyword` decides per archive from the column's distinct values whether
+/// the words alone answer, and answers exactly what checking every candidate
+/// against the column did.
+#[cfg(test)]
+mod keyword_plan_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Archive services: 0 frontend+cart (words alone), 1 frontend and
+    /// frontend-proxy (checked), 2 cart only (nothing), 3 frontend and
+    /// Frontend (same words: checked), 4 frontend-proxy only (nothing).
+    fn service(o: i64) -> &'static str {
+        let mixes: [&[&str]; 5] = [
+            &["frontend", "cart"],
+            &["frontend", "frontend-proxy"],
+            &["cart"],
+            &["frontend", "Frontend"],
+            &["frontend-proxy"],
+        ];
+        let mix = mixes[(o / 500) as usize];
+        mix[o as usize % mix.len()]
+    }
+
+    #[test]
+    fn keyword_matches_plan_per_archive_and_answer_as_the_column_check() {
+        let (_dir, readers) = crate::test_archives::archives(5, 500, |o| {
+            serde_json::json!({"ServiceName": service(o), "Body": if o % 3 == 0 { "failed order" } else { "ok" }})
+        });
+        for (s, reader) in readers.iter().enumerate() {
+            let searcher = reader.searcher();
+            let schema = searcher.schema().clone();
+            let json = schema.get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+            for value in ["frontend", "Frontend", "frontend-proxy", "cart", "front"] {
+                let q = keyword_query(&schema, Some(reader.index()), "ServiceName.keyword", &serde_json::json!(value))
+                    .unwrap()
+                    .unwrap();
+                let expected: HashSet<i64> = (s as i64 * 500..(s as i64 + 1) * 500).filter(|&o| service(o) == value).collect();
+                let offsets = |q: &dyn TantivyQuery| -> HashSet<i64> {
+                    let offset = schema.get_field("_offset").unwrap();
+                    searcher
+                        .search(q, &tantivy::collector::DocSetCollector)
+                        .unwrap()
+                        .into_iter()
+                        .map(|a| {
+                            let d: tantivy::TantivyDocument = searcher.doc(a).unwrap();
+                            tantivy::schema::Value::as_i64(&d.get_first(offset).unwrap()).unwrap()
+                        })
+                        .collect()
+                };
+                crate::keyword_query::tests::PLANS.with(|p| p.borrow_mut().clear());
+                assert_eq!(offsets(q.as_ref()), expected, "archive {s}, {value}");
+                if value == "frontend" {
+                    // Per segment: the archive's writer indexes on two threads,
+                    // so a small archive is sometimes two segments, and one
+                    // holding no "frontend" (archive 3: only "Frontend")
+                    // rightly answers nothing.
+                    let want = ["Words", "Checked", "Nothing", "Checked", "Nothing"][s];
+                    let plans = crate::keyword_query::tests::PLANS.with(|p| p.borrow().clone());
+                    assert!(
+                        plans.iter().any(|p| p == want) && plans.iter().all(|p| p == want || p == "Nothing"),
+                        "archive {s}: {plans:?}, want {want}"
+                    );
+                }
+                assert_eq!(q.count(&searcher).unwrap(), expected.len(), "archive {s}, {value}");
+                // Beside a text clause, as SearchBench's Q31.
+                let mut failed = Term::from_field_json_path(json, "Body", true);
+                failed.append_type_and_str("fail");
+                let both = BooleanQuery::new(vec![
+                    (Occur::Must, Box::new(TermQuery::new(failed, tantivy::schema::IndexRecordOption::Basic)) as Box<dyn TantivyQuery>),
+                    (Occur::Must, q),
+                ]);
+                let expected_both: HashSet<i64> = expected.iter().copied().filter(|o| o % 3 == 0).collect();
+                assert_eq!(offsets(&both), expected_both, "archive {s}, failed and {value}");
+            }
+        }
     }
 }

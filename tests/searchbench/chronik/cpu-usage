@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Cumulative CPU seconds of the Chronik node (SEARCHBENCH_CPU=on; see lib/cpu-usage.sh).
+cd "$(dirname "$0")"; . ./env.sh
+[[ -f "$RUN_DIR/pid" ]] || exit 0
+exec ../lib/cpu-usage.sh pids "$(cat "$RUN_DIR/pid")"

@@ -174,12 +174,25 @@ pub struct UnifiedMetrics {
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
     pub archives_repaired: AtomicU64,          // Damaged archives rebuilt from the raw tier
+    pub archive_merge_passes: AtomicU64,       // Archive merge passes completed
+    pub archive_merge_last_pass_runs: AtomicU64, // Runs the last merge pass merged, lost, failed or deferred (0 = settled)
     pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
     pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
     pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
     pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
+    pub search_result_cache_hits: AtomicU64,    // Per-archive (or archive-set) search counts/aggregations served from the result cache
+    pub search_result_cache_misses: AtomicU64,  // ... computed because the cache did not hold them
+    pub search_result_cache_bytes: AtomicU64,   // Memory held by the search result cache
+    pub search_result_cache_entries: AtomicU64, // Entries in the search result cache
+    pub search_remote_reads: AtomicU64,         // Ranged reads (GETs) of archives on a remote store
+    pub search_remote_read_bytes: AtomicU64,    // Bytes of those reads
+    pub search_remote_read_bytes_by_kind: std::sync::Mutex<Vec<(&'static str, u64)>>, // Those bytes by archive file kind
+    pub search_range_cache_bytes: AtomicU64,    // Memory held by the block cache of ranged reads
+    pub search_term_block_cache_bytes: AtomicU64, // Memory held by decoded term dictionary blocks
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
+    pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
+    pub produce_memory_rejections: AtomicU64,   // Produce batches refused after the longest wait for memory
     pub hot_text_searches: AtomicU64,          // Search calls
     pub hot_text_search_latency_us_sum: AtomicU64,
     pub hot_text_search_count: AtomicU64,
@@ -361,12 +374,25 @@ impl UnifiedMetrics {
             search_unsearchable_partitions: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
             archives_repaired: AtomicU64::new(0),
+            archive_merge_passes: AtomicU64::new(0),
+            archive_merge_last_pass_runs: AtomicU64::new(0),
             sql_result_cache_hits: AtomicU64::new(0),
             sql_result_cache_misses: AtomicU64::new(0),
             sql_result_cache_bytes: AtomicU64::new(0),
             sql_result_cache_entries: AtomicU64::new(0),
+            search_result_cache_hits: AtomicU64::new(0),
+            search_result_cache_misses: AtomicU64::new(0),
+            search_result_cache_bytes: AtomicU64::new(0),
+            search_result_cache_entries: AtomicU64::new(0),
+            search_remote_reads: AtomicU64::new(0),
+            search_remote_read_bytes: AtomicU64::new(0),
+            search_remote_read_bytes_by_kind: std::sync::Mutex::new(Vec::new()),
+            search_range_cache_bytes: AtomicU64::new(0),
+            search_term_block_cache_bytes: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
+            produce_memory_wait_ms: AtomicU64::new(0),
+            produce_memory_rejections: AtomicU64::new(0),
             hot_text_searches: AtomicU64::new(0),
             hot_text_search_latency_us_sum: AtomicU64::new(0),
             hot_text_search_count: AtomicU64::new(0),
@@ -877,6 +903,12 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_archives_repaired_total Damaged archives rebuilt from the raw tier\n");
         output.push_str("# TYPE chronik_archives_repaired_total counter\n");
         output.push_str(&format!("chronik_archives_repaired_total {}\n", self.archives_repaired.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_archive_merge_passes_total Archive merge passes completed\n");
+        output.push_str("# TYPE chronik_archive_merge_passes_total counter\n");
+        output.push_str(&format!("chronik_archive_merge_passes_total {}\n", self.archive_merge_passes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_archive_merge_last_pass_runs Runs the last merge pass merged, lost to a race, failed or deferred; 0 = it found nothing to merge\n");
+        output.push_str("# TYPE chronik_archive_merge_last_pass_runs gauge\n");
+        output.push_str(&format!("chronik_archive_merge_last_pass_runs {}\n", self.archive_merge_last_pass_runs.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_sql_result_cache_hits_total SQL aggregate partials (per Parquet segment or segment set) served from the result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_hits_total counter\n");
         output.push_str(&format!("chronik_sql_result_cache_hits_total {}\n", self.sql_result_cache_hits.load(Ordering::Relaxed)));
@@ -889,12 +921,50 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_sql_result_cache_entries Entries in the SQL result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_entries gauge\n");
         output.push_str(&format!("chronik_sql_result_cache_entries {}\n", self.sql_result_cache_entries.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_hits_total Search counts and aggregations of an archive (or a set of archives) served from the result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_hits_total counter\n");
+        output.push_str(&format!("chronik_search_result_cache_hits_total {}\n", self.search_result_cache_hits.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_misses_total Search counts and aggregations of an archive (or a set of archives) the result cache did not hold\n");
+        output.push_str("# TYPE chronik_search_result_cache_misses_total counter\n");
+        output.push_str(&format!("chronik_search_result_cache_misses_total {}\n", self.search_result_cache_misses.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_bytes Memory held by the search result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_bytes gauge\n");
+        output.push_str(&format!("chronik_search_result_cache_bytes {}\n", self.search_result_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_result_cache_entries Entries in the search result cache\n");
+        output.push_str("# TYPE chronik_search_result_cache_entries gauge\n");
+        output.push_str(&format!("chronik_search_result_cache_entries {}\n", self.search_result_cache_entries.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_remote_reads_total Ranged reads (GETs) of archives on a remote store, hotcache tails included\n");
+        output.push_str("# TYPE chronik_search_remote_reads_total counter\n");
+        output.push_str(&format!("chronik_search_remote_reads_total {}\n", self.search_remote_reads.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_remote_read_bytes_total Bytes of ranged reads of archives on a remote store\n");
+        output.push_str("# TYPE chronik_search_remote_read_bytes_total counter\n");
+        output.push_str(&format!("chronik_search_remote_read_bytes_total {}\n", self.search_remote_read_bytes.load(Ordering::Relaxed)));
+        let by_kind = self.search_remote_read_bytes_by_kind.lock().map(|v| v.clone()).unwrap_or_default();
+        if !by_kind.is_empty() {
+            output.push_str("# HELP chronik_search_remote_read_file_bytes_total Bytes of ranged archive reads by the kind of file they fell in (Tantivy extension; other = tar headers)\n");
+            output.push_str("# TYPE chronik_search_remote_read_file_bytes_total counter\n");
+            for (kind, n) in by_kind {
+                output.push_str(&format!("chronik_search_remote_read_file_bytes_total{{kind=\"{}\"}} {}\n", kind, n));
+            }
+        }
+        output.push_str("# HELP chronik_search_range_cache_bytes Memory held by the block cache of ranged archive reads\n");
+        output.push_str("# TYPE chronik_search_range_cache_bytes gauge\n");
+        output.push_str(&format!("chronik_search_range_cache_bytes {}\n", self.search_range_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_search_term_block_cache_bytes Memory held by decoded term dictionary blocks\n");
+        output.push_str("# TYPE chronik_search_term_block_cache_bytes gauge\n");
+        output.push_str(&format!("chronik_search_term_block_cache_bytes {}\n", self.search_term_block_cache_bytes.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_produce_search_throttle_ms_total Produce time spent waiting for search headroom (searchable.throttle.enabled)\n");
         output.push_str("# TYPE chronik_produce_search_throttle_ms_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_ms_total {}\n", self.search_throttle_ms.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_produce_search_throttle_timeouts_total Throttled produce batches written after the longest wait, still over the limit\n");
         output.push_str("# TYPE chronik_produce_search_throttle_timeouts_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_timeouts_total {}\n", self.search_throttle_timeouts.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_produce_memory_wait_ms_total Produce time spent waiting for room in the produce-memory budget (buffer_memory)\n");
+        output.push_str("# TYPE chronik_produce_memory_wait_ms_total counter\n");
+        output.push_str(&format!("chronik_produce_memory_wait_ms_total {}\n", self.produce_memory_wait_ms.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_produce_memory_rejections_total Produce batches refused after the longest wait for room in the produce-memory budget\n");
+        output.push_str("# TYPE chronik_produce_memory_rejections_total counter\n");
+        output.push_str(&format!("chronik_produce_memory_rejections_total {}\n", self.produce_memory_rejections.load(Ordering::Relaxed)));
 
         output.push_str("# HELP chronik_hot_text_events_total Hot text index lifecycle events\n");
         output.push_str("# TYPE chronik_hot_text_events_total counter\n");
@@ -1369,6 +1439,12 @@ impl MetricsRecorder {
     pub fn set_archives_damaged(n: u64) {
         global_metrics().archives_damaged.store(n, Ordering::Relaxed);
     }
+    /// A merge pass ended having merged, lost, failed or deferred `runs` runs.
+    pub fn record_archive_merge_pass(runs: u64) {
+        let m = global_metrics();
+        m.archive_merge_last_pass_runs.store(runs, Ordering::Relaxed);
+        m.archive_merge_passes.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn record_archive_repaired() {
         global_metrics().archives_repaired.fetch_add(1, Ordering::Relaxed);
     }
@@ -1382,11 +1458,44 @@ impl MetricsRecorder {
         m.sql_result_cache_entries.store(entries, Ordering::Relaxed);
         m.sql_result_cache_bytes.store(bytes, Ordering::Relaxed);
     }
+    pub fn record_search_result_cache(hit: bool) {
+        let m = global_metrics();
+        match hit {
+            true => m.search_result_cache_hits.fetch_add(1, Ordering::Relaxed),
+            false => m.search_result_cache_misses.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+    pub fn set_search_remote_reads(reads: u64, bytes: u64, cache_bytes: u64) {
+        let m = global_metrics();
+        m.search_remote_reads.store(reads, Ordering::Relaxed);
+        m.search_remote_read_bytes.store(bytes, Ordering::Relaxed);
+        m.search_range_cache_bytes.store(cache_bytes, Ordering::Relaxed);
+    }
+    pub fn set_search_remote_read_bytes_by_kind(by_kind: Vec<(&'static str, u64)>) {
+        if let Ok(mut v) = global_metrics().search_remote_read_bytes_by_kind.lock() {
+            *v = by_kind;
+        }
+    }
+    pub fn set_search_term_block_cache_bytes(bytes: u64) {
+        global_metrics().search_term_block_cache_bytes.store(bytes, Ordering::Relaxed);
+    }
+    pub fn set_search_result_cache_size(entries: u64, bytes: u64) {
+        let m = global_metrics();
+        m.search_result_cache_entries.store(entries, Ordering::Relaxed);
+        m.search_result_cache_bytes.store(bytes, Ordering::Relaxed);
+    }
     pub fn record_search_throttle(waited_ms: u64, timed_out: bool) {
         let m = global_metrics();
         m.search_throttle_ms.fetch_add(waited_ms, Ordering::Relaxed);
         if timed_out {
             m.search_throttle_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn record_produce_memory_wait(waited_ms: u64, refused: bool) {
+        let m = global_metrics();
+        m.produce_memory_wait_ms.fetch_add(waited_ms, Ordering::Relaxed);
+        if refused {
+            m.produce_memory_rejections.fetch_add(1, Ordering::Relaxed);
         }
     }
     pub fn record_hot_text_search(duration: std::time::Duration) {

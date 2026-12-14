@@ -77,6 +77,17 @@ impl SortSpec {
         self.keys.iter().any(|k| k.field == SortField::Score)
     }
 
+    /// Whether the first key sorts descending.
+    pub fn first_desc(&self) -> bool {
+        self.keys[0].desc
+    }
+
+    /// Whether the first key is the record timestamp (which an archive's
+    /// catalogue entry bounds).
+    pub fn first_is_record_time(&self) -> bool {
+        matches!(&self.keys[0].field, SortField::Field(name) if TIMESTAMP_COLUMNS.contains(&name.as_str()))
+    }
+
     /// The order of two hits' `sort` values.
     pub fn compare(&self, a: &[Value], b: &[Value]) -> Ordering {
         for (i, k) in self.keys.iter().enumerate() {
@@ -218,6 +229,12 @@ fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &Sor
 struct SortCollector {
     spec: std::sync::Arc<SortSpec>,
     limit: usize,
+    /// The first key of the worst hit of a page other sources already hold
+    /// (another archive, the hot index): a document whose first key sorts
+    /// strictly after it cannot place.
+    floor: Option<f64>,
+    /// The index's files, where archived segments keep their column bounds.
+    directory: tantivy::directory::ManagedDirectory,
 }
 
 struct SortSegment {
@@ -227,6 +244,13 @@ struct SortSegment {
     /// Per key: its column, and whether it is the record timestamp.
     accessors: Vec<(Accessor, bool)>,
     held: Vec<(Vec<SegValue>, Score, DocId)>,
+    /// Bounds of the first key, when it is numeric ([`KeyBounds`]).
+    bounds: Option<std::sync::Arc<KeyBounds>>,
+    /// The first key of the worst hit of a full page, as of the last trim
+    /// (it only improves, so a stale one is a safe bound).
+    worst: Option<SegValue>,
+    /// See [`SortCollector::floor`].
+    floor: Option<f64>,
 }
 
 impl SortSegment {
@@ -262,7 +286,32 @@ impl SortSegment {
         let mut held = std::mem::take(&mut self.held);
         held.sort_by(|a, b| self.compare(a, b));
         held.truncate(self.limit);
+        if held.len() == self.limit {
+            self.worst = held.last().map(|h| h.0[0]);
+        }
         self.held = held;
+    }
+
+    /// The first-key value a document must reach (tie or beat) to place: the
+    /// better of the worst hit of this segment's full page and the floor
+    /// other sources set. `None` while nothing rules a value out.
+    fn threshold(&mut self) -> Option<f64> {
+        let own = if self.held.len() >= self.limit {
+            if self.worst.is_none() {
+                self.trim();
+            }
+            match self.worst {
+                Some(SegValue::Num(w)) => Some(w),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let desc = self.spec.keys[0].desc;
+        match (own, self.floor) {
+            (Some(a), Some(b)) => Some(if desc { a.max(b) } else { a.min(b) }),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -273,12 +322,88 @@ impl Collector for SortCollector {
     fn for_segment(&self, ord: tantivy::SegmentOrdinal, segment: &SegmentReader) -> tantivy::Result<Self::Child> {
         // Every segment of an index shares its schema; columns are per segment.
         let schema = segment.schema();
-        let accessors = self.spec.keys.iter().map(|k| accessor(segment, schema, k)).collect();
-        Ok(SortSegment { spec: self.spec.clone(), limit: self.limit, ord, accessors, held: Vec::new() })
+        let accessors: Vec<(Accessor, bool)> = self.spec.keys.iter().map(|k| accessor(segment, schema, k)).collect();
+        let bounds = match (&self.spec.keys[0].field, accessors.first()) {
+            (SortField::Field(name), Some((acc, is_timestamp))) => {
+                KeyBounds::of(segment, Some(&self.directory), &column_name(schema, name), acc, *is_timestamp)
+            }
+            _ => None,
+        };
+        Ok(SortSegment {
+            spec: self.spec.clone(),
+            limit: self.limit,
+            ord,
+            accessors,
+            held: Vec::new(),
+            bounds,
+            worst: None,
+            floor: self.floor,
+        })
     }
 
     fn requires_scoring(&self) -> bool {
         self.spec.scores()
+    }
+
+    /// Reads the matches block by block (1,024 documents), the block whose
+    /// first-key bound is best first ([`KeyBounds`]), and stops at the first
+    /// block none of whose documents can reach the threshold: every block
+    /// after it in that order is worse still. In an archive kept newest first
+    /// a descending timestamp sort reads its first blocks, in document order;
+    /// an ascending one starts from the last blocks instead of reading the
+    /// whole segment to reach them. Without bounds (a string or score key),
+    /// every match in document order.
+    fn collect_segment(
+        &self,
+        weight: &dyn tantivy::query::Weight,
+        ord: tantivy::SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Fruit> {
+        use tantivy::DocSet as _;
+        let mut child = self.for_segment(ord, segment)?;
+        let alive = segment.alive_bitset();
+        let scores = self.requires_scoring();
+        let keep = |child: &mut SortSegment, doc: DocId, scorer: &mut Box<dyn tantivy::query::Scorer>| {
+            if !alive.is_some_and(|a| a.is_deleted(doc)) {
+                child.collect(doc, if scores { scorer.score() } else { 0.0 });
+            }
+        };
+        let Some(bounds) = child.bounds.clone() else {
+            let mut scorer = weight.scorer(segment, 1.0)?;
+            let mut doc = scorer.doc();
+            while doc != tantivy::TERMINATED {
+                keep(&mut child, doc, &mut scorer);
+                doc = scorer.advance();
+            }
+            return Ok(child.harvest());
+        };
+        let desc = self.spec.keys[0].desc;
+        // The scorer, and the document it was last positioned at or before:
+        // every match from there up to its current document has been read.
+        let mut cursor: Option<(Box<dyn tantivy::query::Scorer>, DocId)> = None;
+        for &block in bounds.order(desc) {
+            if let Some(t) = child.threshold() {
+                if !bounds.block_can_reach(block, t, desc) {
+                    break;
+                }
+            }
+            let start = block << BOUND_BLOCK_SHIFT;
+            let end = start.saturating_add(1 << BOUND_BLOCK_SHIFT);
+            if cursor.as_ref().is_none_or(|(_, from)| *from > start) {
+                cursor = Some((weight.scorer(segment, 1.0)?, start));
+            }
+            let (scorer, from) = cursor.as_mut().expect("set above");
+            *from = start;
+            let mut doc = scorer.doc();
+            if doc < start {
+                doc = scorer.seek(start);
+            }
+            while doc < end {
+                keep(&mut child, doc, scorer);
+                doc = scorer.advance();
+            }
+        }
+        Ok(child.harvest())
     }
 
     fn merge_fruits(&self, fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
@@ -293,7 +418,15 @@ impl SegmentCollector for SortSegment {
     type Fruit = Vec<(Vec<Value>, Score, DocAddress)>;
 
     fn collect(&mut self, doc: DocId, score: Score) {
-        let values = (0..self.spec.keys.len()).map(|i| self.value(i, doc, score)).collect();
+        #[cfg(test)]
+        tests::COLLECTED.with(|n| n.set(n.get() + 1));
+        let first = self.value(0, doc, score);
+        if let Some(floor) = self.floor {
+            if compare_seg(first, SegValue::Num(floor), self.spec.keys[0].desc) == Ordering::Greater {
+                return;
+            }
+        }
+        let values = std::iter::once(first).chain((1..self.spec.keys.len()).map(|i| self.value(i, doc, score))).collect();
         self.held.push((values, score, doc));
         if self.held.len() >= self.limit.saturating_mul(2).max(64) {
             self.trim();
@@ -327,12 +460,191 @@ impl SegmentCollector for SortSegment {
     }
 }
 
+/// Documents per block of [`KeyBounds`].
+const BOUND_BLOCK_SHIFT: u32 = chronik_storage::column_bounds::BLOCK_SHIFT;
+
+/// For a numeric first sort key in one segment: per block of 1,024
+/// documents, the lowest and highest value in it. Blocks are read best bound
+/// first, and once a page is held (or other sources set a floor) the first
+/// block whose bound cannot reach the worst hit ends the segment. In an
+/// archive kept newest first, a sort on a timestamp stops within the first
+/// blocks instead of reading every match (Q70 of SearchBench read all 8.8M
+/// records matching `error` to keep 100), in either direction.
+///
+/// Made from the per-block extremes the archive carries
+/// (`chronik_storage::column_bounds`), or, for an archive written before them
+/// and the hot index, from one pass over the column.
+struct KeyBounds {
+    /// Per block, its lowest and highest value (`(+inf, -inf)` for a block
+    /// with none: it holds only documents missing the key, which sort last).
+    blocks: Box<[(f64, f64)]>,
+    /// The blocks best first for a descending and an ascending sort, made
+    /// when first needed.
+    desc_order: std::sync::OnceLock<Box<[u32]>>,
+    asc_order: std::sync::OnceLock<Box<[u32]>>,
+}
+
+impl KeyBounds {
+    /// From per-block `(lowest, highest)` values. `floor_seconds`: the key
+    /// compares by the second (`SortSegment::value`), which keeps the order.
+    fn from_blocks(blocks: Vec<(f64, f64)>, floor_seconds: bool) -> Self {
+        let floor = |v: f64| if floor_seconds && v.is_finite() { (v / 1000.0).floor() * 1000.0 } else { v };
+        Self {
+            blocks: blocks.into_iter().map(|(lo, hi)| (floor(lo), floor(hi))).collect(),
+            desc_order: Default::default(),
+            asc_order: Default::default(),
+        }
+    }
+
+    /// The best value any document of `block` can have.
+    #[inline]
+    fn best(&self, block: u32, desc: bool) -> f64 {
+        let (lo, hi) = self.blocks[block as usize];
+        if desc {
+            hi
+        } else {
+            lo
+        }
+    }
+
+    /// Whether a document of `block` can sort before, or tie with,
+    /// `threshold` on the first key. Ties may still win on later keys, so
+    /// only a strictly worse bound rules a block out.
+    #[inline]
+    fn block_can_reach(&self, block: u32, threshold: f64, desc: bool) -> bool {
+        let best = self.best(block, desc);
+        if desc {
+            best.total_cmp(&threshold) != Ordering::Less
+        } else {
+            best.total_cmp(&threshold) != Ordering::Greater
+        }
+    }
+
+    /// The blocks, best bound first; equal bounds in document order.
+    fn order(&self, desc: bool) -> &[u32] {
+        let cell = if desc { &self.desc_order } else { &self.asc_order };
+        cell.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.blocks.len() as u32).collect();
+            order.sort_by(|&a, &b| {
+                let o = self.best(a, desc).total_cmp(&self.best(b, desc));
+                if desc { o.reverse() } else { o }.then(a.cmp(&b))
+            });
+            order.into()
+        })
+    }
+
+    /// The bounds of a segment's key column; `None` when the key is not
+    /// numeric or holds NaN. An archived segment's are made once (an archive
+    /// never changes once written, so its segment id identifies them) and
+    /// dropped with the archive ([`forget_segments`]).
+    fn of(
+        segment: &SegmentReader,
+        directory: Option<&tantivy::directory::ManagedDirectory>,
+        column: &str,
+        acc: &Accessor,
+        is_timestamp: bool,
+    ) -> Option<std::sync::Arc<Self>> {
+        use std::sync::Arc;
+        use tantivy::columnar::DynamicColumn;
+        let dynamic = match acc {
+            Accessor::I64(c) => DynamicColumn::I64(c.clone()),
+            Accessor::U64(c) => DynamicColumn::U64(c.clone()),
+            Accessor::F64(c) => DynamicColumn::F64(c.clone()),
+            Accessor::Date(c) => DynamicColumn::DateTime(c.clone()),
+            Accessor::Bool(c) => DynamicColumn::Bool(c.clone()),
+            Accessor::Score | Accessor::Str(_) | Accessor::Missing => return None,
+        };
+        let floor_seconds = is_timestamp && matches!(acc, Accessor::I64(_));
+        let make = || -> Option<Arc<Self>> {
+            let blocks = (segment.max_doc() as usize).div_ceil(1 << BOUND_BLOCK_SHIFT);
+            let stored = directory
+                .and_then(|d| chronik_storage::segment_files::open(d, segment.segment_id(), chronik_storage::column_bounds::EXTENSION))
+                .and_then(|slice| {
+                    let file = chronik_storage::column_bounds::ColumnBounds::open(slice)?;
+                    if file.max_doc != segment.max_doc() {
+                        return None;
+                    }
+                    file.get(column, dynamic.column_type()).filter(|b| b.len() == blocks)
+                });
+            #[cfg(test)]
+            if stored.is_some() {
+                tests::STORED_BOUNDS.with(|n| n.set(n.get() + 1));
+            }
+            let extremes = stored.or_else(|| chronik_storage::column_bounds::block_extremes(&dynamic, segment.max_doc()))?;
+            Some(Arc::new(Self::from_blocks(extremes, floor_seconds)))
+        };
+        if segment.schema().get_field(ARCHIVE_TIMESTAMP).is_err() {
+            // A hot partition's segments are replaced every commit.
+            return make();
+        }
+        let key = (segment.segment_id(), column.to_string());
+        {
+            let mut guard = bounds_cache().lock().unwrap();
+            let (map, tick) = &mut *guard;
+            *tick += 1;
+            if let Some((bounds, used)) = map.get_mut(&key) {
+                *used = *tick;
+                return bounds.clone();
+            }
+        }
+        let bounds = make();
+        let mut guard = bounds_cache().lock().unwrap();
+        let (map, tick) = &mut *guard;
+        if map.len() >= BOUND_SEGMENTS {
+            // Archives closed while a search still held them never reach
+            // `forget_segments`: the least recently used half goes.
+            let mut uses: Vec<u64> = map.values().map(|(_, used)| *used).collect();
+            let (_, median, _) = uses.select_nth_unstable(map.len() / 2);
+            let median = *median;
+            map.retain(|_, (_, used)| *used > median);
+        }
+        map.insert(key, (bounds.clone(), *tick));
+        bounds
+    }
+}
+
+/// The timestamp column of an archived segment, which marks one.
+const ARCHIVE_TIMESTAMP: &str = "_ts";
+/// Segment and column pairs whose bounds are kept at most (~60 KB each for a
+/// 3.8M-document archive).
+const BOUND_SEGMENTS: usize = 2048;
+
+type BoundsCache =
+    std::sync::Mutex<(std::collections::HashMap<(tantivy::index::SegmentId, String), (Option<std::sync::Arc<KeyBounds>>, u64)>, u64)>;
+
+fn bounds_cache() -> &'static BoundsCache {
+    static CACHE: std::sync::OnceLock<BoundsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Drops the cached sort bounds of these segments (their archive was closed).
+pub(crate) fn forget_segments(ids: &[tantivy::index::SegmentId]) {
+    bounds_cache().lock().unwrap().0.retain(|(id, _), _| !ids.contains(id));
+}
+
 fn json_number(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 9.0e15 {
         Value::from(x as i64)
     } else {
         serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
     }
+}
+
+/// Whether a sorted search of `searcher` reads its matches block by block in
+/// every segment (its first key is a numeric column, which has bounds): it
+/// then seeks to the few blocks that can place and reads only their
+/// postings. A string or score key reads every match.
+pub fn reads_by_block(spec: &SortSpec, searcher: &Searcher) -> bool {
+    if !matches!(spec.keys[0].field, SortField::Field(_)) {
+        return false;
+    }
+    let schema = searcher.schema();
+    searcher.segment_readers().iter().all(|segment| {
+        matches!(
+            accessor(segment, schema, &spec.keys[0]).0,
+            Accessor::I64(_) | Accessor::U64(_) | Accessor::F64(_) | Accessor::Date(_) | Accessor::Bool(_)
+        )
+    })
 }
 
 /// The top `limit` documents of `query` in `spec` order, with each one's sort
@@ -344,10 +656,59 @@ pub fn top_sorted(
     limit: usize,
     stats: Option<&CorpusStats>,
 ) -> tantivy::Result<Vec<(Vec<Value>, Score, DocAddress)>> {
+    top_sorted_within(searcher, query, spec, limit, stats, None)
+}
+
+/// [`top_sorted`] for a source whose hits merge with a page other sources
+/// already hold: `floor` is the first sort key of that page's worst
+/// (`limit`-th) hit, and only documents that tie or beat it are collected.
+pub fn top_sorted_within(
+    searcher: &Searcher,
+    query: &dyn Query,
+    spec: &SortSpec,
+    limit: usize,
+    stats: Option<&CorpusStats>,
+    floor: Option<f64>,
+) -> tantivy::Result<Vec<(Vec<Value>, Score, DocAddress)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    crate::ranking::search_scored(searcher, query, &SortCollector { spec: std::sync::Arc::new(spec.clone()), limit }, stats)
+    let collector = SortCollector {
+        spec: std::sync::Arc::new(spec.clone()),
+        limit,
+        floor: floor.filter(|f| f.is_finite()),
+        directory: searcher.index().directory().clone(),
+    };
+    crate::ranking::search_scored(searcher, query, &collector, stats)
+}
+
+/// The first sort key of the `limit`-th best of `hits` (distinct records),
+/// when it is a number: what another source's document must tie or beat to
+/// place ([`top_sorted_within`]). `None` with fewer hits, or a string key.
+pub fn floor_of(hits: &[crate::api::Hit], spec: &SortSpec, limit: usize) -> Option<f64> {
+    if limit == 0 || hits.len() < limit {
+        return None;
+    }
+    let mut values: Vec<&[Value]> = Vec::with_capacity(hits.len());
+    let mut seen = std::collections::HashSet::with_capacity(hits.len());
+    for h in hits {
+        let record = (&h._index, h._source.get("partition").and_then(Value::as_i64), h._source.get("offset").and_then(Value::as_i64));
+        // A record two sources both returned counts once (hits without a
+        // partition and offset, from a REST index, each count).
+        if record.1.is_some() && record.2.is_some() && !seen.insert(record) {
+            continue;
+        }
+        values.push(h.sort.as_deref()?);
+    }
+    if values.len() < limit {
+        return None;
+    }
+    values.select_nth_unstable_by(limit - 1, |a, b| spec.compare(a, b));
+    match values[limit - 1].first()? {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -466,5 +827,178 @@ mod tests {
                 assert_eq!(vals, &expected, "{sort}");
             }
         }
+    }
+
+    thread_local! {
+        /// Documents this thread's sort collectors read.
+        pub(super) static COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// In a segment kept newest first (as archives are), a sort on a
+    /// timestamp stops once no later block can place, with the same answer as
+    /// sorting every match; other orders read what they must.
+    #[test]
+    fn sorted_collection_stops_where_nothing_later_can_place() {
+        use tantivy::schema::{Schema, FAST, INDEXED, STORED};
+        let mut sb = Schema::builder();
+        let ts = sb.add_date_field("_ts", INDEXED | STORED | FAST);
+        let off = sb.add_i64_field("_offset", INDEXED | STORED | FAST);
+        let json = sb.add_json_field(chronik_storage::json_index::JSON_FIELD, chronik_storage::json_index::json_field_options());
+        let index = tantivy::Index::create_in_ram(sb.build());
+        let mut w: tantivy::IndexWriter = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        // offset, Timestamp (ms), level. Highest offset first; timestamps fall
+        // with the offset, ten records per millisecond, a few stamped late.
+        let n = 40_000i64;
+        let mut rows: Vec<(i64, i64, &str)> = Vec::new();
+        for o in (0..n).rev() {
+            let late = o % 9_973 == 17;
+            let stamp = 1_758_585_600_000 + o / 10 + if late { 200 } else { 0 };
+            let level = ["error", "info", "warn"][(o % 3) as usize];
+            let mut d = tantivy::TantivyDocument::new();
+            d.add_date(ts, tantivy::DateTime::from_timestamp_millis(stamp));
+            d.add_i64(off, o);
+            let mut obj = std::collections::BTreeMap::new();
+            obj.insert("Timestamp".to_string(), tantivy::schema::OwnedValue::I64(stamp));
+            obj.insert("level".to_string(), tantivy::schema::OwnedValue::Str(level.to_string()));
+            d.add_object(json, obj);
+            w.add_document(d).unwrap();
+            rows.push((o, stamp, level));
+        }
+        w.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let mut term = tantivy::Term::from_field_json_path(json, "level", true);
+        term.append_type_and_str("error");
+        let errors = tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
+        let matching: Vec<&(i64, i64, &str)> = rows.iter().filter(|r| r.2 == "error").collect();
+
+        for (sort, limit, max_read) in [
+            (json!([{"Timestamp": "desc"}]), 100, Some(3 * 1024)),
+            (json!([{"Timestamp": "desc"}, "offset"]), 100, Some(3 * 1024)),
+            (json!([{"Timestamp": "desc"}, {"offset": "desc"}]), 1_000, Some(4 * 1024)),
+            (json!([{"Timestamp": "asc"}]), 100, Some(2 * 1024)),
+            (json!([{"offset": "desc"}]), 50, Some(3 * 1024)),
+        ] {
+            let s = spec(sort.clone()).unwrap();
+            COLLECTED.with(|c| c.set(0));
+            let got = top_sorted(&searcher, &errors, &s, limit, None).unwrap();
+            let read = COLLECTED.with(|c| c.get());
+            let value = |r: &(i64, i64, &str), field: &SortField| -> Value {
+                match field {
+                    SortField::Field(f) if f == "offset" => json!(r.0),
+                    SortField::Field(f) if f == "Timestamp" => json!(r.1),
+                    _ => unreachable!(),
+                }
+            };
+            let mut want: Vec<Vec<Value>> = matching.iter().map(|r| s.keys.iter().map(|k| value(r, &k.field)).collect()).collect();
+            want.sort_by(|a, b| s.compare(a, b));
+            want.truncate(limit);
+            let got_values: Vec<Vec<Value>> = got.iter().map(|g| g.0.clone()).collect();
+            assert_eq!(got_values, want, "{sort}");
+            match max_read {
+                Some(max) => assert!(read <= max, "{sort}: read {read} of {} matches", matching.len()),
+                None => assert_eq!(read, matching.len(), "{sort}"),
+            }
+
+            // A floor from other sources (the page's worst first key): the same
+            // page where it is the true one, with no more read; nothing when no
+            // document can reach it.
+            let Some(Value::Number(n)) = want.last().and_then(|w| w.first()) else { continue };
+            let true_floor = n.as_f64().unwrap();
+            COLLECTED.with(|c| c.set(0));
+            let floored = top_sorted_within(&searcher, &errors, &s, limit, None, Some(true_floor)).unwrap();
+            assert_eq!(floored.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), want, "{sort} floored");
+            assert!(COLLECTED.with(|c| c.get()) <= read, "{sort}: a floor read more");
+            let beyond = if s.keys[0].desc { true_floor + 1e12 } else { true_floor - 1e12 };
+            COLLECTED.with(|c| c.set(0));
+            assert!(top_sorted_within(&searcher, &errors, &s, limit, None, Some(beyond)).unwrap().is_empty(), "{sort}");
+            assert_eq!(COLLECTED.with(|c| c.get()), 0, "{sort}: read past a floor nothing reaches");
+        }
+    }
+
+    /// The floor a page sets for other sources: its `limit`-th distinct
+    /// record's first key, a number; none for a short page or a string key.
+    #[test]
+    fn floor_of_a_page_is_its_limit_th_distinct_record() {
+        let hit = |index: &str, partition: i64, offset: i64, v: Value| crate::api::Hit {
+            _index: index.into(),
+            _id: format!("{partition}-{offset}"),
+            _score: None,
+            _source: json!({"partition": partition, "offset": offset}),
+            highlight: None,
+            sort: Some(vec![v]),
+        };
+        let desc = spec(json!([{"Timestamp": "desc"}])).unwrap();
+        let asc = spec(json!([{"Timestamp": "asc"}])).unwrap();
+        let page = vec![hit("t", 0, 1, json!(30)), hit("t", 0, 2, json!(10)), hit("t", 1, 1, json!(20)), hit("t", 0, 1, json!(30))];
+        // The repeated record counts once: three distinct.
+        assert_eq!(floor_of(&page, &desc, 3), Some(10.0));
+        assert_eq!(floor_of(&page, &desc, 2), Some(20.0));
+        assert_eq!(floor_of(&page, &asc, 2), Some(20.0));
+        assert_eq!(floor_of(&page, &desc, 4), None);
+        let names = vec![hit("t", 0, 1, json!("b")), hit("t", 0, 2, json!("a"))];
+        assert_eq!(floor_of(&names, &asc, 2), None);
+    }
+
+    thread_local! {
+        /// Segments this thread bounded from the bounds their archive carries.
+        pub(super) static STORED_BOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Archives carry their column bounds: a sorted search over them reads
+    /// those (no pass over the column) and stops as early, with the same
+    /// answer as sorting every match.
+    #[test]
+    fn archives_bound_sorts_from_the_bounds_they_carry() {
+        let per = 20_000i64;
+        // Newest first within each archive (the writer keeps the highest
+        // offset first); Timestamp falls with the offset, ten per millisecond.
+        let stamp = |o: i64| 1_758_585_600_000 + o / 10;
+        let (_dir, readers) = crate::test_archives::archives(2, per, |o| {
+            let level = ["error", "info", "warn"][(o % 3) as usize];
+            serde_json::json!({"Timestamp": stamp(o), "level": level})
+        });
+        for (s, reader) in readers.iter().enumerate() {
+            let searcher = reader.searcher();
+            let json = searcher.schema().get_field(chronik_storage::json_index::JSON_FIELD).unwrap();
+            let mut term = tantivy::Term::from_field_json_path(json, "level", true);
+            term.append_type_and_str("error");
+            let errors = tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
+            let base = s as i64 * per;
+            let matching: Vec<i64> = (base..base + per).filter(|o| o % 3 == 0).collect();
+            for (sort, desc) in [(json!([{"Timestamp": "desc"}]), true), (json!([{"timestamp": "desc"}, "offset"]), true)] {
+                let s = spec(sort.clone()).unwrap();
+                STORED_BOUNDS.with(|n| n.set(0));
+                COLLECTED.with(|n| n.set(0));
+                let got = top_sorted(&searcher, &errors, &s, 100, None).unwrap();
+                assert_eq!(STORED_BOUNDS.with(|n| n.get()), searcher.segment_readers().len(), "{sort}");
+                let read = COLLECTED.with(|n| n.get());
+                assert!(read <= 3 * 1024, "{sort}: read {read}");
+                // The newest 100 errors, by the sort's own first key.
+                let first: Vec<i64> = got.iter().map(|g| g.0[0].as_i64().unwrap()).collect();
+                let mut want: Vec<i64> = matching
+                    .iter()
+                    .map(|&o| if sort[0].get("Timestamp").is_some() { stamp(o) } else { (1_700_000_000_000 + o) / 1000 * 1000 })
+                    .collect();
+                want.sort_unstable_by(|a, b| if desc { b.cmp(a) } else { a.cmp(b) });
+                want.truncate(100);
+                assert_eq!(first, want, "{sort}");
+            }
+        }
+    }
+
+    /// A number key is read block by block (the warm-up leaves its match lists
+    /// alone); a string key reads every match.
+    #[test]
+    fn number_keys_read_by_block() {
+        let (_dir, readers) = crate::test_archives::archives(1, 2_000, |o| {
+            let level = ["a", "b"][(o % 2) as usize];
+            json!({"ms": o, "level": level})
+        });
+        let searcher = readers[0].searcher();
+        assert!(reads_by_block(&spec(json!([{"ms": "desc"}])).unwrap(), &searcher));
+        assert!(reads_by_block(&spec(json!(["timestamp"])).unwrap(), &searcher));
+        assert!(!reads_by_block(&spec(json!(["level.keyword"])).unwrap(), &searcher));
+        assert!(!reads_by_block(&spec(json!([{"_score": "asc"}])).unwrap(), &searcher));
     }
 }

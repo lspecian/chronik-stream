@@ -26,11 +26,8 @@ use chronik_common::{Error, Result};
 // CRITICAL: Kafka uses CRC-32C (Castagnoli), not CRC-32 (IEEE)!
 // Using wrong CRC causes kafka-python CRC validation failures
 use crc32c::crc32c as calculate_crc32c;
-use flate2::read::{GzDecoder, ZlibDecoder};
-use flate2::write::{GzEncoder, ZlibEncoder};
-use flate2::Compression;
 use serde::{Deserialize, Serialize};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 
 /// Magic byte for RecordBatch format v2 (KIP-98)
 const MAGIC_V2: i8 = 2;
@@ -979,62 +976,18 @@ fn calculate_crc32(data: &[u8]) -> u32 {
     calculate_crc32c(data)
 }
 
-/// Decompress record data if needed.
+/// Decompress record data (the codec shared with `kafka_records`).
 fn decompress_records(data: &[u8], compression: CompressionType) -> Result<Vec<u8>> {
-    match compression {
-        CompressionType::None => Ok(data.to_vec()),
-        CompressionType::Gzip => {
-            let mut decoder = GzDecoder::new(data);
-            let mut decompressed = Vec::new();
-            decoder
-                .read_to_end(&mut decompressed)
-                .map_err(|e| Error::Internal(format!("Gzip decompression failed: {}", e)))?;
-            Ok(decompressed)
-        }
-        CompressionType::Zstd => {
-            // Using Zlib as fallback (Kafka sometimes uses Zlib for Zstd codec)
-            let mut decoder = ZlibDecoder::new(data);
-            let mut decompressed = Vec::new();
-            decoder
-                .read_to_end(&mut decompressed)
-                .map_err(|e| Error::Internal(format!("Zlib decompression failed: {}", e)))?;
-            Ok(decompressed)
-        }
-        _ => Err(Error::Internal(format!(
-            "Unsupported compression: {:?}",
-            compression
-        ))),
-    }
+    crate::kafka_records::decompress_payload(wire_codec(compression), data.to_vec(), false)
 }
 
-/// Compress record data if needed.
+/// Compress record data as Kafka clients read it.
 fn compress_records(data: &[u8], compression: CompressionType) -> Result<Vec<u8>> {
-    match compression {
-        CompressionType::None => Ok(data.to_vec()),
-        CompressionType::Gzip => {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder
-                .write_all(data)
-                .map_err(|e| Error::Internal(format!("Gzip compression failed: {}", e)))?;
-            encoder
-                .finish()
-                .map_err(|e| Error::Internal(format!("Gzip finish failed: {}", e)))
-        }
-        CompressionType::Zstd => {
-            // Using Zlib as fallback
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder
-                .write_all(data)
-                .map_err(|e| Error::Internal(format!("Zlib compression failed: {}", e)))?;
-            encoder
-                .finish()
-                .map_err(|e| Error::Internal(format!("Zlib finish failed: {}", e)))
-        }
-        _ => Err(Error::Internal(format!(
-            "Unsupported compression: {:?}",
-            compression
-        ))),
-    }
+    crate::kafka_records::compress_payload(wire_codec(compression), data.to_vec())
+}
+
+fn wire_codec(compression: CompressionType) -> crate::kafka_records::CompressionType {
+    crate::kafka_records::CompressionType::from_id(compression as u8)
 }
 
 /// Parse individual records from uncompressed record data.

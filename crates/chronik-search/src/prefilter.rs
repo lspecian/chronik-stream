@@ -60,7 +60,8 @@ impl Requirement {
 
     fn of_dsl(dsl: &QueryDsl) -> Self {
         match dsl {
-            QueryDsl::Match(_) | QueryDsl::Term(_) => Self::of_leaf(dsl),
+            // A phrase needs every one of its terms: "any" is weaker, still sound.
+            QueryDsl::Match(_) | QueryDsl::Term(_) | QueryDsl::MatchPhrase(_) => Self::of_leaf(dsl),
             QueryDsl::Bool(b) => {
                 let required: Vec<Requirement> =
                     b.must.iter().chain(b.filter.iter()).map(Self::of_dsl).collect();

@@ -1014,10 +1014,9 @@ impl MemoryBuilder {
         //   protocol conflicts with fresh-namespace-per-session and surfaces as
         //   `OutOfOrderSequenceNumber` against Chronik. SDK-level idempotency is
         //   handled by Kafka record key + the LRU cache.
-        // - `compression.type=none`: rdkafka's LZ4 batches currently fail to
-        //   decompress on Chronik with `LZ4 decompression failed: the offset to
-        //   copy is not contained in the decompressed buffer`. Until that round-
-        //   trip works, leave compression off. (Chronik issue, to be filed.)
+        // - `compression.type=none`: memory records are small; brokers up to
+        //   v2.22.2 also refused LZ4 batches (read as the block format, not
+        //   Kafka's frames), so stay uncompressed while older brokers exist.
         // - `acks=all` is sufficient for the durability guarantee.
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", &brokers)

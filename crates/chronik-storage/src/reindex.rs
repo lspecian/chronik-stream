@@ -69,7 +69,8 @@ pub struct Progress {
 /// Whether an archive is written as current versions write it: its JSON
 /// field has columns (ranges and aggregations need them), and it keeps its
 /// records newest first (`tantivy_segment::archive_settings`; ranked searches
-/// stop reading ties early, and merges keep the order).
+/// stop reading ties early, and merges keep the order), and its stored
+/// documents are zstd blocks holding each record once.
 pub fn is_current(index: &tantivy::Index) -> bool {
     let schema = index.schema();
     let json_columns = schema
@@ -83,7 +84,7 @@ pub fn is_current(index: &tantivy::Index) -> bool {
 pub async fn rebuild(indexer: &WalIndexer, entry: &SegmentMetadata, force: bool, grace: Duration) -> Result<Outcome> {
     let store = indexer.object_store();
     if !force {
-        let scratch = tempfile::tempdir().map_err(|e| Error::Internal(format!("reindex temp dir: {e}")))?;
+        let scratch = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("reindex temp dir: {e}")))?;
         let reader = crate::archive_merge::open_source(&store, &entry.object_store_path, scratch.path()).await?;
         if is_current(reader.index()) {
             return Ok(Outcome::Current);

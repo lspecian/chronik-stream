@@ -160,6 +160,11 @@ impl IntegratedKafkaServerBuilder {
             .context("Failed to create segments directory")?;
         debug!("Created segments directory: {}", segments_dir.display());
 
+        // Archive builds, merges and unpacks write their temporary files on
+        // the data disk, not the system /tmp (see chronik_storage::scratch).
+        chronik_storage::scratch::init(chronik_storage::scratch::dir_for(&data_dir))
+            .context("Failed to prepare the scratch directory")?;
+
         self.data_dir = Some(data_dir);
         self.segments_dir = Some(segments_dir);
 
@@ -781,6 +786,10 @@ impl IntegratedKafkaServerBuilder {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(HotTextConfig::default().busy_docs_per_tick),
+            merge_max_docs: std::env::var("CHRONIK_HOT_TEXT_MERGE_MAX_DOCS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(HotTextConfig::default().merge_max_docs),
             commit_interval_ms,
             ..HotTextConfig::default()
         }));
@@ -1123,6 +1132,7 @@ impl IntegratedKafkaServerBuilder {
                     continue;
                 }
                 let doc_count = docs.len();
+                hot_idx.set_value_text_indexed(&topic_meta.name, topic_meta.config.is_value_text_indexed());
                 if let Err(e) = hot_idx
                     .add_batch(&topic_meta.name, partition, &docs)
                     .await
@@ -1712,7 +1722,9 @@ impl IntegratedKafkaServerBuilder {
 
         // Merge runs of small archives into larger ones, in the background
         // (CHRONIK_ARCHIVE_MERGE=false turns it off).
-        chronik_storage::archive_merge::spawn(wal_indexer.object_store(), wal_indexer.segment_index().clone());
+        chronik_storage::archive_merge::spawn(wal_indexer.object_store(), wal_indexer.segment_index().clone(), |pass| {
+            chronik_monitoring::MetricsRecorder::record_archive_merge_pass(pass.runs() as u64)
+        });
         // Rebuild archives found damaged (checksums), and scrub the local ones.
         chronik_storage::archive_health::spawn(wal_indexer.clone());
 

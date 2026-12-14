@@ -318,6 +318,11 @@ impl ObjectStoreTrait for AdoptingStore {
         self.node.put_with_options(key, data, options).await
     }
 
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> ObjectStoreResult<()> {
+        let _guard = self.lock_if_legacy(key).await;
+        self.node.put_file(key, path).await
+    }
+
     async fn get_with_options(&self, key: &str, options: GetOptions) -> ObjectStoreResult<Bytes> {
         let r = self.node.get_with_options(key, options.clone()).await;
         if not_found(&r) && self.shared_counts(key) {
@@ -330,6 +335,14 @@ impl ObjectStoreTrait for AdoptingStore {
         let r = self.node.get_range(key, offset, length).await;
         if not_found(&r) && self.shared_counts(key) {
             return self.shared.get_range(key, offset, length).await;
+        }
+        r
+    }
+
+    async fn get_suffix(&self, key: &str, length: u64) -> ObjectStoreResult<(Bytes, u64)> {
+        let r = self.node.get_suffix(key, length).await;
+        if not_found(&r) && self.shared_counts(key) {
+            return self.shared.get_suffix(key, length).await;
         }
         r
     }

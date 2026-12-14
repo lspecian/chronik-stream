@@ -22,6 +22,8 @@ fastrand = "2.0"
 
 # Search
 tantivy = { workspace = true }
+# The stemmer Tantivy uses (same version), behind a cache (text_analysis).
+frostem = "1.20260821.8"
 
 # Serialization
 serde = { workspace = true }
@@ -36,10 +38,11 @@ flate2 = { workspace = true }
 zstd = "0.13"
 tar = "0.4"
 snap = { workspace = true }
-lz4_flex = { workspace = true }
 
 # Checksum
 crc32fast = { workspace = true }
+# Substring search over pattern term lists (pattern_terms.rs)
+memchr = "2"
 libc = "0.2"
 crc32c = "0.6"  # For Kafka CRC-32C (Castagnoli)
 hex = "0.4"  # For debug hex dumps
