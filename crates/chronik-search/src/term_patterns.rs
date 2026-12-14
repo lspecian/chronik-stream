@@ -657,7 +657,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
         let files = remote_archive::open(store, "a.tar", Arc::new(RangeCache::new(1 << 30))).await.unwrap().expect("a hotcache");
-        let local = chronik_storage::TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = chronik_storage::TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
         tokio::task::spawn_blocking(move || {
             // The same archive: its segment ids are the same, so the local
             // reader is queried before the remote one opens (a node reads an

@@ -25,12 +25,6 @@ use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
 };
 
-/// First two bytes of a gzip stream: an archive that starts with them is a
-/// `.tar.gz` written before plain tars.
-pub fn is_gzip(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
-}
-
 /// The files of a tar, as slices of its bytes.
 #[derive(Clone)]
 pub struct TarDirectory {

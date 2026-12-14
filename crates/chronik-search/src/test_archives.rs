@@ -15,7 +15,7 @@ pub(crate) fn archives(
     let readers = tars
         .iter()
         .map(|tar| {
-            let reader = TantivySegmentReader::open_tar_file(tar).unwrap().unwrap();
+            let reader = TantivySegmentReader::open_tar_file(tar).unwrap();
             reader.verify().unwrap();
             reader
         })
@@ -41,7 +41,7 @@ pub(crate) fn archives_stamped(
     value: impl Fn(i64) -> serde_json::Value,
 ) -> (tempfile::TempDir, Vec<TantivySegmentReader>) {
     let (dir, tars) = archive_files_stamped(segments, per, stamp, true, value);
-    let readers = tars.iter().map(|tar| TantivySegmentReader::open_tar_file(tar).unwrap().unwrap()).collect();
+    let readers = tars.iter().map(|tar| TantivySegmentReader::open_tar_file(tar).unwrap()).collect();
     (dir, readers)
 }
 

@@ -84,8 +84,7 @@ pub fn is_current(index: &tantivy::Index) -> bool {
 pub async fn rebuild(indexer: &WalIndexer, entry: &SegmentMetadata, force: bool, grace: Duration) -> Result<Outcome> {
     let store = indexer.object_store();
     if !force {
-        let scratch = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("reindex temp dir: {e}")))?;
-        let reader = crate::archive_merge::open_source(&store, &entry.object_store_path, scratch.path()).await?;
+        let reader = crate::archive_merge::open_source(&store, &entry.object_store_path).await?;
         if is_current(reader.index()) {
             return Ok(Outcome::Current);
         }

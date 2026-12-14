@@ -1,4 +1,4 @@
-//! Th cluster catalog as a deterministic state machine.
+//! The cluster catalog as a deterministic state machine.
 //!
 //! Every change to cluster shape — topics, partition assignments, leader
 //! epochs, ISR, brokers, ACLs, SCRAM credentials — is a [`CatalogCommand`].

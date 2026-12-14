@@ -48,10 +48,10 @@ pub struct SegmentMetadata {
     /// Maximum timestamp in this segment
     pub max_timestamp: i64,
 
-    /// Object store path (e.g., "tantivy_indexes/topic/partition-0/segment-0-1000.tar.gz")
+    /// Object store path (e.g., "tantivy_indexes/topic/partition-0/segment-0-1000.tar")
     pub object_store_path: String,
 
-    /// Size in bytes (tar.gz file size)
+    /// Size in bytes (archive file size)
     pub size_bytes: u64,
 
     /// Creation timestamp (when segment was indexed)
@@ -1201,7 +1201,7 @@ mod tests {
             record_count: (max_offset - min_offset + 1) as usize,
             min_timestamp: min_offset * 1000,
             max_timestamp: max_offset * 1000,
-            object_store_path: format!("segments/{}/{}/segment-{}-{}.tar.gz", topic, partition, min_offset, max_offset),
+            object_store_path: format!("segments/{}/{}/segment-{}-{}.tar", topic, partition, min_offset, max_offset),
             size_bytes: 1024 * 1024,
             created_at: chrono::Utc::now().timestamp(),
             compression: "snappy".to_string(),

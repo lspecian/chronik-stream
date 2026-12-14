@@ -352,7 +352,7 @@ mod tests {
         };
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
-        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
 
         let cases = [
             (json!({"fuzzy":{"Body":{"value":"w00123456","fuzziness":2}}}), 0),
@@ -458,7 +458,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::from(ObjectStoreFactory::create(config).await.unwrap());
         store.put("a.tar", bytes::Bytes::from(std::fs::read(&tars[0]).unwrap())).await.unwrap();
         let query = json!({"fuzzy":{"Body":{"value":"omegaauditoraaaaaaabb","fuzziness":2}}});
-        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap().unwrap();
+        let local = TantivySegmentReader::open_tar_file(&tars[0]).unwrap();
         let dsl: crate::api::QueryDsl = serde_json::from_value(query.clone()).unwrap();
         let q = crate::handlers::build_tantivy_query(&dsl, &local.index().schema(), Some(local.index())).unwrap();
         let want = local.searcher().search(&*q, &tantivy::collector::Count).unwrap();

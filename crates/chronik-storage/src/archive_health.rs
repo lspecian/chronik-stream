@@ -122,7 +122,7 @@ pub async fn scrub_pass(indexer: &WalIndexer) -> (usize, usize) {
         }
         let key = entry.object_store_path.clone();
         let verdict = tokio::task::spawn_blocking(move || -> chronik_common::Result<()> {
-            let reader = TantivySegmentReader::open_archive_file(&path)?;
+            let reader = TantivySegmentReader::open_tar_file(&path)?;
             reader.verify()
         })
         .await;
