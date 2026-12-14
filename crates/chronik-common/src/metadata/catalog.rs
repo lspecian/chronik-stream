@@ -33,19 +33,9 @@ use super::traits::{
 /// a node moving across it starts from a fresh catalog directory.
 pub const CATALOG_FORMAT_VERSION: u8 = 2;
 
-/// Encoding version of snapshots. 2 added capabilities, features and
-/// consumer-group offsets; 1 is still read.
-pub const CATALOG_SNAPSHOT_VERSION: u8 = 2;
-
-/// Consumer-group offsets live in the catalog (replicated), and groups are
-/// coordinated by the catalog leader. Enabled once every voter has merged its
-/// pre-catalog offsets under [`FEATURE_GROUP_OFFSETS_MIRROR`].
-pub const FEATURE_GROUP_OFFSETS: &str = "group-offsets";
-
-/// Every voter declared [`FEATURE_GROUP_OFFSETS`]: offset commands are accepted
-/// (commits are written to the catalog as well as on each node, and nodes merge
-/// their own offsets in) but offsets are still read on each node.
-pub const FEATURE_GROUP_OFFSETS_MIRROR: &str = "group-offsets-mirror";
+/// Encoding version of snapshots; it moves whenever the state's fields do.
+/// Only this version is read.
+pub const CATALOG_SNAPSHOT_VERSION: u8 = 3;
 
 /// A committed consumer-group offset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,15 +126,9 @@ pub enum CatalogCommand {
     /// later snapshot) knows how to reach a node added at runtime.
     SetNodeAddress { node_id: u64, raft_addr: String },
     RemoveNodeAddress { node_id: u64 },
-    /// The features a node's binary supports (sent by each node once caught
-    /// up). A feature is enabled only when every voter declares it.
-    DeclareCapabilities { node_id: u64, capabilities: Vec<String> },
-    EnableFeature { feature: String },
-    /// Committed offsets of one group (one OffsetCommit). With
-    /// `only_if_newer`, an entry replaces an existing one only if its commit
-    /// time is later (merging nodes' pre-catalog offsets), and offsets for
-    /// unknown topics are skipped instead of refused.
-    CommitOffsets { group_id: String, offsets: Vec<OffsetCommitEntry>, only_if_newer: bool },
+    /// Committed offsets of one group (one OffsetCommit). An offset for an
+    /// unknown topic or partition is refused.
+    CommitOffsets { group_id: String, offsets: Vec<OffsetCommitEntry> },
     /// Remove a group's offsets: these partitions, or all of them.
     DeleteOffsets { group_id: String, partitions: Option<Vec<(String, u32)>> },
 }
@@ -237,7 +221,6 @@ pub enum CatalogChange {
     NodeAddressChanged(u64),
     AclsChanged,
     ScramChanged,
-    FeaturesChanged,
     /// The whole catalog was replaced (a snapshot was installed): re-read everything.
     Reset,
 }
@@ -256,10 +239,7 @@ pub struct CatalogState {
     placement_cursor: u64,
     /// Index of the last applied command.
     applied_index: u64,
-    /// Snapshot 2: what each node's binary supports, the features enabled,
-    /// and committed consumer-group offsets keyed (group, topic, partition).
-    capabilities: BTreeMap<u64, BTreeSet<String>>,
-    features: BTreeSet<String>,
+    /// Committed consumer-group offsets keyed (group, topic, partition).
     offsets: BTreeMap<(String, String, u32), GroupOffset>,
 }
 
@@ -313,22 +293,6 @@ impl CatalogState {
 
     pub fn applied_index(&self) -> u64 {
         self.applied_index
-    }
-
-    pub fn has_feature(&self, feature: &str) -> bool {
-        self.features.contains(feature)
-    }
-
-    /// Whether these nodes have all declared `capability`.
-    pub fn all_declare(&self, nodes: &[u64], capability: &str) -> bool {
-        !nodes.is_empty()
-            && nodes
-                .iter()
-                .all(|n| self.capabilities.get(n).map(|c| c.contains(capability)).unwrap_or(false))
-    }
-
-    pub fn declared(&self, node: u64, capability: &str) -> bool {
-        self.capabilities.get(&node).map(|c| c.contains(capability)).unwrap_or(false)
     }
 
     pub fn group_offset(&self, group: &str, topic: &str, partition: u32) -> Option<&GroupOffset> {
@@ -497,30 +461,8 @@ impl CatalogState {
                 }
                 CatalogResult::Ok
             }
-            CatalogCommand::DeclareCapabilities { node_id, capabilities } => {
-                let declared: BTreeSet<String> = capabilities.into_iter().collect();
-                if self.capabilities.get(&node_id) != Some(&declared) {
-                    self.capabilities.insert(node_id, declared);
-                    changes.push(CatalogChange::FeaturesChanged);
-                }
-                CatalogResult::Ok
-            }
-            CatalogCommand::EnableFeature { feature } => {
-                if self.features.insert(feature) {
-                    changes.push(CatalogChange::FeaturesChanged);
-                }
-                CatalogResult::Ok
-            }
-            CatalogCommand::CommitOffsets { group_id, offsets, only_if_newer } => {
-                if !self.features.contains(FEATURE_GROUP_OFFSETS) && !self.features.contains(FEATURE_GROUP_OFFSETS_MIRROR) {
-                    CatalogResult::Err(CatalogError::InvalidConfig(format!(
-                        "neither {FEATURE_GROUP_OFFSETS_MIRROR} nor {FEATURE_GROUP_OFFSETS} is enabled"
-                    )))
-                } else {
-                    CatalogResult::Items(
-                        offsets.into_iter().map(|e| self.commit_offset(&group_id, e, only_if_newer)).collect(),
-                    )
-                }
+            CatalogCommand::CommitOffsets { group_id, offsets } => {
+                CatalogResult::Items(offsets.into_iter().map(|e| self.commit_offset(&group_id, e)).collect())
             }
             CatalogCommand::DeleteOffsets { group_id, partitions } => {
                 match partitions {
@@ -613,24 +555,16 @@ impl CatalogState {
         CatalogResult::Ok
     }
 
-    fn commit_offset(&mut self, group_id: &str, e: OffsetCommitEntry, only_if_newer: bool) -> Result<(), CatalogError> {
+    fn commit_offset(&mut self, group_id: &str, e: OffsetCommitEntry) -> Result<(), CatalogError> {
         let known = self
             .topics
             .get(&e.topic)
             .map(|t| e.partition < t.config.partition_count)
             .unwrap_or(false);
         if !known {
-            // A merge of pre-catalog offsets skips topics deleted since.
-            return if only_if_newer { Ok(()) } else { Err(CatalogError::UnknownPartition) };
+            return Err(CatalogError::UnknownPartition);
         }
         let key = (group_id.to_string(), e.topic, e.partition);
-        if only_if_newer {
-            if let Some(existing) = self.offsets.get(&key) {
-                if existing.commit_timestamp_ms >= e.commit_timestamp_ms {
-                    return Ok(());
-                }
-            }
-        }
         self.offsets.insert(
             key,
             GroupOffset { offset: e.offset, metadata: e.metadata, commit_timestamp_ms: e.commit_timestamp_ms },
@@ -948,41 +882,25 @@ mod tests {
         OffsetCommitEntry { topic: topic.into(), partition, offset, metadata: None, commit_timestamp_ms: ts }
     }
 
-    fn commit(group: &str, offsets: Vec<OffsetCommitEntry>, only_if_newer: bool) -> CatalogCommand {
-        CatalogCommand::CommitOffsets { group_id: group.into(), offsets, only_if_newer }
+    fn commit(group: &str, offsets: Vec<OffsetCommitEntry>) -> CatalogCommand {
+        CatalogCommand::CommitOffsets { group_id: group.into(), offsets }
     }
 
-    /// Offsets are refused until a feature is enabled, then replicated state:
-    /// unknown partitions refused, a merge keeps the newer commit, deleting the
-    /// topic or the group removes them.
+    /// Offsets are replicated state: unknown partitions refused, a later
+    /// commit replaces an earlier one, deleting the topic or the group
+    /// removes them.
     #[test]
-    fn group_offsets_follow_the_feature_and_the_topics() {
+    fn group_offsets_follow_the_topics() {
         let (mut s, mut i) = with_brokers(3);
         run(&mut s, &mut i, create("t", 2, 3));
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100)], false));
-        assert!(matches!(r, CatalogResult::Err(CatalogError::InvalidConfig(_))), "before the feature: {r:?}");
-        assert_eq!(s.group_offset("g", "t", 0), None);
+        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 4, 90)]));
+        assert_eq!(r, CatalogResult::Items(vec![Ok(())]));
 
-        run(&mut s, &mut i, CatalogCommand::DeclareCapabilities { node_id: 1, capabilities: vec![FEATURE_GROUP_OFFSETS.into()] });
-        assert!(!s.all_declare(&[1, 2], FEATURE_GROUP_OFFSETS));
-        run(&mut s, &mut i, CatalogCommand::DeclareCapabilities { node_id: 2, capabilities: vec![FEATURE_GROUP_OFFSETS.into()] });
-        assert!(s.all_declare(&[1, 2], FEATURE_GROUP_OFFSETS));
-        run(&mut s, &mut i, CatalogCommand::EnableFeature { feature: FEATURE_GROUP_OFFSETS_MIRROR.into() });
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 4, 90)], false));
-        assert_eq!(r, CatalogResult::Items(vec![Ok(())]), "mirrored commits are accepted");
-        run(&mut s, &mut i, CatalogCommand::EnableFeature { feature: FEATURE_GROUP_OFFSETS.into() });
-        assert!(s.has_feature(FEATURE_GROUP_OFFSETS));
-
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100), offset("t", 9, 1, 100), offset("nope", 0, 1, 100)], false));
+        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 5, 100), offset("t", 9, 1, 100), offset("nope", 0, 1, 100)]));
         assert_eq!(r, CatalogResult::Items(vec![Ok(()), Err(CatalogError::UnknownPartition), Err(CatalogError::UnknownPartition)]));
         assert_eq!(s.group_offset("g", "t", 0).map(|o| o.offset), Some(5));
-
-        // A merge (pre-catalog offsets) keeps the newer commit and skips unknown topics.
-        let r = run(&mut s, &mut i, commit("g", vec![offset("t", 0, 3, 50), offset("t", 1, 7, 50), offset("nope", 0, 1, 50)], true));
-        assert_eq!(r, CatalogResult::Items(vec![Ok(()), Ok(()), Ok(())]));
-        assert_eq!(s.group_offset("g", "t", 0).map(|o| o.offset), Some(5), "older merge entry replaced a newer commit");
-        assert_eq!(s.group_offset("g", "t", 1).map(|o| o.offset), Some(7));
-        run(&mut s, &mut i, commit("other", vec![offset("t", 0, 1, 10)], false));
+        run(&mut s, &mut i, commit("g", vec![offset("t", 1, 7, 110)]));
+        run(&mut s, &mut i, commit("other", vec![offset("t", 0, 1, 10)]));
         assert_eq!(s.group_offsets("g").len(), 2);
         assert_eq!(s.offset_groups(), BTreeSet::from(["g".to_string(), "other".to_string()]));
 

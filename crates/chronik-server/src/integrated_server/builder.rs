@@ -325,7 +325,6 @@ impl IntegratedKafkaServerBuilder {
             catalog,
             wal_metadata_store,
         ));
-        catalog_store.spawn_group_offsets_rollout();
         self.catalog_store = Some(catalog_store.clone());
         self.metadata_store = Some(catalog_store);
         Ok(())
@@ -459,7 +458,6 @@ impl IntegratedKafkaServerBuilder {
                         CatalogChange::Reset => state.topics().filter_map(|t| topic_event(&t.name)).collect(),
                         CatalogChange::AclsChanged
                         | CatalogChange::ScramChanged
-                        | CatalogChange::FeaturesChanged
                         | CatalogChange::NodeAddressChanged(_) => Vec::new(),
                     }
                 };

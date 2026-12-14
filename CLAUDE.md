@@ -398,7 +398,7 @@ After successful persistence, old WAL segments are truncated.
 ### Consumer Group Coordination
 - `GroupManager` tracks groups and members
 - In a cluster the catalog Raft leader coordinates every group: `FindCoordinator` names it, other brokers answer group/offset/transactional-coordinator requests with `NOT_COORDINATOR` (16), and group state moves with catalog leadership (`CatalogCoordination` in `catalog_metadata_store.rs`). Single node: itself.
-- Committed offsets are catalog state (`CatalogCommand::CommitOffsets`). Rollout during an upgrade: every voter declares `group-offsets` → leader enables `group-offsets-mirror` (commits written locally and to the catalog; each node merges its local offsets, newer wins, and declares `group-offsets-merged`) → leader enables `group-offsets` (reads from the catalog, leader coordinates). Tests: `tests/cluster/e2e/group_coordination.sh`, `group_upgrade.sh`.
+- Committed offsets are catalog state (`CatalogCommand::CommitOffsets`), read the same through every node. Test: `tests/cluster/e2e/group_coordination.sh`.
 - `JoinGroup` / `SyncGroup` / `Heartbeat` / `LeaveGroup` fully implemented
 
 ## Common Development Tasks
