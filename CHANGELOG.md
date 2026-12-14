@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.1] - 2026-12-14
+
 ### Fixed
 
 - **A Metadata request no longer creates topics of its own.** On a cluster
@@ -19,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replication factor 1. Auto-creation now goes only through the server's
   path: the catalog's placement, the cluster's replication factor, the
   caught-up gate. An empty cluster answers an empty topic list, as Kafka
-  does.
+  does. A `chronik-default` an earlier version created stays: delete it
+  if nothing uses it.
 
 ## [2.23.0] - 2026-12-14
 
