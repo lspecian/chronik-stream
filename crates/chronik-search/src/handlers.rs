@@ -1834,10 +1834,9 @@ enum FieldTarget {
     /// A field inside the record's JSON value, e.g. `marker` or `user.name`,
     /// reached through the schema's JSON field.
     JsonPath(tantivy::schema::Field, String),
-    /// An index written before JSON values were indexed by field (archives
-    /// from v2.17.0 and earlier). The field cannot be told apart there, so the
-    /// query runs as full text over the whole value — the same documents the
-    /// hot index used to return for any field name.
+    /// An index with a text `value` field and no JSON field (one created
+    /// through the REST API with such a mapping). The field cannot be told
+    /// apart there, so the query runs as full text over the whole value.
     LegacyFullText(tantivy::schema::Field),
 }
 
@@ -1854,8 +1853,8 @@ pub(crate) fn json_path_column(schema: &tantivy::schema::Schema, field_name: &st
 ///
 /// Order: an exact (or underscore-aliased) schema field wins, so `value`,
 /// `key`, `offset`, `partition` keep their meaning; any other name is a path
-/// into the JSON value when the schema indexes one; failing that, legacy
-/// indexes fall back to full text on the value.
+/// into the JSON value when the schema indexes one; failing that, indexes
+/// without one fall back to full text on the value.
 fn resolve_target(
     schema: &tantivy::schema::Schema,
     field_name: &str,
@@ -2328,12 +2327,6 @@ fn keyword_query(
         // Numbers and booleans are typed terms: already exact.
         return json_term_query(schema, index, json, &path, value).map(Some);
     };
-    if !schema.get_field_entry(json).field_type().is_fast() {
-        return Err(Error::InvalidInput(format!(
-            "Exact matches on JSON fields ({}) need an index written with JSON columns",
-            path
-        )));
-    }
     let mut exact = Term::from_field_json_path(json, &path, true);
     exact.append_type_and_str(s);
     let exact: Box<dyn TantivyQuery> = Box::new(RangeQuery::new(
@@ -2596,18 +2589,9 @@ fn build_range(range_query: &crate::api::RangeQueryDsl, schema: &tantivy::schema
 
     let field = match resolve_target(schema, field_name)? {
         FieldTarget::Schema(field) => field,
-        // Tantivy runs a range over a JSON path only when the JSON
-        // field is fast (columnar). Indexes written since it is
-        // (json_index::json_field_options) answer; older archives are
-        // refused here, so that source contributes nothing rather
-        // than failing inside the search.
+        // The JSON field is fast (json_index::json_field_options), which
+        // Tantivy needs to run a range over a JSON path.
         FieldTarget::JsonPath(json, path) => {
-            if !schema.get_field_entry(json).field_type().is_fast() {
-                return Err(Error::InvalidInput(format!(
-                    "Range queries on JSON fields ({}) need an index written with JSON columns",
-                    path
-                )));
-            }
             let string_term = |s: &str| {
                 let mut term = Term::from_field_json_path(json, &path, true);
                 term.append_type_and_str(s);
@@ -3637,7 +3621,8 @@ mod json_field_tests {
     ];
 
     /// An index shaped like the hot/archive schemas: whole value as text,
-    /// offset, and (unless `legacy`) the JSON field.
+    /// offset, and (unless `legacy`: no JSON field, as REST mappings make) the
+    /// JSON field.
     fn index(legacy: bool) -> tantivy::Index {
         index_of(DOCS, legacy)
     }
@@ -3755,9 +3740,8 @@ mod json_field_tests {
         assert_eq!(hits(&idx, serde_json::json!({"term": {"ok": false}})), vec![1]);
     }
 
-    /// The JSON field is fast, so ranges over JSON paths answer (up to v2.19.2
-    /// they were refused: no JSON columns). Integers and floats compare as
-    /// numbers, whichever the bound is.
+    /// The JSON field is fast, so ranges over JSON paths answer. Integers and
+    /// floats compare as numbers, whichever the bound is.
     #[test]
     fn ranges_on_json_fields_answer() {
         let idx = index(false);
@@ -3765,21 +3749,6 @@ mod json_field_tests {
         assert_eq!(hits(&idx, serde_json::json!({"range": {"n": {"gt": 3}}})), vec![1]);
         assert_eq!(hits(&idx, serde_json::json!({"range": {"n": {"gte": 2, "lt": 5}}})), vec![0, 3]);
         assert_eq!(hits(&idx, serde_json::json!({"range": {"n": {"lte": 2.5}}})), vec![3]);
-    }
-
-    /// An archive written before the JSON field was fast cannot range over
-    /// it: refused up front, so that source contributes nothing.
-    #[test]
-    fn ranges_on_json_fields_without_columns_are_refused() {
-        let mut b = Schema::builder();
-        b.add_i64_field("offset", INDEXED | STORED);
-        let old = chronik_storage::json_index::json_field_options();
-        let old = tantivy::schema::JsonObjectOptions::default()
-            .set_indexing_options(old.get_text_indexing_options().unwrap().clone());
-        b.add_json_field(chronik_storage::json_index::JSON_FIELD, old);
-        let idx = tantivy::Index::create_in_ram(b.build());
-        let dsl: QueryDsl = serde_json::from_value(serde_json::json!({"range": {"n": {"gte": 3}}})).unwrap();
-        assert!(build_tantivy_query(&dsl, &idx.schema(), Some(&idx)).is_err());
     }
 
     #[test]

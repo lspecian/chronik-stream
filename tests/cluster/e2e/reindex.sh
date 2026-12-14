@@ -97,7 +97,7 @@ echo "before the reindex:"
 expect "range cannot count the old archives" "$(range_total | jq -c '.[0] < '"$want_range")" "true"
 
 p=$(reindex "{\"topic\":\"$T\"}")
-echo "  reindex: $(jq -c '{archives, rebuilt, current, incomplete, raced, failed}' <<<"$p")"
+echo "  reindex: $(jq -c '{archives, rebuilt, incomplete, raced, failed}' <<<"$p")"
 expect "every archive rebuilt" "$(jq -c '[.archives, .rebuilt, .incomplete, .failed]' <<<"$p")" "[3,3,0,0]"
 check "after the reindex"
 

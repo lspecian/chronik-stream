@@ -91,11 +91,6 @@ pub struct MergeOutcome {
     /// Runs given up because a source left the catalogue while they were being
     /// merged (a truncation, a topic delete). The next pass plans afresh.
     pub raced: usize,
-    /// Runs that can never merge as planned: their archives were written in
-    /// different index schemas and no single-schema stretch is long enough.
-    /// Remembered, so later passes do not reopen them; any change to the
-    /// partition's archives yields a different run, which is planned anew.
-    pub ineligible: usize,
     /// Runs that failed (download, merge or upload error).
     pub failed: usize,
     /// Runs left for a later pass because the indexer fell behind.
@@ -104,8 +99,8 @@ pub struct MergeOutcome {
 
 impl MergeOutcome {
     /// Runs this pass merged, lost to a race, failed or deferred: work a later
-    /// pass may still find. 0 means the pass found nothing to merge (runs known
-    /// to be ineligible aside), so the partitions' archives have settled.
+    /// pass may still find. 0 means the pass found nothing to merge, so the
+    /// partitions' archives have settled.
     pub fn runs(&self) -> usize {
         self.merges + self.raced + self.failed + self.deferred
     }
@@ -118,13 +113,6 @@ pub enum RunOutcome {
     Merged { merges: usize, archives: usize },
     /// A source left the catalogue during the merge; nothing was changed.
     Raced,
-    /// Archives of different schemas, no stretch of one schema long enough.
-    Ineligible,
-}
-
-/// The identity of a planned run: its sources' segment ids.
-fn run_key(run: &[SegmentMetadata]) -> String {
-    run.iter().map(|s| s.segment_id.as_str()).collect::<Vec<_>>().join("|")
 }
 
 /// An archive's size as the skew rule sees it: archives under
@@ -321,17 +309,7 @@ fn abort_if_testing(point: &str) {
 }
 
 /// Merge what `plan` finds in every partition. Returns what was done.
-///
-/// `ineligible` carries, from pass to pass, the runs found unmergeable: they
-/// are skipped instead of being reopened every pass. Thunderbird node 3 reopened
-/// one mixed-schema run of four archives every 15 minutes, reported only as
-/// `abandoned=1`, with no partition and no reason.
-pub async fn merge_all(
-    store: &Arc<dyn ObjectStore>,
-    index: &Arc<SegmentIndex>,
-    policy: &MergePolicy,
-    ineligible: &mut std::collections::HashSet<String>,
-) -> MergeOutcome {
+pub async fn merge_all(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, policy: &MergePolicy) -> MergeOutcome {
     sweep_orphans(store, index, policy.orphan_age).await;
     let mut outcome = MergeOutcome::default();
     let all = index.get_all_segments().await.unwrap_or_default();
@@ -343,23 +321,18 @@ pub async fn merge_all(
     // of one partition in order. One at a time, a pass after a 100M-record
     // load (16 partitions, ~800 MB merges) took ~9 minutes with the CPUs idle.
     let concurrency = policy.concurrency.max(1);
-    let skip: &std::collections::HashSet<String> = ineligible;
     let deferred = &std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Vec<(String, (String, i32, i64, i64, usize), Result<RunOutcome>)>> =
+    let results: Vec<Vec<((String, i32, i64, i64), Result<RunOutcome>)>> =
         futures::stream::iter(by_partition.into_iter().map(|((topic, partition), archives)| async move {
             let mut done = Vec::new();
             for run in plan(archives, policy) {
-                let key = run_key(&run);
-                if skip.contains(&key) {
-                    continue;
-                }
                 if policy.yield_while.is_some_and(|behind| behind()) {
                     deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset, run.len());
+                let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset);
                 let result = merge_run(store, index, &run, policy).await;
-                done.push((key, at, result));
+                done.push((at, result));
             }
             done
         }))
@@ -367,7 +340,7 @@ pub async fn merge_all(
         .collect()
         .await;
     outcome.deferred = deferred.load(std::sync::atomic::Ordering::Relaxed);
-    for (key, (topic, partition, lo, hi, len), result) in results.into_iter().flatten() {
+    for ((topic, partition, lo, hi), result) in results.into_iter().flatten() {
         match result {
             Ok(RunOutcome::Merged { merges, archives }) => {
                 outcome.merges += merges;
@@ -380,38 +353,21 @@ pub async fn merge_all(
                     "archive merge given up: a source left the catalogue during the merge"
                 );
             }
-            Ok(RunOutcome::Ineligible) => {
-                outcome.ineligible += 1;
-                info!(
-                    topic = %topic, partition, min_offset = lo, max_offset = hi, archives = len,
-                    "archives not merged: written in different index schemas and no stretch of one \
-                     schema is long enough; not retried until the partition's archives change"
-                );
-                ineligible.insert(key);
-            }
             Err(e) => {
                 outcome.failed += 1;
                 warn!(topic = %topic, partition, min_offset = lo, max_offset = hi, "archive merge failed: {}", e);
             }
         }
     }
-    // Forget runs whose archives are gone, so the set holds only runs the
-    // catalogue still has.
-    if !ineligible.is_empty() {
-        let live: std::collections::HashSet<String> =
-            index.get_all_segments().await.unwrap_or_default().into_iter().map(|s| s.segment_id).collect();
-        ineligible.retain(|k| k.split('|').all(|id| live.contains(id)));
-    }
     // Archives without a term filter get one; not while the indexer is behind.
     if outcome.deferred == 0 {
         build_missing_filters(store, index).await;
     }
-    if outcome.merges > 0 || outcome.raced > 0 || outcome.ineligible > 0 || outcome.failed > 0 || outcome.deferred > 0 {
+    if outcome.merges > 0 || outcome.raced > 0 || outcome.failed > 0 || outcome.deferred > 0 {
         info!(
             merges = outcome.merges,
             archives_merged = outcome.archives_merged,
             raced = outcome.raced,
-            ineligible = outcome.ineligible,
             failed = outcome.failed,
             deferred = outcome.deferred,
             "archive merge pass"
@@ -438,40 +394,12 @@ pub async fn merge_run(
     for s in run {
         readers.push(open_source(store, &s.object_store_path).await?);
     }
-    // Archives written by different versions cannot be merged together:
-    // fields were added over time, and archives written since v2.20.2 keep
-    // their records newest first (index sorting, `archive_settings`) while
-    // older ones are in offset order. Merge each stretch of one kind.
+    // Every archive has one schema and settings (`tantivy_segment`); one that
+    // does not is not merged rather than merged wrongly.
     let kind = |r: &TantivySegmentReader| (r.index().schema(), r.index().settings().clone());
     let first_kind = kind(&readers[0]);
     if readers.iter().any(|r| kind(r) != first_kind) {
-        let schemas: Vec<_> = readers.iter().map(kind).collect();
-        drop(readers);
-        let (mut merges, mut archives, mut raced) = (0, 0, false);
-        let mut start = 0;
-        for i in 1..=run.len() {
-            if i == run.len() || schemas[i] != schemas[start] {
-                if i - start >= policy.min_run {
-                    match Box::pin(merge_run(store, index, &run[start..i], policy)).await? {
-                        RunOutcome::Merged { merges: m, archives: a } => {
-                            merges += m;
-                            archives += a;
-                        }
-                        RunOutcome::Raced => raced = true,
-                        RunOutcome::Ineligible => {}
-                    }
-                }
-                start = i;
-            }
-        }
-        debug!(topic = %topic, partition, merges, "archives of different schemas merged by stretch");
-        return Ok(if merges > 0 {
-            RunOutcome::Merged { merges, archives }
-        } else if raced {
-            RunOutcome::Raced
-        } else {
-            RunOutcome::Ineligible
-        });
+        return Err(Error::Internal(format!("{topic}-{partition}: archives of different schemas cannot merge")));
     }
 
     let meta = ArchiveMetadata {
@@ -657,7 +585,6 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>, on_pass: imp
     let max_defer = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_MAX_DEFER_SECS", 1800));
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        let mut ineligible = std::collections::HashSet::new();
         loop {
             // While the indexer is behind, wait for it, but not past
             // `max_defer`: under ingest that never lets up, merges still run
@@ -671,7 +598,7 @@ pub fn spawn(store: Arc<dyn ObjectStore>, index: Arc<SegmentIndex>, on_pass: imp
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            let outcome = merge_all(&store, &index, &pass, &mut ineligible).await;
+            let outcome = merge_all(&store, &index, &pass).await;
             on_pass(outcome);
             if outcome.deferred > 0 {
                 // Resume once the indexer has caught up.
@@ -908,18 +835,18 @@ mod tests {
             spread_archive(&store, &index, base, crate::tantivy_segment::archive_settings()).await;
         }
         let behind = MergePolicy { yield_while: Some(|| true), ..policy() };
-        let outcome = merge_all(&store, &index, &behind, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &behind).await;
         assert_eq!((outcome.merges, outcome.deferred), (0, 1));
         assert_eq!(outcome.runs(), 1, "a deferred run is work left");
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4);
 
         let caught_up = MergePolicy { yield_while: Some(|| false), ..policy() };
-        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &caught_up).await;
         assert_eq!((outcome.merges, outcome.archives_merged, outcome.deferred), (1, 4, 0));
         assert_eq!(outcome.runs(), 1);
 
         // Nothing left to merge: the pass says the archives have settled.
-        let outcome = merge_all(&store, &index, &caught_up, &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &caught_up).await;
         assert_eq!(outcome.runs(), 0);
     }
 
@@ -933,7 +860,7 @@ mod tests {
             let key = format!("idx/t/partition-0/segment-{}-{}.tar", base, base + 9);
             assert_eq!(newest_first(&store, &key).await, (true, true), "written archive {key}");
         }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &policy()).await;
         assert_eq!((outcome.merges, outcome.archives_merged), (1, 4));
         let segs = index.get_segments_for_partition("t", 0).await.unwrap();
         assert_eq!(segs.len(), 1);
@@ -941,30 +868,6 @@ mod tests {
         let reader = TantivySegmentReader::from_archive_bytes(store.get(&segs[0].object_store_path).await.unwrap()).unwrap();
         let offsets: Vec<i64> = reader.query_by_offset_range(0, 40).unwrap().iter().map(|r| r.offset).collect();
         assert_eq!(offsets, (0..40).collect::<Vec<_>>(), "every record, read back in offset order");
-    }
-
-    /// Archives of earlier versions (offset order) and newest-first ones are
-    /// merged stretch by stretch, never together.
-    #[tokio::test]
-    async fn offset_order_and_newest_first_archives_merge_separately() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = local_store(dir.path()).await;
-        let index = Arc::new(SegmentIndex::new());
-        for base in [0, 10, 20, 30] {
-            spread_archive(&store, &index, base, tantivy::IndexSettings::default()).await;
-        }
-        for base in [40, 50, 60, 70] {
-            spread_archive(&store, &index, base, crate::tantivy_segment::archive_settings()).await;
-        }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
-        assert_eq!((outcome.merges, outcome.archives_merged), (2, 8));
-        let segs = index.get_segments_for_partition("t", 0).await.unwrap();
-        let spans: Vec<(i64, i64)> = segs.iter().map(|s| (s.min_offset, s.max_offset)).collect();
-        assert_eq!(spans, vec![(0, 39), (40, 79)]);
-        // Also shows an archive written without the setting is oldest first,
-        // so the order above is the sorting's doing.
-        assert_eq!(newest_first(&store, &segs[0].object_store_path).await, (false, false), "older stretch stays as it was");
-        assert_eq!(newest_first(&store, &segs[1].object_store_path).await, (true, true));
     }
 
     /// `n` archives of 10 records each (offsets 0..10n), registered.
@@ -1025,7 +928,7 @@ mod tests {
         let index = Arc::new(SegmentIndex::new());
         archives(&store, &index, 6).await;
 
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
+        let outcome = merge_all(&store, &index, &policy()).await;
         assert_eq!(outcome, MergeOutcome { merges: 1, archives_merged: 6, ..Default::default() });
         let segs = index.get_segments_for_partition("t", 0).await.unwrap();
         assert_eq!(segs.len(), 1);
@@ -1070,9 +973,9 @@ mod tests {
         assert!(store.get("idx/t/partition-0/segment-0-9.tar").await.is_ok(), "sources kept");
     }
 
-    /// An archive in an older schema (no JSON or text fields), as earlier
-    /// versions wrote them: 10 records from `base`.
-    async fn old_schema_archive(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, base: i64) {
+    /// An archive in another schema (no JSON or text fields): 10 records from
+    /// `base`.
+    async fn other_schema_archive(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, base: i64) {
         use tantivy::schema::{DateOptions, NumericOptions, Schema};
         let work = tempfile::tempdir().unwrap();
         let index_dir = work.path().join("index");
@@ -1115,66 +1018,20 @@ mod tests {
             .unwrap();
     }
 
-    /// A run spanning archives of two versions' schemas is merged stretch by
-    /// stretch, never across the boundary.
+    /// Archives of two schemas are never merged together: the run fails and
+    /// the archives stay as they are.
     #[tokio::test]
-    async fn archives_of_different_versions_merge_separately() {
+    async fn a_run_of_two_schemas_is_not_merged() {
         let dir = tempfile::tempdir().unwrap();
         let store = local_store(dir.path()).await;
         let index = Arc::new(SegmentIndex::new());
-        archives(&store, &index, 4).await; // 0-39, current schema
-        for base in [40, 50, 60, 70] {
-            old_schema_archive(&store, &index, base).await; // 40-79, older schema
+        archives(&store, &index, 2).await; // 0-19, the archive schema
+        for base in [20, 30] {
+            other_schema_archive(&store, &index, base).await;
         }
-        let outcome = merge_all(&store, &index, &policy(), &mut Default::default()).await;
-        assert_eq!((outcome.merges, outcome.archives_merged), (2, 8));
-        let spans: Vec<(i64, i64)> = index
-            .get_segments_for_partition("t", 0)
-            .await
-            .unwrap()
-            .iter()
-            .map(|s| (s.min_offset, s.max_offset))
-            .collect();
-        assert_eq!(spans, vec![(0, 39), (40, 79)]);
-    }
-
-    /// Thunderbird node 3: three archives in an older schema and one in the
-    /// current one. No stretch is long enough, so the run is reported as
-    /// ineligible (not as a failure or a race), and the next pass skips it
-    /// without reopening it.
-    #[tokio::test]
-    async fn a_mixed_schema_run_too_short_to_split_is_ineligible_and_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = local_store(dir.path()).await;
-        let index = Arc::new(SegmentIndex::new());
-        for base in [0, 10, 20] {
-            old_schema_archive(&store, &index, base).await;
-        }
-        let current = tempfile::tempdir().unwrap();
-        let current_store = local_store(current.path()).await;
-        let scratch = Arc::new(SegmentIndex::new());
-        archives(&current_store, &scratch, 4).await; // 0-39 in the current schema
-        let src = scratch.get_segments_for_partition("t", 0).await.unwrap().pop().unwrap(); // 30-39
-        store.put(&src.object_store_path, current_store.get(&src.object_store_path).await.unwrap()).await.unwrap();
-        index.add_segment(src.clone()).await.unwrap();
-        let p = MergePolicy { min_run: 4, ..policy() };
-
-        let mut ineligible = std::collections::HashSet::new();
-        let first = merge_all(&store, &index, &p, &mut ineligible).await;
-        assert_eq!(first, MergeOutcome { ineligible: 1, ..Default::default() });
-        assert_eq!(ineligible.len(), 1);
+        let outcome = merge_all(&store, &index, &policy()).await;
+        assert_eq!(outcome, MergeOutcome { failed: 1, ..Default::default() });
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 4, "untouched");
-
-        // The second pass must not reopen it: delete a source file, and a pass
-        // that tried would fail on it.
-        store.delete(&src.object_store_path).await.unwrap();
-        let second = merge_all(&store, &index, &p, &mut ineligible).await;
-        assert_eq!(second, MergeOutcome::default());
-
-        // Once the partition's archives change, the memory lets go of the run.
-        index.remove_segment("t", 0, &src.segment_id).await.unwrap();
-        merge_all(&store, &index, &p, &mut ineligible).await;
-        assert!(ineligible.is_empty());
     }
 
     #[tokio::test]
