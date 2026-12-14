@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Queries no longer fail under load because a node runs out of ports to its
+  peers.** A node fanning `/_sql`, `/_search`, `/_vector` or `/_query` out to
+  the other nodes kept at most 4 idle connections per peer; every request
+  beyond that closed its connection after use. Under 1,200+ concurrent
+  queries on a 3-node cluster, ~56K closed connections sat in TIME_WAIT (2
+  peers × the ephemeral port range), new ones failed, and 5.4% of `/_sql`
+  queries answered 503 ("1 of 2 other node(s) did not answer") while
+  `/_search` answered partial pages. Idle peer connections are now kept for
+  reuse without a cap (closed after 90 s idle).
+
 ## [2.23.1] - 2026-12-14
 
 ### Fixed
