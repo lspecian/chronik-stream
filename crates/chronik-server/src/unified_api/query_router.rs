@@ -53,6 +53,22 @@ pub struct PeerNode {
 /// How often the peer list is re-read from the catalog.
 const PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The client every fan-out to a peer goes through. Its idle connections are
+/// kept for reuse without a cap: a node answering many queries at once
+/// fans each out to every peer, and with only a few kept (4, up to v2.23.1)
+/// almost every fan-out opened a new connection; under ~1,000 concurrent
+/// queries each broker held ~56K closed connections in TIME_WAIT (2 peers ×
+/// the ephemeral port range) and new ones failed, so `/_sql` answered 503
+/// and `/_search` a partial page.
+fn peer_client(timeout: Duration, tls: Option<rustls::ClientConfig>) -> Client {
+    let builder = Client::builder().timeout(timeout).pool_idle_timeout(Duration::from_secs(90));
+    let builder = match tls {
+        Some(tls) => builder.use_preconfigured_tls(tls),
+        None => builder,
+    };
+    builder.build().expect("Failed to create reqwest client for QueryRouter")
+}
+
 /// A peer's Unified API address: its Kafka host, and a port from, in order,
 /// `CHRONIK_UNIFIED_API_PORT_NODE_<id>`, `CHRONIK_UNIFIED_API_PORT`, or
 /// `6091 + id` (what `main.rs` binds).
@@ -175,14 +191,7 @@ impl QueryRouter {
             "QueryRouter initialized"
         );
 
-        let builder = Client::builder().timeout(config.timeout).pool_max_idle_per_host(4);
-        let builder = match api_tls {
-            Some(tls) => builder.use_preconfigured_tls(tls),
-            None => builder,
-        };
-        let client = builder
-            .build()
-            .expect("Failed to create reqwest client for QueryRouter");
+        let client = peer_client(config.timeout, api_tls);
 
         Self {
             client,
@@ -3653,6 +3662,56 @@ pub fn merge_search_responses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second burst of concurrent fan-outs reuses the first burst's
+    /// connections instead of opening new ones (each new one is a closed
+    /// connection in TIME_WAIT later, and a broker under load ran out of ports).
+    #[tokio::test]
+    async fn peer_client_reuses_connections_across_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = match sock.read(&mut chunk).await { Ok(0) | Err(_) => return, Ok(n) => n };
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            // Hold the answer a moment so a burst needs one connection per request.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = peer_client(Duration::from_secs(5), None);
+        let url = format!("http://{addr}/");
+        let burst = || async {
+            let calls = (0..32).map(|_| client.get(&url).send());
+            for r in futures::future::join_all(calls).await {
+                assert_eq!(r.unwrap().text().await.unwrap(), "ok");
+            }
+        };
+        burst().await;
+        let first = accepted.load(Ordering::SeqCst);
+        burst().await;
+        let second = accepted.load(Ordering::SeqCst) - first;
+        assert!(second <= 1, "second burst opened {second} new connections (first opened {first})");
+    }
 
     #[test]
     fn test_is_forwarded_request_with_header() {
