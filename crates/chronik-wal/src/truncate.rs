@@ -138,9 +138,7 @@ pub fn plan_segment_truncation(data: &[u8], target_offset: i64) -> SegmentVerdic
 ///
 /// Returns `None` for anything that is not a complete, self-consistent V2
 /// record — wrong magic, a version this cannot read, a length that overruns the
-/// buffer, or interior fields that disagree with the declared length. V1
-/// records are deliberately not handled: the partition WAL read path is
-/// V2-only, so a V1 record here is already unreadable data.
+/// buffer, or interior fields that disagree with the declared length.
 ///
 /// V2 layout, little-endian throughout:
 /// ```text
@@ -431,13 +429,14 @@ mod tests {
         assert!(parse_record_span(&shrunk).is_none());
     }
 
-    /// A V1 record is not readable by the partition WAL read path, so the
-    /// scanner must stop at it rather than guess at its extent.
+    /// A record of another format version is not readable, so the scanner
+    /// must stop at it rather than guess at its extent.
     #[test]
-    fn a_v1_record_stops_the_scan() {
-        let v1 = WalRecord::new(0, None, b"legacy".to_vec(), 0).to_bytes().unwrap();
-        assert!(parse_record_span(&v1).is_none());
-        assert_eq!(plan_segment_truncation(&v1, 100), SegmentVerdict::Empty);
+    fn a_record_of_another_version_stops_the_scan() {
+        let mut other = record(0, 0, 16);
+        other[2] = 1;
+        assert!(parse_record_span(&other).is_none());
+        assert_eq!(plan_segment_truncation(&other, 100), SegmentVerdict::Empty);
     }
 
     /// The header alone must reveal the record's length, or a caller cannot

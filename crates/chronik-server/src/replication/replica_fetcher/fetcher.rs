@@ -2409,10 +2409,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter_map(|r| match r {
-                chronik_wal::WalRecord::V2 { base_offset, .. } => Some(*base_offset),
-                _ => None,
-            })
+            .map(|r| r.get_base_offset())
             .collect()
     }
 

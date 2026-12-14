@@ -427,16 +427,6 @@ impl CanonicalRecord {
         })
     }
 
-    /// [`Self::from_wal_payload`] of a WAL record; `None` for a V1 record.
-    pub fn from_wal_record(record: &chronik_wal::WalRecord) -> Option<Result<Self>> {
-        match record {
-            chronik_wal::WalRecord::V2 { flags, canonical_data, .. } => {
-                Some(Self::from_wal_payload(*flags, canonical_data))
-            }
-            chronik_wal::WalRecord::V1 { .. } => None,
-        }
-    }
-
     /// Convert KafkaRecordBatch to CanonicalRecord (internal helper).
     ///
     /// This is used by from_kafka_batch() after KafkaRecordBatch::decode() has

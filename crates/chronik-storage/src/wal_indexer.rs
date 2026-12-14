@@ -1577,16 +1577,12 @@ impl WalIndexer {
     }
 
     /// Group a segment's records by topic-partition; also returns how many
-    /// records it holds. V1 records carry no topic-partition and are skipped
-    /// (handled by the legacy path).
+    /// records it holds.
     fn decode_segment(records: Vec<WalRecord>) -> Result<(HashMap<TopicPartition, Vec<CanonicalRecord>>, usize)> {
         let mut tp_records: HashMap<TopicPartition, Vec<CanonicalRecord>> = HashMap::new();
         let mut count = 0;
         for record in records {
             match record {
-                WalRecord::V1 { .. } => {
-                    debug!("Skipping V1 record (legacy format)");
-                }
                 WalRecord::V2 { topic, partition, flags, canonical_data, .. } => {
                     let canonical_record = CanonicalRecord::from_wal_payload(flags, &canonical_data)
                         .map_err(|e| Error::Internal(format!("Failed to decode WAL batch: {}", e)))?;

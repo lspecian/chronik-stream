@@ -1764,29 +1764,28 @@ impl FetchHandler {
         let mut records = Vec::new();
         for wal_record in wal_records {
             // Process WAL V2 records (CanonicalRecord batches)
-            if let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = &*wal_record {
-                match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
-                    Ok(canonical_record) => {
-                        // Extract individual records from the batch
-                        for entry in &canonical_record.records {
-                            // Filter by offset range
-                            if entry.offset >= fetch_offset {
-                                let storage_record = chronik_storage::Record {
-                                    offset: entry.offset,
-                                    timestamp: entry.timestamp,
-                                    key: entry.key.clone(),
-                                    value: entry.value.clone().unwrap_or_default(),
-                                    headers: entry.headers.iter()
-                                        .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
-                                        .collect(),
-                                };
-                                records.push(storage_record);
-                            }
+            let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = &*wal_record;
+            match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
+                Ok(canonical_record) => {
+                    // Extract individual records from the batch
+                    for entry in &canonical_record.records {
+                        // Filter by offset range
+                        if entry.offset >= fetch_offset {
+                            let storage_record = chronik_storage::Record {
+                                offset: entry.offset,
+                                timestamp: entry.timestamp,
+                                key: entry.key.clone(),
+                                value: entry.value.clone().unwrap_or_default(),
+                                headers: entry.headers.iter()
+                                    .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
+                                    .collect(),
+                            };
+                            records.push(storage_record);
                         }
                     }
-                    Err(e) => {
-                        warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
-                    }
+                }
+                Err(e) => {
+                    warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
                 }
             }
             // V1 records are skipped (legacy format from pre-v1.3.36)
@@ -1961,61 +1960,57 @@ impl FetchHandler {
 
         for wal_record in wal_records {
             // A Kafka-batch payload is the served batch itself: no decode.
-            if let chronik_wal::record::WalRecord::V2 {
+            let chronik_wal::record::WalRecord::V2 {
                 flags, canonical_data, base_offset, last_offset, ..
-            } = &**wal_record
-            {
-                if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
-                    if *last_offset >= fetch_offset && *base_offset < high_watermark {
-                        concatenated_bytes.extend_from_slice(canonical_data);
-                        batches_concatenated += 1;
-                    }
-                    continue;
+            } = &**wal_record;
+            if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+                if *last_offset >= fetch_offset && *base_offset < high_watermark {
+                    concatenated_bytes.extend_from_slice(canonical_data);
+                    batches_concatenated += 1;
                 }
+                continue;
             }
-            if let chronik_wal::record::WalRecord::V2 { canonical_data, .. } = &**wal_record {
-                match bincode::deserialize::<CanonicalRecord>(canonical_data) {
-                    Ok(canonical_record) => {
-                        // Verify this batch's records are in the requested range
-                        let base_offset = canonical_record.base_offset;
-                        let last_offset = canonical_record.last_offset();
+            match bincode::deserialize::<CanonicalRecord>(canonical_data) {
+                Ok(canonical_record) => {
+                    // Verify this batch's records are in the requested range
+                    let base_offset = canonical_record.base_offset;
+                    let last_offset = canonical_record.last_offset();
 
-                        if last_offset >= fetch_offset && base_offset < high_watermark {
-                            // CRITICAL: Call to_kafka_batch() to reconstruct the full RecordBatch
-                            // with 61-byte header + compressed records payload
-                            // compressed_records_wire_bytes alone is NOT a valid RecordBatch!
-                            match canonical_record.to_kafka_batch() {
-                                Ok(kafka_batch_bytes) => {
-                                    concatenated_bytes.extend_from_slice(&kafka_batch_bytes);
-                                    batches_concatenated += 1;
+                    if last_offset >= fetch_offset && base_offset < high_watermark {
+                        // CRITICAL: Call to_kafka_batch() to reconstruct the full RecordBatch
+                        // with 61-byte header + compressed records payload
+                        // compressed_records_wire_bytes alone is NOT a valid RecordBatch!
+                        match canonical_record.to_kafka_batch() {
+                            Ok(kafka_batch_bytes) => {
+                                concatenated_bytes.extend_from_slice(&kafka_batch_bytes);
+                                batches_concatenated += 1;
 
-                                    // Per batch, on every fetch. At `warn` this
-                                    // wrote 23MB of logs per node in a 25-second
-                                    // replication run — the logging itself was a
-                                    // measurable share of fetch latency (RP-9).
-                                    trace!(
-                                        "RAW→WAL: appended reconstructed batch offsets {}-{} ({} bytes)",
-                                        base_offset, last_offset, kafka_batch_bytes.len()
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!("Failed to convert CanonicalRecord to Kafka batch: {}", e);
-                                    continue;
-                                }
+                                // Per batch, on every fetch. At `warn` this
+                                // wrote 23MB of logs per node in a 25-second
+                                // replication run — the logging itself was a
+                                // measurable share of fetch latency (RP-9).
+                                trace!(
+                                    "RAW→WAL: appended reconstructed batch offsets {}-{} ({} bytes)",
+                                    base_offset, last_offset, kafka_batch_bytes.len()
+                                );
                             }
-                        } else {
-                            trace!(
-                                "RAW→WAL: skipped batch offsets {}-{} (last_offset >= fetch_offset: {}, base_offset < high_watermark: {})",
-                                base_offset, last_offset,
-                                last_offset >= fetch_offset,
-                                base_offset < high_watermark
-                            );
+                            Err(e) => {
+                                warn!("Failed to convert CanonicalRecord to Kafka batch: {}", e);
+                                continue;
+                            }
                         }
+                    } else {
+                        trace!(
+                            "RAW→WAL: skipped batch offsets {}-{} (last_offset >= fetch_offset: {}, base_offset < high_watermark: {})",
+                            base_offset, last_offset,
+                            last_offset >= fetch_offset,
+                            base_offset < high_watermark
+                        );
                     }
-                    Err(e) => {
-                        warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
-                        continue;
-                    }
+                }
+                Err(e) => {
+                    warn!("Failed to deserialize CanonicalRecord from WAL V2: {}", e);
+                    continue;
                 }
             }
         }

@@ -978,7 +978,7 @@ impl WalManager {
         let mut parse_errors = 0;
 
         while offset < data.len() {
-            // Need at least 12 bytes for V2 header or 28 bytes for V1 header
+            // Need at least the 12-byte record header
             if offset + 12 > data.len() {
                 debug!("Reached end of file at offset {} (remaining {} bytes)", offset, data.len() - offset);
                 break;
@@ -986,16 +986,8 @@ impl WalManager {
 
             match WalRecord::from_bytes(&data[offset..]) {
                 Ok(record) => {
-                    // Calculate TOTAL record size (header + body)
-                    // V1: 28 bytes fixed header + body
-                    // V2: 12 bytes fixed header + body (length field contains body size)
-                    let total_size = if record.is_v2() {
-                        12 + record.get_length() as usize  // V2: 12-byte header + body
-                    } else {
-                        record.get_length() as usize  // V1: length includes full record
-                    };
-
-                    debug!("Parsed record at offset {} (total_size={}, is_v2={})", offset, total_size, record.is_v2());
+                    let total_size = record.encoded_len();
+                    debug!("Parsed record at offset {} (total_size={})", offset, total_size);
                     records.push(record);
                     offset += total_size;
                 }

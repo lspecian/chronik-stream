@@ -200,9 +200,7 @@ impl MetadataWal {
 
         let mut max_offset = floor;
         for record in &records {
-            if let WalRecord::V2 { last_offset, .. } = record {
-                max_offset = max_offset.max(*last_offset);
-            }
+            max_offset = max_offset.max(record.get_last_offset());
         }
         let next = max_offset + 1;
         self.next_offset.store(next, Ordering::SeqCst);
@@ -224,9 +222,6 @@ impl MetadataWal {
                             continue;
                         }
                     }
-                }
-                _ => {
-                    tracing::warn!("Unexpected WalRecord V1 in metadata WAL - skipping");
                 }
             }
         }

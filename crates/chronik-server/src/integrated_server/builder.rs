@@ -914,26 +914,19 @@ impl IntegratedKafkaServerBuilder {
                 let before = epochs.snapshot(&topic_name, partition).len();
                 let mut unstamped = 0usize;
                 for wal_record in &records {
-                    if let WalRecord::V2 { flags, canonical_data, base_offset, .. } = wal_record {
-                        let leader_epoch =
-                            match CanonicalRecord::wal_payload_leader_epoch(*flags, canonical_data) {
-                                Ok(e) => e,
-                                Err(_) => continue,
-                            };
-                        // Batches written before RP-3 carry -1; observe_append
-                        // ignores those rather than inventing an epoch 0 at their
-                        // offset, so an upgraded cluster simply has no history
-                        // until its first stamped append.
-                        if leader_epoch < 0 {
-                            unstamped += 1;
-                        }
-                        epochs.observe_append(
-                            &topic_name,
-                            partition,
-                            leader_epoch,
-                            *base_offset,
-                        );
+                    let WalRecord::V2 { flags, canonical_data, base_offset, .. } = wal_record;
+                    let leader_epoch =
+                        match CanonicalRecord::wal_payload_leader_epoch(*flags, canonical_data) {
+                            Ok(e) => e,
+                            Err(_) => continue,
+                        };
+                    // A batch without a leader epoch carries -1; observe_append
+                    // ignores those rather than inventing an epoch 0 at their
+                    // offset.
+                    if leader_epoch < 0 {
+                        unstamped += 1;
                     }
+                    epochs.observe_append(&topic_name, partition, leader_epoch, *base_offset);
                 }
 
                 let after = epochs.snapshot(&topic_name, partition).len();
@@ -1087,24 +1080,6 @@ impl IntegratedKafkaServerBuilder {
                                     headers: None,
                                 });
                             }
-                        }
-                        WalRecord::V1 {
-                            offset,
-                            timestamp,
-                            key,
-                            value,
-                            ..
-                        } => {
-                            let key_str = key
-                                .as_deref()
-                                .and_then(|k| String::from_utf8(k.to_vec()).ok());
-                            docs.push(HotDoc {
-                                offset: *offset,
-                                timestamp: *timestamp,
-                                key: key_str,
-                                value: String::from_utf8_lossy(value).into_owned(),
-                                headers: None,
-                            });
                         }
                     }
                 }
@@ -1387,7 +1362,7 @@ impl IntegratedKafkaServerBuilder {
             };
 
             for wal_record in &records {
-                let WalRecord::V2 { flags, canonical_data, .. } = wal_record else { continue };
+                let WalRecord::V2 { flags, canonical_data, .. } = wal_record;
                 // A Kafka batch says in its attributes (bytes 21..23: 0x10
                 // transactional, 0x20 control) whether it matters here, so the
                 // rest are skipped without decoding them.

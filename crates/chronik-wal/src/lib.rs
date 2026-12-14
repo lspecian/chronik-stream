@@ -10,14 +10,12 @@ pub mod manager;
 pub mod record;
 pub mod config;
 pub mod fsync;
-pub mod buffer_pool;
 // Temporarily disabled due to Send trait issues
 // pub mod concurrency_test;
 
 pub mod io;
 pub mod checkpoint;
 pub mod rotation;
-pub mod compaction;
 pub mod group_commit;
 pub mod io_priority; // I/O priority control for WAL vs Tantivy
 pub mod io_uring_thread; // Dedicated io_uring thread (hybrid tokio + tokio-uring)
@@ -38,7 +36,6 @@ pub use record::{WalPayload, WalRecord, WAL_FLAG_KAFKA_BATCH};
 pub use config::{WalConfig, CompressionType, CheckpointConfig, RecoveryConfig, RotationConfig, FsyncConfig};
 pub use checkpoint::{Checkpoint, CheckpointManager};
 pub use fsync::{FsyncBatcher, FsyncStats};
-pub use compaction::{WalCompactor, CompactionConfig, CompactionStats};
 pub use group_commit::{GroupCommitWal, GroupCommitConfig, PartitionMetrics};
 pub use truncate::TruncateOutcome;
 

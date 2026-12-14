@@ -207,14 +207,13 @@ Chronik implements a 3-tier storage system for infinite retention:
 
 **2. Write-Ahead Log (WAL)** (`chronik-wal`)
 - **Mandatory for all deployments** - provides zero message loss guarantee
-- Segments with rotation, compaction, and checkpointing
+- Segments with rotation and checkpointing
 - Automatic recovery on startup from WAL records
 - Truncation of old segments after persistence
 - Location: `crates/chronik-wal/src/`
 - Key modules:
   - `manager.rs` - WalManager for lifecycle
   - `segment.rs` - Segment handling
-  - `compaction.rs` - WalCompactor with strategies (key-based, time-based, hybrid)
   - `checkpoint.rs` - CheckpointManager
 
 **3. Metadata Store** (`chronik-common/metadata`)
@@ -769,18 +768,6 @@ Topics, partition assignments (replicas, leader, leader epoch, ISR), brokers, AC
 
 **Acceptance suite:** `tests/cluster/catalog/t*.sh` (needs `KAFKA_HOME` and JDK 17). `CHRONIK_FAULT_FILE=<path with %n>` enables test-only fault injection on catalog traffic (`drop <peer>`, `delay <ms>`).
 
-WAL compaction CLI:
-```bash
-# Manual compaction
-chronik-server compact now --strategy key-based
-
-# Show status
-chronik-server compact status --detailed
-
-# Configure
-chronik-server compact config --enabled true --interval 3600
-```
-
 ## Performance Tuning
 
 ### ProduceHandler Flush Profiles (v1.3.56+)
@@ -1139,7 +1126,7 @@ Chronik has **THREE SEPARATE CRC/CHECKSUM SYSTEMS** for different purposes:
 **Solution (v1.3.63)**: **SKIP** checksum validation for V2 records entirely
 - V2 records already have Kafka's CRC-32C for data integrity
 - Adding second CRC on bincode-serialized data is redundant and error-prone
-- V1 records still get full checksum validation (no Kafka CRC)
+- `WalRecord::from_bytes` reads the CRC and does not check it (V2 is the only WAL record format)
 
 **Why V2 Checksum Fails**:
 ```rust
@@ -1152,16 +1139,6 @@ let record = WalRecord::from_bytes(data);  // Deserializes struct
 record.verify_checksum();  // Recalculates CRC → DIFFERENT VALUE!
 // Because: canonical_data contains compressed_records_wire_bytes which are
 // non-deterministic, plus bincode serialization variations
-```
-
-**The Fix (v1.3.63)**:
-```rust
-pub fn verify_checksum(&self) -> Result<()> {
-    if self.is_v2() {
-        return Ok(());  // Skip - rely on Kafka's CRC-32C
-    }
-    // V1 records still validated normally
-}
 ```
 
 ### 3. Segment File Checksum (Chronik Segment Format)

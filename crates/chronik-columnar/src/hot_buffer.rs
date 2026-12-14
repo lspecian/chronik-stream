@@ -782,10 +782,7 @@ impl HotDataBuffer {
                 .map_err(|e| anyhow!("{}", e))?;
             let next = chunk
                 .iter()
-                .filter_map(|r| match r {
-                    WalRecord::V2 { last_offset, .. } => Some(*last_offset + 1),
-                    _ => None,
-                })
+                .map(|r| r.get_last_offset() + 1)
                 .max();
             for record in Self::wal_records_to_hot_records(&self.decoder, topic, partition, &chunk, flushed_offset)? {
                 // A batch straddling `from` comes back whole; its earlier
@@ -863,28 +860,6 @@ impl HotDataBuffer {
                         };
                         hot_records.push(hot_record);
                     }
-                }
-                WalRecord::V1 {
-                    offset,
-                    timestamp,
-                    key,
-                    value,
-                    ..
-                } => {
-                    // V1 format (backward compatibility)
-                    if flushed_offset.is_some_and(|flushed| *offset <= flushed) {
-                        continue;
-                    }
-                    let hot_record = HotRecord {
-                        topic: topic.to_string(),
-                        partition,
-                        offset: *offset,
-                        timestamp_ms: *timestamp,
-                        timestamp_type: 0, // V1 doesn't have timestamp type
-                        key: key.clone(),
-                        value: value.clone(),
-                    };
-                    hot_records.push(hot_record);
                 }
             }
         }
@@ -1115,7 +1090,7 @@ mod tests {
         let wal = WalManager::new(config).await.unwrap();
         for b in 0..batches {
             let (first, last) = (b * per_batch, b * per_batch + per_batch - 1);
-            let WalRecord::V2 { canonical_data, .. } = wal_batch("t", 0, first..=last) else { unreachable!() };
+            let WalRecord::V2 { canonical_data, .. } = wal_batch("t", 0, first..=last);
             wal.append_canonical("t".into(), 0, canonical_data, first, last, per_batch as i32).await.unwrap();
         }
         wal.flush_all().await.unwrap();
