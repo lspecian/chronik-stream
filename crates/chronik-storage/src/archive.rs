@@ -19,11 +19,6 @@ use tracing::{debug, info, warn};
 use crate::object_store::storage::ObjectStore;
 use crate::segment_index::SegmentIndex;
 
-/// Leads a zstd-compressed raw segment (v2.19.3 to v2.20.11): one zstd stream
-/// of the whole segment. Read as the bincode length prefix of an uncompressed
-/// segment it would announce ~10^18 batches, so the formats cannot be confused.
-const RAW_SEGMENT_ZSTD_MAGIC: &[u8; 8] = b"CHRNKZ1\n";
-
 /// Leads a chunked raw segment: an index, then the batches in independently
 /// compressed chunks, so a fetch decompresses only the chunk it serves.
 ///
@@ -65,11 +60,6 @@ fn internal(what: &str, e: impl std::fmt::Display) -> chronik_common::Error {
 /// A raw segment's bytes: the WAL's batches (bincode `Vec<CanonicalRecord>`,
 /// original wire bytes included) in compressed chunks of about
 /// [`RAW_SEGMENT_CHUNK_BYTES`] behind [`RAW_SEGMENT_CHUNKED_MAGIC`].
-///
-/// Up to v2.19.2 segments were stored uncompressed; up to v2.20.11 as one zstd
-/// stream, which a fetch of one megabyte had to decompress and decode whole
-/// (archived reads at 1 MB per fetch: 11.5 MB/s, CPU-bound).
-/// [`decode_raw_segment`] reads all three.
 pub fn encode_raw_segment(records: &[crate::canonical_record::CanonicalRecord]) -> chronik_common::Result<Vec<u8>> {
     let mut index = Vec::new();
     let mut body = Vec::new();
@@ -132,44 +122,23 @@ fn decode_chunk(compressed: &[u8]) -> chronik_common::Result<Vec<crate::canonica
     bincode::deserialize(&plain).map_err(|e| internal("deserialize raw segment chunk", e))
 }
 
-/// The batches of a raw segment, whatever its format: chunked, one zstd
-/// stream, or (written before compression) plain.
+/// Every batch of a raw segment.
 pub fn decode_raw_segment(data: &[u8]) -> chronik_common::Result<Vec<crate::canonical_record::CanonicalRecord>> {
-    if let Some(parsed) = parse_chunked_head(data)? {
-        let (index, data_start) = parsed.map_err(|_| internal("raw segment", "truncated index"))?;
-        let mut records = Vec::new();
-        for chunk in &index {
-            let from = (data_start + chunk.offset) as usize;
-            let bytes = data
-                .get(from..from + chunk.len as usize)
-                .ok_or_else(|| internal("raw segment", "truncated chunk"))?;
-            records.extend(decode_chunk(bytes)?);
-        }
-        return Ok(records);
+    let (index, data_start) = parse_chunked_head(data)?
+        .ok_or_else(|| internal("raw segment", "not a chunked raw segment"))?
+        .map_err(|_| internal("raw segment", "truncated index"))?;
+    let mut records = Vec::new();
+    for chunk in &index {
+        let from = (data_start + chunk.offset) as usize;
+        let bytes = data
+            .get(from..from + chunk.len as usize)
+            .ok_or_else(|| internal("raw segment", "truncated chunk"))?;
+        records.extend(decode_chunk(bytes)?);
     }
-    let decoded;
-    let plain = match data.strip_prefix(RAW_SEGMENT_ZSTD_MAGIC.as_slice()) {
-        Some(compressed) => {
-            decoded = zstd::stream::decode_all(compressed).map_err(|e| internal("decompress raw segment", e))?;
-            decoded.as_slice()
-        }
-        None => data,
-    };
-    bincode::deserialize(plain).map_err(|e| internal("deserialize raw segment", e))
+    Ok(records)
 }
 
-/// A raw segment as read for a fetch.
-pub enum RawSegment {
-    /// A chunked segment: only its index has been read.
-    Chunked(ChunkedSegment),
-    /// A segment written before chunks (one zstd stream, or plain): every
-    /// batch, in base-offset order.
-    Canonical(Arc<Vec<crate::canonical_record::CanonicalRecord>>),
-    /// The older `Segment` container.
-    Legacy(Box<crate::Segment>),
-}
-
-/// A chunked raw segment's index, with what is needed to read its chunks.
+/// A raw segment's index, with what is needed to read its chunks.
 pub struct ChunkedSegment {
     key: String,
     data_start: u64,
@@ -251,32 +220,21 @@ fn batch_bytes(c: &crate::canonical_record::CanonicalRecord) -> usize {
         })
 }
 
-/// Read a raw segment for a fetch. A chunked segment costs one ranged read
-/// of its head (its chunks are read as the fetch needs them,
-/// [`ChunkedSegment::read_range`]); an older one is read and decoded whole.
-pub async fn read_raw_segment(store: &dyn ObjectStore, key: &str) -> chronik_common::Result<RawSegment> {
+/// Read a raw segment's index for a fetch: one ranged read of its head (two
+/// when the index is larger); its chunks are read as the fetch needs them
+/// ([`ChunkedSegment::read_range`]).
+pub async fn read_raw_segment(store: &dyn ObjectStore, key: &str) -> chronik_common::Result<ChunkedSegment> {
     let read_err = |e| internal(&format!("read raw segment {key}"), e);
     let head = store.get_range(key, 0, RAW_SEGMENT_HEAD_BYTES).await.map_err(read_err)?;
-    match parse_chunked_head(&head)? {
-        Some(Ok((chunks, data_start))) => {
-            return Ok(RawSegment::Chunked(ChunkedSegment { key: key.to_string(), data_start, chunks }))
-        }
-        Some(Err(needed)) => {
-            let head = store.get_range(key, 0, needed).await.map_err(read_err)?;
-            if let Some(Ok((chunks, data_start))) = parse_chunked_head(&head)? {
-                return Ok(RawSegment::Chunked(ChunkedSegment { key: key.to_string(), data_start, chunks }));
-            }
-            return Err(internal(&format!("raw segment {key}"), "index unreadable"));
-        }
-        None => {}
+    let parsed = match parse_chunked_head(&head)? {
+        Some(Err(needed)) => parse_chunked_head(&store.get_range(key, 0, needed).await.map_err(read_err)?)?,
+        parsed => parsed,
+    };
+    match parsed {
+        Some(Ok((chunks, data_start))) => Ok(ChunkedSegment { key: key.to_string(), data_start, chunks }),
+        Some(Err(_)) => Err(internal(&format!("raw segment {key}"), "index unreadable")),
+        None => Err(internal(&format!("raw segment {key}"), "not a chunked raw segment")),
     }
-    let data = if (head.len() as u64) < RAW_SEGMENT_HEAD_BYTES { head } else { store.get(key).await.map_err(read_err)? };
-    if let Ok(segment) = crate::Segment::deserialize(data.clone()) {
-        return Ok(RawSegment::Legacy(Box::new(segment)));
-    }
-    let mut records = decode_raw_segment(&data)?;
-    records.sort_by_key(|c| c.base_offset);
-    Ok(RawSegment::Canonical(Arc::new(records)))
 }
 
 /// One raw segment in the archive.
@@ -734,13 +692,6 @@ mod tests {
         Arc::from(ObjectStoreFactory::create(config).await.unwrap())
     }
 
-    fn canonical(seg: RawSegment) -> Arc<Vec<CanonicalRecord>> {
-        match seg {
-            RawSegment::Canonical(c) => c,
-            RawSegment::Legacy(_) | RawSegment::Chunked(_) => panic!("expected canonical records"),
-        }
-    }
-
     /// A fetch reads the WalIndexer's segment as its batches in offset order,
     /// whatever order they were written in.
     #[tokio::test]
@@ -751,10 +702,8 @@ mod tests {
         let mut written = batches(3);
         written.reverse();
         store.put(&key, bytes::Bytes::from(encode_raw_segment(&written).unwrap())).await.unwrap();
-        let read = match read_raw_segment(store.as_ref(), &key).await.unwrap() {
-            RawSegment::Chunked(seg) => std::sync::Arc::new(seg.read_range(store.as_ref(), 0, i64::MAX, usize::MAX).await.unwrap()),
-            other => canonical(other),
-        };
+        let seg = read_raw_segment(store.as_ref(), &key).await.unwrap();
+        let read = seg.read_range(store.as_ref(), 0, i64::MAX, usize::MAX).await.unwrap();
         assert_eq!(read.iter().map(|c| c.base_offset).collect::<Vec<_>>(), vec![0, 100, 200]);
         assert_eq!(read[1].records[5].value.as_deref(), written[1].records[5].value.as_deref());
     }
@@ -805,23 +754,18 @@ mod tests {
         assert_eq!(retention_start(&segs[..1], &[], Some(0), Some(0), now), None);
     }
 
-    /// Written chunked and compressed, read back identical; segments written
-    /// as one zstd stream (up to v2.20.11) and plain (up to v2.19.2) still read.
+    /// Written chunked and compressed, read back identical.
     #[test]
-    fn raw_segments_round_trip_and_older_formats_still_read() {
+    fn raw_segments_round_trip() {
         let records = batches(20);
         let plain = bincode::serialize(&records).unwrap();
         let encoded = encode_raw_segment(&records).unwrap();
         assert!(encoded.starts_with(RAW_SEGMENT_CHUNKED_MAGIC));
-        let mut stream = RAW_SEGMENT_ZSTD_MAGIC.to_vec();
-        zstd::stream::copy_encode(plain.as_slice(), &mut stream, RAW_SEGMENT_ZSTD_LEVEL).unwrap();
-        assert_eq!(bincode::serialize(&decode_raw_segment(&stream).unwrap()).unwrap(), plain);
         assert!(encoded.len() * 4 < plain.len(), "{} compressed vs {} plain", encoded.len(), plain.len());
         assert_eq!(bincode::serialize(&decode_raw_segment(&encoded).unwrap()).unwrap(), plain);
-        assert_eq!(bincode::serialize(&decode_raw_segment(&plain).unwrap()).unwrap(), plain);
+        assert!(decode_raw_segment(&plain).is_err(), "only chunked segments are read");
         // An empty segment, and garbage, behave.
         assert!(decode_raw_segment(&encode_raw_segment(&[]).unwrap()).unwrap().is_empty());
-        assert!(decode_raw_segment(b"CHRNKZ1\nnot zstd").is_err());
         assert!(decode_raw_segment(b"CHRNKC1\n\x40\x00\x00\x00short").is_err());
     }
 
@@ -859,7 +803,7 @@ mod tests {
         let store = local_store(dir.path()).await;
         let key = archived_segment_key("chunk-t", 0, 0, 59_999);
         store.put(&key, bytes::Bytes::from(encode_raw_segment(&big_batches()).unwrap())).await.unwrap();
-        let RawSegment::Chunked(seg) = read_raw_segment(store.as_ref(), &key).await.unwrap() else { panic!("chunked") };
+        let seg = read_raw_segment(store.as_ref(), &key).await.unwrap();
         let got = seg.read_range(store.as_ref(), 30_050, i64::MAX, 1).await.unwrap();
         assert_eq!(got.first().map(|c| c.base_offset), Some(30_000), "starts at the batch holding the offset");
         assert!(got.windows(2).all(|w| w[0].base_offset < w[1].base_offset));
@@ -880,23 +824,10 @@ mod tests {
         records.push(late);
         let key = archived_segment_key("ooo-t", 0, 0, 59_999);
         store.put(&key, bytes::Bytes::from(encode_raw_segment(&records).unwrap())).await.unwrap();
-        let RawSegment::Chunked(seg) = read_raw_segment(store.as_ref(), &key).await.unwrap() else { panic!("chunked") };
+        let seg = read_raw_segment(store.as_ref(), &key).await.unwrap();
         let got = seg.read_range(store.as_ref(), 900, i64::MAX, 1).await.unwrap();
         let bases: Vec<i64> = got.iter().take(3).map(|c| c.base_offset).collect();
         assert_eq!(bases, vec![900, 1000, 1100], "the late batch is found and ordered");
-    }
-
-    /// A segment of an older format is read whole.
-    #[tokio::test]
-    async fn an_older_segment_is_read_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = local_store(dir.path()).await;
-        let plain = bincode::serialize(&big_batches()).unwrap();
-        let mut stream = RAW_SEGMENT_ZSTD_MAGIC.to_vec();
-        zstd::stream::copy_encode(plain.as_slice(), &mut stream, RAW_SEGMENT_ZSTD_LEVEL).unwrap();
-        let key = archived_segment_key("old-t", 0, 0, 59_999);
-        store.put(&key, bytes::Bytes::from(stream)).await.unwrap();
-        assert_eq!(canonical(read_raw_segment(store.as_ref(), &key).await.unwrap()).len(), 600);
     }
 
     #[test]
