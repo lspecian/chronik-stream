@@ -1,18 +1,19 @@
 # Bare-Metal Performance
 
 Produce throughput and latency for a 3-node Chronik cluster on dedicated
-hardware (three Dell R630s), with replication active. **Round-trip figures
-re-measured 2026-11-28 on v2.20.10**; sections marked *2026-08* are from the
-previous measurement and were not repeated. The **10 GbE section (2026-12-04 to 12-06)**
-has clients inside the cluster and pipelined producers: on v2.22.1 with data on
-the PERC disks, 3.20M msg/s at 256 B `acks=0`, 810,581 at `acks=1` and 730,348
-at `acks=all`; round trip 466,049 / 147,503 / 239,036.
+hardware (three Dell R630s), with replication active. **Every figure in the
+1 GbE and 10 GbE matrices was re-measured 2026-12-14/15 on v2.23.1**; the
+previous measurements are kept beside them. Sections marked *2026-08* are from
+an older measurement and were not repeated. On 10 GbE with clients inside the
+cluster and data on the PERC disks, v2.23.1 pipelines 3.22M msg/s at 256 B
+`acks=0`, 835,158 at `acks=1` and 692,020 at `acks=all`; round trip 483,363 /
+338,776 / 188,175.
 
-| 256 B, 1024 producers, broker data on the PERC disk | msg/s | p99 |
+| 256 B, 1024 producers, 1 GbE, broker data on the PERC disk | msg/s | p99 |
 |---|---:|---:|
-| `acks=0` | 336,049 | 8.6 ms |
-| `acks=1` | 91,640 | 30.6 ms |
-| `acks=all` | 96,572 | 23.2 ms |
+| `acks=0` | 318,676 | 11.3 ms |
+| `acks=1` | 149,355 | 23.3 ms |
+| `acks=all` | 149,156 | 21.6 ms |
 
 All figures are the median of three runs on a freshly started cluster, with the
 individual samples published beside them.
@@ -27,41 +28,50 @@ default WAL profile. Load generated from a fourth machine (a laptop on the same
 1 GbE switch), so no broker shares a host with the client.
 `BAREMETAL_REMOTE=/storage/chronik-baremetal tests/cluster/baremetal.sh all`.
 
-### 256-byte messages
+### 256-byte messages (v2.23.1, 2026-12-14)
 
-| `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) |
-|---|---:|---:|---:|---:|---|
-| `0` | **336,049 msg/s** | 82.04 MB/s | 8.60 ms | 665 Mbit/s | 332,281 · 336,049 · 341,584 |
-| `1` | **91,640 msg/s** | 22.37 MB/s | 30.61 ms | 366 Mbit/s | 90,622 · 96,274 · 91,640 |
-| `all` | **96,572 msg/s** | 23.58 MB/s | 23.23 ms | 354 Mbit/s | 96,572 · 100,783 · 71,306 |
+| `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) | v2.20.10 |
+|---|---:|---:|---:|---:|---|---:|
+| `0` | **318,676 msg/s** | 77.80 MB/s | 11.29 ms | 925 Mbit/s | 287,603 · 323,143 · 318,676 | 336,049 |
+| `1` | **149,355 msg/s** | 36.46 MB/s | 23.30 ms | 553 Mbit/s | 149,355 · 140,296 · 150,732 | 91,640 |
+| `all` | **149,156 msg/s** | 36.42 MB/s | 21.60 ms | 522 Mbit/s | 149,156 · 141,557 · 149,276 | 96,572 |
 
-### 1 KB messages
+### 1 KB messages (v2.23.1, 2026-12-14)
 
-| `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) |
-|---|---:|---:|---:|---:|---|
-| `0` | **91,554 msg/s** | 89.41 MB/s | 29.97 ms | 709 Mbit/s | 90,991 · 92,562 · 91,554 |
-| `1` | **67,950 msg/s** | 66.36 MB/s | 66.50 ms | 659 Mbit/s | 67,950 · 63,246 · 68,764 |
-| `all` | **38,114 msg/s** | 37.22 MB/s | 52.00 ms | 476 Mbit/s | 38,538 · 37,812 · 38,114 |
+| `acks` | throughput | bandwidth | p99 | leader NIC peak | samples (msg/s) | v2.20.10 |
+|---|---:|---:|---:|---:|---|---:|
+| `0` | **91,120 msg/s** | 88.98 MB/s | 34.98 ms | 952 Mbit/s | 91,520 · 91,120 · 88,296 | 91,554 |
+| `1` | **73,497 msg/s** | 71.78 MB/s | 52.96 ms | 880 Mbit/s | 73,675 · 73,497 · 55,250 | 67,950 |
+| `all` | **64,316 msg/s** | 62.81 MB/s | 36.45 ms | 759 Mbit/s | 64,316 · 64,348 · 63,911 | 38,114 |
 
-At 256 B, `acks=all` matches `acks=1`: each producer's wait is the leader's
-fsync either way, and the follower round trip overlaps it. At 1 KB, `acks=all`
-runs at 56% of `acks=1`.
+`acks=0` is bound by the link: the leader's NIC peaked at 925 and 952 Mbit/s
+of 1 Gbit, so it cannot go faster here, and 256 B is within the spread of its
+samples of v2.20.10's figure. `acks=1` and `acks=all` rose 54–69% (8% at 1 KB
+`acks=1`, which now peaks at 880 Mbit/s): v2.22.0 stores each batch in the WAL
+once instead of three times, v2.22.1 finds a follower's offset in the in-memory
+log tail by binary search, and v2.22.2 lets an `acks=1` produce wait for its
+own commit receipt and serves follower fetches from that tail without copying
+it under the commit lock. At 256 B `acks=all` matches
+`acks=1`: each producer's wait is the leader's fsync either way, and the
+follower round trip overlaps it; at 1 KB it runs at 88% of `acks=1` (56% on
+v2.20.10).
 
-### Against the previous measurement (2026-08, v2.11.0)
+### Against the previous measurements
 
-| | 2026-08 | 2026-11-28 | |
-|---|---:|---:|---:|
-| 256 B `acks=0` | 162,230 | 336,049 | 2.1× |
-| 256 B `acks=1` | 42,804 | 91,640 | 2.1× |
-| 256 B `acks=all` | 18,589 | 96,572 | 5.2× |
-| 1 KB `acks=0` | 72,451 | 91,554 | 1.3× |
-| 1 KB `acks=1` | 12,727 | 67,950 | 5.3× |
-| 1 KB `acks=all` | 10,624 | 38,114 | 3.6× |
+| | 2026-08 (v2.11.0) | 2026-11-28 (v2.20.10) | 2026-12-14 (v2.23.1) | vs 2026-08 |
+|---|---:|---:|---:|---:|
+| 256 B `acks=0` | 162,230 | 336,049 | 318,676 | 2.0× |
+| 256 B `acks=1` | 42,804 | 91,640 | 149,355 | 3.5× |
+| 256 B `acks=all` | 18,589 | 96,572 | 149,156 | 8.0× |
+| 1 KB `acks=0` | 72,451 | 91,554 | 91,120 | 1.3× |
+| 1 KB `acks=1` | 12,727 | 67,950 | 73,497 | 5.8× |
+| 1 KB `acks=all` | 10,624 | 38,114 | 64,316 | 6.1× |
 
 The August run kept broker data in the home directory, on the root volume; the
-same PERC controller fronts both, so the storage is comparable. The gains are
-the replication and produce-path fixes since (v2.16–v2.17: follower lag bound,
-acks=all fencing; v2.20.10: the produce-order fix below).
+same PERC controller fronts both, so the storage is comparable. The gains to
+2026-11-28 are the replication and produce-path fixes (v2.16–v2.17: follower
+lag bound, acks=all fencing; v2.20.10: the produce-order fix below); those
+since are the WAL and replication changes above.
 
 ### A regression this benchmark found
 
@@ -80,7 +90,8 @@ request (CHANGELOG 2.20.10).
 
 Each Dell has two SATA SSDs behind a PERC H730P RAID controller with a
 non-volatile write cache, and a consumer NVMe SSD (Kingston NV3 / Crucial P3,
-T500 — no power-loss protection). The same benchmark with broker data on the
+T500 — no power-loss protection). The same benchmark (2026-11-28, v2.20.10, not
+repeated) with broker data on the
 NVMe:
 
 | | PERC `/storage` | NVMe `/nvme` | NVMe vs PERC |
@@ -128,7 +139,7 @@ time): 649,017 messages in ~4 minutes, every one landed (broker end offsets grew
 by exactly what the clients sent), HTTP produce latency p50 14–29 ms, p95
 300–390 ms, no failed requests. This is a load test, not a ceiling test.
 
-## On 10 GbE, clients inside the cluster (2026-12-04 to 12-06)
+## On 10 GbE, clients inside the cluster (2026-12-04 to 12-15)
 
 The Dells' pod network moved to 10 GbE (each node's 10 GbE port is the active
 link of an active-backup bond; 9.3 Gbit/s node to node). Measured on a
@@ -254,6 +265,38 @@ v2.22.0 itself measured 20,572 msg/s round trip at 256 B `acks=1` (p99 over
 400 ms): a follower's read of the in-memory log tail walked it from the
 oldest record, under the lock every produce takes, and v2.22.0 had made that
 tail three times longer. v2.22.1 finds the offset by binary search.
+
+**The whole matrix again on v2.23.1 (2026-12-15).** Same cluster, PERC disks,
+harness, gate and three rounds as the v2.22.1 matrix, image
+`ghcr.io/lspecian/chronik-stream:2.23.1`. All 36 runs landed every record they
+sent, with no `acks=all` refusals and no broker restarts.
+
+| round trip | msg/s (median) | rounds 1 · 2 · 3 | worst p99 (median run) | v2.22.1 |
+|---|---:|---|---:|---:|
+| 256 B `acks=0` | **483,363** | 539,611 · 469,015 · 483,363 | 28 ms | 466,049 |
+| 256 B `acks=1` | **338,776** | 380,633 · 300,835 · 338,776 | 9 ms | 147,503 |
+| 256 B `acks=all` | **188,175** | 179,074 · 188,175 · 271,008 | 42 ms | 239,036 |
+| 1 KB `acks=0` | **229,334** | 270,827 · 223,563 · 229,334 | 45 ms | 206,056 |
+| 1 KB `acks=1` | **127,934** | 142,629 · 112,440 · 127,934 | 30 ms | 94,814 |
+| 1 KB `acks=all` | **116,771** | 88,569 · 116,771 · 124,390 | 62 ms | 130,474 |
+
+| pipelined | msg/s (median) | rounds 1 · 2 · 3 | MB/s (median) | v2.22.1 |
+|---|---:|---|---:|---:|
+| 256 B `acks=0` | **3,222,180** | 3,188,927 · 3,356,542 · 3,222,180 | 787 | 3,197,094 |
+| 256 B `acks=1` | **835,158** | 780,147 · 835,158 · 867,060 | 204 | 810,581 |
+| 256 B `acks=all` | **692,020** | 673,253 · 692,020 · 702,418 | 169 | 730,348 |
+| 1 KB `acks=0` | **577,136** | 523,879 · 577,136 · 608,403 | 564 | 578,100 |
+| 1 KB `acks=1` | **199,655** | 203,505 · 196,051 · 199,655 | 195 | 193,481 |
+| 1 KB `acks=all` | **172,624** | 171,473 · 175,700 · 172,624 | 169 | 170,368 |
+
+Round-trip `acks=1` is 35% (1 KB) to 130% (256 B) above v2.22.1: v2.22.2 lets
+an `acks=1` produce wait for its own commit receipt instead of a task the
+commit callback spawned, which had left many requests waiting ~17 ms. It now
+runs above `acks=all`, as it should. Round-trip `acks=all` came out 10–20%
+below v2.22.1, but its rounds spread wide (179,074 to 271,008 at 256 B, the
+highest above v2.22.1's median), so no change is claimed either way. The
+pipelined rows are within 5% of v2.22.1; `acks=1` and `acks=all` stay at
+the PERC volume's ~200 MB/s.
 
 **`acks=0` faster than the disk.** Before this build, pipelined `acks=0` at
 these rates grew the brokers' memory until the kernel killed them: nothing

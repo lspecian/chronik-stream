@@ -1,6 +1,41 @@
 # Scale Validation Report
 
-> **Historical measurement (below the re-measurement) — February–March 2026, v2.2–v2.4.** Taken before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders were Python; the Thunderbird scale test was re-run on 2026-11-28 with a shell loader (next section).
+> **Historical measurement (below the re-measurement) — February–March 2026, v2.2–v2.4.** Taken before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders were Python; the Thunderbird scale test was re-run with a shell loader on 2026-11-28 and 2026-12-14 (next sections).
+
+## Re-measured 2026-12-14 (v2.23.1, clients inside the cluster)
+
+The same shape as the 2026-11-28 run below: a dedicated 3-node ChronikCluster
+`scale-v2231` on the Dells (one broker per node, data on the second PERC
+volume), next to the live clusters, k6 pods on the same nodes, 1 GbE.
+
+**Thunderbird logs, 16,601,745 records, 3 partitions, searchable and
+columnar.** Loaded in 128 s by one kcat producer (about 129,700 records/s;
+222 s on v2.20.10). Mixed mode as below (60% text, 40% SQL), 4 runners ramping
+to 1,000 virtual users:
+
+| | throughput | p50 | p95 | errors | v2.20.10 |
+|---|---:|---:|---:|---:|---|
+| text, v2.23.1 | ~1,770 q/s | 16 ms | 138 ms | 0, but some pages partial (below) | 509 q/s, 163 / 321 ms |
+| SQL, v2.23.1 | ~1,116 q/s | 169 ms | 1.4 s | **5.3%** (16,945 × 503) | 339 q/s, 840 ms / 4.5 s |
+| text, v2.23.1 + PR #177 | ~1,723 q/s | 6 ms | 39 ms | 0 | |
+| SQL, v2.23.1 + PR #177 | ~1,147 q/s | 236 ms | 1.29 s | 0 of 309,597 | |
+
+Text throughput is 3.4× and SQL 3.3× the v2.20.10 figures, at lower latency.
+
+**This run found a bug, fixed in PR #177 (after v2.23.1).** A node fans each
+query out to its peers over HTTP, and the client kept at most four idle
+connections per peer. At 1,000 virtual users every burst opened new ones and
+closed them after, until about 56,000 sockets sat in `TIME_WAIT` and new
+connections to peers failed: SQL answered 503 and text searches returned the
+pages of the nodes they could reach. The client now keeps every connection it
+opens for 90 s of idleness. With the fix the same load left 49–368 sockets in
+`TIME_WAIT` per node, and a diagnostic pass of 458,804 SQL queries and 688,924
+text pages had no error and no partial page.
+
+**Vector and hybrid not re-measured.** The embedding server was down for
+about 15 minutes of the index build, so the indexes held 18,208 and 19,744 of
+20,000 vectors; figures from an incomplete index are not published. The
+2026-11-28 figures below stand.
 
 ## Re-measured 2026-11-28 (v2.20.10, clients inside the cluster)
 

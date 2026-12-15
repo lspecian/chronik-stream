@@ -1,6 +1,6 @@
 # Baseline Performance
 
-**Throughput measured 2026-12-06 on v2.22.1** (round-trip and batched;
+**Throughput measured 2026-12-14 on v2.23.1** (round-trip and batched;
 single-record latency 2026-11-28 on v2.20.10) at 1024 producers, with the io_uring WAL path disabled.
 The previous measurement (2026-08-13/16) is kept at the bottom for comparison.
 
@@ -59,18 +59,23 @@ No replication to do, so this is the ceiling of the local write path.
 
 | acks | throughput | p99 | samples |
 |---|---:|---:|---|
-| 0 | **936,276 msg/s** (228.58 MB/s) | 3.46 ms | 936,276 · 952,909 · 921,411 |
-| 1 | **364,430 msg/s** (88.97 MB/s) | 6.46 ms | 364,939 · 362,993 · 364,430 |
-| all | **353,372 msg/s** (86.27 MB/s) | 6.82 ms | 353,372 · 358,162 · 294,209 |
+| 0 | **865,250 msg/s** (211.24 MB/s) | 5.92 ms | 847,159 · 876,855 · 865,250 |
+| 1 | **289,339 msg/s** (70.64 MB/s) | 15.93 ms | 337,021 · 156,046 · 289,339 |
+| all | **340,269 msg/s** (83.07 MB/s) | 11.49 ms | 340,269 · 341,457 · 337,897 |
 
-`acks=1` and `acks=all` are level, and that is correct: with no followers the
-in-sync set is the leader alone, so `acks=all` waits for its own fsync and
-nothing more. The remaining **2.6× gap to `acks=0`** is that fsync.
+`acks=1` and `acks=all` should be level: with no followers the in-sync set
+is the leader alone, so `acks=all` waits for its own fsync and nothing more.
+The remaining **2.5× gap to `acks=0`** is that fsync. `acks=1` came in below
+`acks=all` here because of one low run (156,046); its other two (337,021 and
+289,339) bracket `acks=all`.
 
-`acks=0` is 15% below v2.20.10's 1,097,474. v2.22.0 measured 962,296 on this
-box and beat v2.21.1 in four alternating rounds (819K–1.03M against
-587K–713K), so the drop came between v2.20.10 and v2.21.1; it is not yet
-explained.
+Against v2.22.1 the single-node rows are 4–21% lower. In alternating A/B
+rounds of the two release binaries (`perf_ab_single.sh`) the gap was 5–11%;
+v2.23.0 doubled the archive builds the indexer runs at once (half the cores,
+up to 16), which on this box likely compete with the client and broker in a
+30 s run. The produce path itself did not change for uncompressed records.
+`acks=0` is still below v2.20.10's 1,097,474, a drop that came between
+v2.20.10 and v2.21.1 and is not explained.
 
 ## Three nodes, RF=3, min_insync_replicas=2
 
@@ -78,18 +83,19 @@ Follower-pull replication running; every record reaches all three nodes.
 
 | acks | throughput | p99 | samples |
 |---|---:|---:|---|
-| 0 | **253,982 msg/s** (62.01 MB/s) | 18.88 ms | 240,074 · 257,955 · 253,982 |
-| 1 | **141,704 msg/s** (34.60 MB/s) | 24.37 ms | 139,191 · 141,704 · 158,514 |
-| all | **135,579 msg/s** (33.10 MB/s) | 27.49 ms | 135,579 · 137,400 · 81,306 |
+| 0 | **267,766 msg/s** (65.37 MB/s) | 20.99 ms | 274,796 · 267,766 · 256,215 |
+| 1 | **120,352 msg/s** (29.38 MB/s) | 37.76 ms | 119,191 · 120,352 · 150,087 |
+| all | **122,061 msg/s** (29.80 MB/s) | 39.52 ms | 122,061 · 119,819 · 130,947 |
 
-`acks=all` costs **4% over `acks=1`** here (18% on v2.20.10, 2.1× in August). The
+`acks=all` is level with `acks=1` here (4% below on v2.22.1, 18% on v2.20.10,
+2.1× in August). The
 difference is the follower side: a follower that was measurably behind used to
 be ejected from the in-sync set by a record-count bound (`CHRONIK_REPLICA_LAG_MAX_ENTRIES`,
 10,000 by default until v2.17.0), and every ejection and re-admission stalled
 `acks=all` writes. The bound is now time-based, as in Kafka. The 10× low
 outliers the August table flagged (7,758 and 6,277 msg/s, one run in three) did
-not recur; the lowest sample here is 81,306 against 135,579: one run in three still
-comes in low, by 1.7×.
+not recur: the samples here sit within 10% of their median, except one high
+`acks=1` run (150,087).
 
 Single-record latency on this cluster (`tests/cluster/acks_all_latency.sh`):
 
@@ -107,9 +113,9 @@ per request instead of waiting per message (`tests/cluster/perf_replication.sh`,
 
 | acks | throughput |
 |---|---:|
-| 0 | 1,219,512 msg/s |
-| 1 | 966,183 msg/s |
-| all | 921,658 msg/s |
+| 0 | 1,075,268 msg/s |
+| 1 | 980,392 msg/s |
+| all | 970,873 msg/s |
 
 All three stored 200,001 records with zero client errors. These answer a
 different question — how fast the broker ingests when the client batches — and
@@ -117,17 +123,17 @@ should never be compared against the round-trip table above.
 
 ## Against the August measurement
 
-| | 2026-08-13/16 | 2026-11-28 (v2.20.10) | 2026-12-06 (v2.22.1) |
-|---|---:|---:|---:|
-| single, acks=0 | 515,903 | 1,097,474 | 936,276 |
-| single, acks=1 | 230,071 | 319,124 | 364,430 |
-| single, acks=all | 222,059 | 310,730 | 353,372 |
-| 3-node, acks=0 | 171,398 | 230,674 | 253,982 |
-| 3-node, acks=1 | 85,948 | 108,234 | 141,704 |
-| 3-node, acks=all | 40,686 | 88,555 | 135,579 |
-| batched, acks=0 | 961,538 | 1,111,111 | 1,219,512 |
-| batched, acks=1 | 772,200 | 680,272 | 966,183 |
-| batched, acks=all | 542,005 | 406,504 | 921,658 |
+| | 2026-08-13/16 | 2026-11-28 (v2.20.10) | 2026-12-06 (v2.22.1) | 2026-12-14 (v2.23.1) |
+|---|---:|---:|---:|---:|
+| single, acks=0 | 515,903 | 1,097,474 | 936,276 | 865,250 |
+| single, acks=1 | 230,071 | 319,124 | 364,430 | 289,339 |
+| single, acks=all | 222,059 | 310,730 | 353,372 | 340,269 |
+| 3-node, acks=0 | 171,398 | 230,674 | 253,982 | 267,766 |
+| 3-node, acks=1 | 85,948 | 108,234 | 141,704 | 120,352 |
+| 3-node, acks=all | 40,686 | 88,555 | 135,579 | 122,061 |
+| batched, acks=0 | 961,538 | 1,111,111 | 1,219,512 | 1,075,268 |
+| batched, acks=1 | 772,200 | 680,272 | 966,183 | 980,392 |
+| batched, acks=all | 542,005 | 406,504 | 921,658 | 970,873 |
 
 **v2.17.0 to v2.20.9 lost half their `acks=0` throughput to a bug**, fixed in
 v2.20.10: every turn a connection's pipelined Produce requests took woke every

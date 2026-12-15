@@ -271,36 +271,37 @@ Stated up front, so you don't have to dig for them:
 
 ## Benchmarks and Validation
 
-### Search Latency vs OpenSearch (v2.21.0, 2026-12-01)
+### Search Latency vs OpenSearch (v2.23.1, 2026-12-14)
 
 p50 latency under load:
 
 | p50 | Chronik | OpenSearch 2.19.1 |
 |---|---|---|
-| query rounds in 60 s | **57,846** | 14,696 |
-| match (text) | **0.59 ms** | 0.93 ms |
-| term | **0.47 ms** | 16.94 ms |
-| bool (text + filter) | **0.49 ms** | 4.39 ms |
-| match_all | **0.29 ms** | 0.70 ms |
-| range + terms aggregation | **0.19 ms** | 0.48 ms |
-| date_histogram | **4.90 ms** | 6.76 ms |
+| query rounds in 60 s | **59,314** | 14,636 |
+| match (text) | **0.62 ms** | 0.96 ms |
+| term | **0.57 ms** | 17.19 ms |
+| bool (text + filter) | **0.55 ms** | 4.51 ms |
+| match_all | **0.32 ms** | 0.71 ms |
+| range + terms aggregation | **0.17 ms** | 0.50 ms |
+| date_histogram | **4.60 ms** | 6.57 ms |
 
 | 10M-record burst | Chronik | OpenSearch |
 |---|---|---|
-| ingest | 23.3 s (Kafka, 8 producers) | 32.5 s (`_bulk`, 8 senders) |
-| last record searchable after the burst | 45.5 s | 1.3 s |
-| disk | 3.3 GB | 2.2 GB |
-| memory (RSS) | 6.3 GB | 7.1 GB |
+| ingest | 14.7 s (Kafka, 8 producers) | 32.7 s (`_bulk`, 8 senders) |
+| ingest CPU | 161.5 s | 296.8 s |
+| last record searchable after the burst | 32.4 s | 1.9 s |
+| disk | 2.65 GB | 2.29 GB |
+| memory (RSS) | 5.2 GB | 7.5 GB |
 
-**Method:** 10M synthetic log records, one Chronik node, one partition, 3 archives; 8 virtual users (k6) for 60 s; same machine, same day, OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap. Once every record was searchable, both answered the selective checks identically (5,059 / 20,148 / 2,038 hits; a 1-minute `date_histogram` over all records summing to 10,000,001). Hardware: AMD Ryzen 9 5900HX (8C/16T), 30 GB, NVMe, Linux 7.0. Query latency is unchanged from v2.20.9 (2026-11-28: 0.58 / 0.47 / 0.48 / 0.28 / 4.84 ms for match / term / bool / match_all / date_histogram).
+**Method:** 10M synthetic log records, one Chronik node, one partition, 2 archives; 8 virtual users (k6) for 60 s; same machine, same day, OpenSearch 2.19.1 in Docker with an explicit mapping and a 4 GB heap. Once every record was searchable, both answered the selective checks identically (5,059 / 20,148 / 2,038 hits; a 1-minute `date_histogram` over all records summing to 10,000,001). Hardware: AMD Ryzen 9 5900HX (8C/16T), 30 GB, NVMe, Linux 7.0. Query latency is within 0.1 ms of v2.21.0 (2026-12-01: 0.59 / 0.47 / 0.49 / 0.29 / 4.90 ms for match / term / bool / match_all / date_histogram), with 3% more query rounds; ingest went from 23.3 s to 14.7 s and the burst became searchable in 32.4 s instead of 45.5 s.
 
 **Caveats:**
 
 - One machine.
 - Synthetic corpus (a 2,000-word vocabulary, many score ties). Chronik's newest-first early termination benefits most on exactly this shape.
-- Chronik's archives were merged (3) and written newest-first; OpenSearch was **not** force-merged.
+- Chronik's archives were merged (2) and written newest-first; OpenSearch was **not** force-merged (61 segments).
 - The same few query bodies repeat for 60 s. Chronik caches per-archive count/aggregation results (`CHRONIK_SEARCH_RESULT_CACHE_BYTES`, 64 MB default); OpenSearch's request cache only applies to `size: 0`.
-- **Freshness is the trade-off.** After the 10M burst, a marker record sent last was searchable after 45.1 s on Chronik vs 0.4 s on OpenSearch, and every record after 45.5 s vs 1.3 s. The in-memory hot index holds at most `CHRONIK_HOT_TEXT_HARD_MAX_DOCS` (1M by default) records no archive covers yet per partition; past that a burst becomes searchable at the rate archives are built. (Earlier figures, 16.6 s and 58.6 s, came from a hot index whose commits stalled under load, which made a burst searchable all at once or very late and let it grow past its memory cap.) A burst spread over more partitions archives in parallel. With the opt-in `searchable.throttle.enabled` topic config every record stayed searchable during a burst, at ~4.5× slower ingest (measured 2026-11-25, not re-taken).
+- **Freshness is the trade-off.** After the 10M burst, a marker record sent last was searchable after 31.5 s on Chronik vs 1.0 s on OpenSearch, and every record after 32.4 s vs 1.9 s. The in-memory hot index holds at most `CHRONIK_HOT_TEXT_HARD_MAX_DOCS` (1M by default) records no archive covers yet per partition; past that a burst becomes searchable at the rate archives are built. (Earlier figures, 16.6 s and 58.6 s, came from a hot index whose commits stalled under load, which made a burst searchable all at once or very late and let it grow past its memory cap.) A burst spread over more partitions archives in parallel. With the opt-in `searchable.throttle.enabled` topic config every record stayed searchable during a burst, at ~4.5× slower ingest (measured 2026-11-25, not re-taken).
 
 **Reproduce:** the scripts are in [tests/search_bench](tests/search_bench) (`gen.sh` builds the deterministic corpus, `run.sh` runs Chronik, `opensearch.sh` runs OpenSearch, `queries.js` is the k6 query mix). They need `KAFKA_HOME`, `kcat`, `jq` and Docker. This run: `gen.sh <dir> 10000000`, then `AGGS=1 SETTLE_SECS=600 CHRONIK_ARCHIVE_MERGE_DELAY_SECS=60 CHRONIK_ARCHIVE_MERGE_INTERVAL_SECS=60 run.sh <binary> <dir> <work>` and `AGGS=1 opensearch.sh <dir> <work>`. The method and intermediate tables are in [docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md](docs/design/SEARCH_PROFILES_AND_ARCHIVE_TIER.md) §11.
 
@@ -323,19 +324,21 @@ Measured on the [WANDS dataset](https://github.com/wayfair/WANDS) (42,994 produc
 
 Run on v2.4.0 (March 2026), before the replication fixes above, on a 3-node bare-metal cluster (Dell Xeon E5-2667v4, 32 cores, 256 GB RAM, 1 GbE, MicroK8s). Kept for history; not re-measured on current releases.
 
-### Streaming Throughput (v2.22.1, 2026-12-06)
+### Streaming Throughput (v2.23.1, 2026-12-14/15)
 
 Produce throughput with `chronik-bench`: 1024 producers, each waiting for its acknowledgement, 256-byte messages, 3 partitions, median of three runs on fresh clusters. One developer machine (Ryzen 9 5900HX, NVMe); the 3-node cluster runs all three brokers on it.
 
 | msg/s | acks=0 | acks=1 | acks=all |
 |---|---:|---:|---:|
-| single node | 936,276 | 364,430 | 353,372 |
-| 3 nodes, RF=3, min ISR 2 | 253,982 | 141,704 | 135,579 |
-| 3 nodes, batched (kcat, 200K × 100 B) | 1,219,512 | 966,183 | 921,658 |
+| single node | 865,250 | 289,339 | 340,269 |
+| 3 nodes, RF=3, min ISR 2 | 267,766 | 120,352 | 122,061 |
+| 3 nodes, batched (kcat, 200K × 100 B) | 1,075,268 | 980,392 | 970,873 |
 
-On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 336,049 / 91,640 / 96,572 msg/s at acks 0 / 1 / all, p99 9 / 31 / 23 ms. v2.17.0–v2.20.9 managed about 1,700 msg/s at acks=1 there (a produce-ordering bug fixed in v2.20.10). On the same Dells over 10 GbE with clients inside the cluster and broker data on the PERC disks (v2.22.1, 2026-12-06): pipelined 3,197,094 / 810,581 / 730,348 msg/s at 256 B acks 0 / 1 / all (acks=1 and all bound by the disks at ~200 MB/s), round trip 466,049 / 147,503 / 239,036. Sustained pipelined acks=all is 735,615 msg/s (median of six runs; ~245K before v2.22.0, when the broker wrote each record to its WAL three times).
+These are 4–21% below v2.22.1's on the same machine (936,276 / 364,430 / 353,372 single node; 253,982 / 141,704 / 135,579 on 3 nodes), except 3-node acks=0, and one single-node acks=1 run came in at 156,046. The client and brokers share the machine, and since v2.23.0 the indexer builds twice as many archives at once (half the cores), which likely takes a larger share of the machine during a run (not measured separately).
 
-Single-record `acks=all` latency on the 3-node cluster: 13 ms (`acks=1`: 12 ms). Method, samples and the comparison with the August measurement: [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md). Dell cluster, in-cluster clients and storage comparison: [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
+On three Dell servers over 1 GbE (one broker each, the client on a fourth machine, broker data on the PERC disk): 318,676 / 149,355 / 149,156 msg/s at acks 0 / 1 / all, p99 11 / 23 / 22 ms (acks=0 is bound by the link; acks=1 and all were 91,640 and 96,572 on v2.20.10). On the same Dells over 10 GbE with clients inside the cluster and broker data on the PERC disks: pipelined 3,222,180 / 835,158 / 692,020 msg/s at 256 B acks 0 / 1 / all (acks=1 and all bound by the disks at ~200 MB/s), round trip 483,363 / 338,776 / 188,175 (acks=1 was 147,503 on v2.22.1). Sustained pipelined acks=all is 735,615 msg/s (v2.22.1, median of six runs; ~245K before v2.22.0, when the broker wrote each record to its WAL three times).
+
+Single-record `acks=all` latency on the 3-node cluster: 13 ms (`acks=1`: 12 ms; v2.20.10). Method, samples and the earlier measurements: [BASELINE_PERFORMANCE.md](BASELINE_PERFORMANCE.md). Dell cluster, in-cluster clients and storage comparison: [BARE_METAL_PERFORMANCE.md](BARE_METAL_PERFORMANCE.md).
 
 ## Use Cases
 
