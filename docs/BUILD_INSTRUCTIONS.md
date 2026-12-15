@@ -47,11 +47,9 @@ cross build --release --bin chronik-server --target x86_64-unknown-linux-gnu
 # Build for Linux ARM64
 cross build --release --bin chronik-server --target aarch64-unknown-linux-gnu
 
-# Build for macOS x86_64
-cross build --release --bin chronik-server --target x86_64-apple-darwin
-
-# Build for macOS ARM64 (Apple Silicon)
-cross build --release --bin chronik-server --target aarch64-apple-darwin
+# macOS: no release binary is published after v2.23.2. Build natively
+# on the Mac with `cargo build --release --bin chronik-server`, or use the
+# Docker image, which is published for linux/arm64.
 ```
 
 ### Option 3: Docker Build
@@ -77,14 +75,6 @@ tar czf chronik-server-v0.7.0-linux-amd64.tar.gz \
 # Linux ARM64
 tar czf chronik-server-v0.7.0-linux-arm64.tar.gz \
   -C target/aarch64-unknown-linux-gnu/release chronik-server
-
-# macOS x86_64
-tar czf chronik-server-v0.7.0-darwin-amd64.tar.gz \
-  -C target/x86_64-apple-darwin/release chronik-server
-
-# macOS ARM64
-tar czf chronik-server-v0.7.0-darwin-arm64.tar.gz \
-  -C target/aarch64-apple-darwin/release chronik-server
 ```
 
 ## Testing the Build
@@ -126,10 +116,6 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
     
     runs-on: ${{ matrix.os }}
     
