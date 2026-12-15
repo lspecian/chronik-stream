@@ -157,7 +157,7 @@ Chronik is not a general-purpose OLAP database, a graph database, a stream proce
 
 ### 1. Start a server
 
-**Binary** (Linux x86_64 shown; also `linux-arm64` and `darwin-arm64`):
+**Binary** (Linux x86_64 shown; also `linux-arm64`. On macOS use the Docker image below, which runs natively on Apple Silicon, or build from source):
 
 ```bash
 curl -L https://github.com/lspecian/chronik-stream/releases/latest/download/chronik-server-linux-amd64.tar.gz | tar xz

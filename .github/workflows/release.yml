@@ -71,12 +71,6 @@ jobs:
             artifact: chronik-server-linux-arm64-gnu
             use_cross: false
             features: "--features memory"
-          # macOS build (ARM only - Intel is deprecated)
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: chronik-server-darwin-arm64
-            use_cross: false
-            features: ""
     
     steps:
       - uses: actions/checkout@v4
@@ -109,11 +103,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler cmake
 
-      - name: Install protoc (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install protobuf
-
       - name: Install cross
         if: matrix.use_cross
         run: |
@@ -132,9 +121,9 @@ jobs:
         env:
           RUSTC_WRAPPER: ""  # sccache off for cross-target builds
           # librdkafka's CMakeLists still declares a pre-3.5 cmake_minimum_required,
-          # and CMake 4 (shipped on macos-latest) removed that compatibility. Ubuntu
-          # 24.04 is still on CMake 3.28, so this only bites the macOS build today —
-          # but it will bite any runner that moves to CMake 4. This is the escape
+          # and CMake 4 removed that compatibility. Ubuntu 24.04 is still on CMake
+          # 3.28, so this only matters once a runner moves to CMake 4 (macos-latest
+          # did, while it was still in the matrix). This is the escape
           # hatch CMake itself suggests. Only the `memory` builds reach librdkafka.
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
@@ -144,7 +133,7 @@ jobs:
       # The `chronik` developer CLI (Ontology SDK) pulls chronik-ontology ->
       # rdkafka -> librdkafka, which only compiles on a NATIVE build (never the
       # cross/musl targets). So it ships alongside chronik-server on the native
-      # artifacts (gnu + darwin) only.
+      # artifacts (gnu) only.
       #
       # Non-blocking, because this step links a C library against whatever
       # OpenSSL the runner image happens to ship, and that drifts underneath us.
@@ -347,7 +336,7 @@ jobs:
             #### Binary Downloads
             - Linux AMD64: `chronik-server-linux-amd64.tar.gz`
             - Linux ARM64: `chronik-server-linux-arm64.tar.gz`
-            - macOS ARM64: `chronik-server-darwin-arm64.tar.gz`
+            - macOS: use the Docker image (it is published for linux/arm64 and runs natively on Apple Silicon), or build from source with `cargo build --release --bin chronik-server`
             
             ### Verification
             All binaries include SHA256 checksums for verification.

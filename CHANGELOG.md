@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **No macOS release binary.** Releases ship Linux binaries (amd64, arm64; gnu
+  and musl) and the Docker image, published for linux/amd64 and linux/arm64.
+  On a Mac, run the image (arm64 runs natively on Apple Silicon) or build
+  from source with `cargo build --release --bin chronik-server`. The macOS
+  build was about one download per release and the slowest job: GitHub's
+  macOS runners held v2.23.2 back by over an hour.
+
 ## [2.23.2] - 2026-12-15
 
 ### Fixed
