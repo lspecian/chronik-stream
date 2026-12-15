@@ -271,6 +271,10 @@ Stated up front, so you don't have to dig for them:
 
 ## Benchmarks and Validation
 
+### SearchBench: 1B log records on S3 (v2.23.1, 2026-12-14)
+
+On [SearchBench](https://github.com/quickwit-oss/searchbench), Datadog's log-search benchmark (1B OpenTelemetry records on S3, AWS m8gd.4xlarge, 57 scored queries), Chronik measured 930 ms cold and 100 ms hot (geomean). Datadog's published figures for the other engines: Datadog BYOC 515 / 338 ms, ClickHouse 1,343 / 894 ms, OpenSearch 6,089 / 266 ms. Chronik stores the most: 129 GiB, against 25–80 GiB for the others. Our run, not part of Datadog's board; method, caveats and raw results in [docs/benchmarks/SEARCHBENCH.md](docs/benchmarks/SEARCHBENCH.md).
+
 ### Search Latency vs OpenSearch (v2.23.1, 2026-12-14)
 
 p50 latency under load:
