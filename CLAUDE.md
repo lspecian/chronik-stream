@@ -988,9 +988,9 @@ Producer → WAL (fsync) → Response  (~2-10ms)
 
 **Query availability latency**:
 - Kafka Fetch: Immediate
-- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on; measured p50 19 ms / p95 120 ms for a single record, v2.21.0); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
+- Full-text search: < 500ms when hot text index enabled (HP Phase 1, default on; measured p50 18 ms / p95 86 ms for a single record, v2.23.1); falls back to 30–60s cold-only if `CHRONIK_HOT_TEXT_ENABLED=false`
 - SQL queries: ~1s (HotDataBuffer) for recent data, 30-60s for cold Parquet-only topics
-- Vector search: < 150ms with a local embedder, < 500ms with OpenAI (HP Phase 2, default on; measured p50 17 ms / p95 23 ms with a mock embedder, v2.20.10). Falls back to 30–90s if `CHRONIK_HOT_VECTOR_ENABLED=false`.
+- Vector search: < 150ms with a local embedder, < 500ms with OpenAI (HP Phase 2, default on; measured p50 18 ms / p95 20 ms with a mock embedder, v2.23.1). Falls back to 30–90s if `CHRONIK_HOT_VECTOR_ENABLED=false`.
 
 ## Environment Variables
 

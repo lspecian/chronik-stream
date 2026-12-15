@@ -1,6 +1,6 @@
 # Search & Relevance Engine — Performance Validation
 
-> **Historical measurement — not re-run on current releases.** Taken on v2.2–v2.4 (February–March 2026), before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders are Python, which this project no longer runs, and the vector runs need a funded OpenAI key, so it has not been repeated as is. Vector and hybrid search were re-measured on 2026-11-28 with a local embedder: [SCALE_VALIDATION_REPORT.md](SCALE_VALIDATION_REPORT.md#re-measured-2026-11-28-v22010-clients-inside-the-cluster). Current search latency: [README](../README.md#search-latency-vs-opensearch-v2209-2026-11-28); current streaming throughput: [BASELINE_PERFORMANCE.md](../BASELINE_PERFORMANCE.md).
+> **Historical measurement — not re-run on current releases.** Taken on v2.2–v2.4 (February–March 2026), before the replication fixes of v2.12 and the search/archive tier of v2.20. Its data loaders are Python, which this project no longer runs, and the vector runs need a funded OpenAI key, so it has not been repeated as is. Vector and hybrid search were re-measured on 2026-11-28 with a local embedder: [SCALE_VALIDATION_REPORT.md](SCALE_VALIDATION_REPORT.md#re-measured-2026-11-28-v22010-clients-inside-the-cluster). Current search latency: [README](../README.md#search-latency-vs-opensearch-v2231-2026-12-14); current streaming throughput: [BASELINE_PERFORMANCE.md](../BASELINE_PERFORMANCE.md).
 
 ## What This Is
 

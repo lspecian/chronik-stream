@@ -50,32 +50,35 @@ admin.create_topics([
 
 ## Performance Impact
 
-Measured 2026-12-01 on v2.21.0 with `tests/cluster/perf_matrix.sh` (and
+Measured 2026-12-14 on v2.23.1 with `tests/cluster/perf_matrix.sh` (and
 `PERF_SERVER_ENV=CHRONIK_DEFAULT_SEARCHABLE=true` for the searchable rows):
 `chronik-bench`, 1024 producers each waiting for its acknowledgement, 256-byte
-messages, 3 partitions, median of three runs on fresh clusters (the not-searchable column: 2026-11-28, v2.20.10; PR #147 does not touch that path). One developer
-machine (Ryzen 9 5900HX, 8C/16T, NVMe); the 3-node cluster runs all three
-brokers and the client on it.
+messages, 3 partitions, median of three runs on fresh clusters, both columns
+the same day. One developer machine (Ryzen 9 5900HX, 8C/16T, NVMe); the
+3-node cluster runs all three brokers and the client on it.
 
-| msg/s | not searchable | searchable | cost |
-|---|---:|---:|---:|
-| single node, acks=0 | 1,097,474 | 237,322 | −78% |
-| single node, acks=1 | 319,124 | 102,588 | −68% |
-| single node, acks=all | 310,730 | 103,783 | −67% |
-| 3 nodes, acks=0 | 230,674 | 88,207 | −62% |
-| 3 nodes, acks=1 | 108,234 | 60,897 | −44% |
-| 3 nodes, acks=all | 88,555 | 46,823 | −47% |
+| msg/s | not searchable | searchable | cost | searchable, v2.21.0 |
+|---|---:|---:|---:|---:|
+| single node, acks=0 | 865,250 | 166,231 | −81% | 237,322 |
+| single node, acks=1 | 289,339 | 119,881 | −59% | 102,588 |
+| single node, acks=all | 340,269 | 118,249 | −65% | 103,783 |
+| 3 nodes, acks=0 | 267,766 | 128,129 | −52% | 88,207 |
+| 3 nodes, acks=1 | 120,352 | 73,216 | −39% | 60,897 |
+| 3 nodes, acks=all | 122,061 | 64,561 | −47% | 46,823 |
 
-p99 rises with it (single node, acks=1: 7.08 → 28.09 ms; 3 nodes, acks=all:
-32.09 → 81.66 ms). History of the searchable column (single node, acks=1):
+p99 rises with it (single node, acks=1: 15.93 → 25.57 ms; 3 nodes, acks=all:
+39.52 → 47.62 ms). Searchable throughput rose 15–45% since v2.21.0 at every
+level but single-node `acks=0`, which fell 30% (samples 157,339–167,291); the
+run logged no produce waits or skipped records, and the cause is not
+established. History of the searchable column (single node, acks=1):
 77,662 before PR #147 (commits every 100 ms, half the CPU merging); 145,582
 after it, a figure that relied on a bug: under load the hot index's commits
 queued behind every pending add, so records were not searchable until the load
 stopped and the hot index grew past its memory cap (7.8 GB after two minutes,
 rising). With commits and the cap working, records are searchable within
-~0.5 s during the load and memory stays flat (~3.5 GB), at 102,588. The
-3-node rows barely move: three brokers and the client saturate this one
-machine.
+~0.5 s during the load and memory stays flat (~3.5 GB, measured on v2.21.0), at 102,588 on v2.21.0
+and 119,881 on v2.23.1. In the 3-node rows three brokers and the client share
+this one machine.
 
 **Searchable topics cost a large share of write throughput** on this box,
 because every record is also tokenised into the in-memory hot text index
