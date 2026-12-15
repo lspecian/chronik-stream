@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.2] - 2026-12-15
+
 ### Fixed
 
 - **Queries no longer fail under load because a node runs out of ports to its
