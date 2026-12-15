@@ -85,5 +85,4 @@ Chronik's analyzer stems and drops stop words; Elasticsearch's
 differ where that matters: patterns match indexed terms, so `c.che` (Q19)
 finds nothing (`cache` is indexed as `cach`) and `*tion` (Q26) misses
 `connection` (indexed as `connect`); a term can also match its other forms
-(`charge` finds `charged`). Fuzzy queries (Q22–Q24, Q59) and the ES|QL joins
-(Q84–Q92) are not supported; Datadog's scoring excludes both.
+(`charge` finds `charged`). The ES|QL joins (Q84–Q92) are not supported; Datadog's scoring excludes them.
