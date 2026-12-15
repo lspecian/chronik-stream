@@ -32,10 +32,20 @@ opens for 90 s of idleness. With the fix the same load left 49–368 sockets in
 `TIME_WAIT` per node, and a diagnostic pass of 458,804 SQL queries and 688,924
 text pages had no error and no partial page.
 
-**Vector and hybrid not re-measured.** The embedding server was down for
-about 15 minutes of the index build, so the indexes held 18,208 and 19,744 of
-20,000 vectors; figures from an incomplete index are not published. The
-2026-11-28 figures below stand.
+**Vector and hybrid, measured 2026-12-15 on the same cluster** (v2.23.1 + PR
+#177), once the index held all 20,000 vectors on every node. The embedding
+server was down for about 15 minutes of the index build on 2026-12-14; the
+vector catch-up embedded the records it had missed once it was back. Same
+test as on 2026-11-28 (`tests/k8s-perf/k6-scripts/vector-test.js`, 10 then 50
+virtual users, 60 s each, 12 distinct query strings):
+
+| | throughput | p50 | p95 | p99 | errors | v2.20.10 |
+|---|---:|---:|---:|---:|---:|---|
+| vector (`/_vector/{topic}/search`) | ~1,120 q/s | 8 ms | 183 ms | 273 ms | 0 of 145,677 | ~997 q/s, p50 7 ms, p99 326 ms |
+| hybrid (`/_vector/{topic}/hybrid`) | ~337 q/s | 25 ms | 375 ms | 406 ms | 0 of 43,865 | ~360 q/s, p50 39 ms, p99 830 ms |
+
+Every request returned hits. Vector throughput is up 12%; hybrid is level in
+throughput (−6%) with a lower median and half the p99, and a higher p95.
 
 ## Re-measured 2026-11-28 (v2.20.10, clients inside the cluster)
 
