@@ -4,7 +4,6 @@
 //! with additional ingest-specific functionality.
 
 use std::sync::Arc;
-use std::collections::HashSet;
 use chronik_common::{Result, Error};
 use chronik_common::metadata::traits::MetadataStore;
 use chronik_protocol::{ProtocolHandler, handler::Response, parser::{parse_request_header, ApiKey, write_response_header, ResponseHeader}};
@@ -18,7 +17,6 @@ use crate::acl::AclStore;
 use crate::authorizer::{Authorizer, ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_GROUP_AUTHORIZATION_FAILED};
 use chronik_protocol::describe_acls_types::{AclOperation, ResourceType};
 use bytes::{Bytes, BytesMut};
-use tokio::sync::RwLock;
 use tracing::{debug, instrument};
 
 /// What the ACL admin APIs answer with authorization off. Kafka answers
@@ -47,8 +45,6 @@ pub struct KafkaProtocolHandler {
     host: String,
     /// Port number
     port: i32,
-    /// Expected topics tracker for v0 metadata compatibility
-    expected_topics: Arc<RwLock<HashSet<String>>>,
     /// ACL authorization (Security Phase 3). Disabled unless CHRONIK_ACL_ENABLED.
     authorizer: Authorizer,
 }
@@ -121,7 +117,6 @@ impl KafkaProtocolHandler {
             node_id,
             host: host.clone(),
             port,
-            expected_topics: Arc::new(RwLock::new(HashSet::new())),
             authorizer: Authorizer::new(acl_store),
         })
     }
@@ -157,8 +152,6 @@ impl KafkaProtocolHandler {
         request_bytes: &[u8],
         produce_ticket: Option<Arc<crate::produce_order::ProduceTicket>>,
     ) -> Result<Response> {
-        // Helper to detect if we should pre-create a test topic for kafka-python clients
-        self.infer_expected_topics_from_context().await;
         debug!("Handling request of {} bytes", request_bytes.len());
 
         // Log first few bytes to identify request type
@@ -233,38 +226,6 @@ impl KafkaProtocolHandler {
         }
     }
 
-    /// Track topics that clients are likely interested in
-    async fn track_expected_topics(&self, topic_names: &[String]) {
-        let mut expected = self.expected_topics.write().await;
-        for topic in topic_names {
-            expected.insert(topic.clone());
-        }
-        tracing::debug!("Expected topics now includes: {:?}", expected);
-    }
-
-    /// Infer expected topics from context (for kafka-python compatibility)
-    async fn infer_expected_topics_from_context(&self) {
-        // Check if we already have expected topics
-        let expected = self.expected_topics.read().await;
-        if !expected.is_empty() {
-            return;
-        }
-        drop(expected);
-
-        // For now, we'll pre-populate common test topics that kafka-python might use
-        // This is a workaround for v0 metadata clients that can't specify topics
-        let common_test_topics = vec![
-            "test-topic".to_string(),
-            "test".to_string(),
-        ];
-
-        let mut expected = self.expected_topics.write().await;
-        for topic in common_test_topics {
-            expected.insert(topic);
-        }
-        tracing::debug!("Pre-populated expected topics for v0 compatibility: {:?}", expected);
-    }
-
     /// Auto-create topics that don't exist
     ///
     /// Delegates to ProduceHandler::auto_create_topic() which handles:
@@ -332,92 +293,21 @@ impl KafkaProtocolHandler {
         header: chronik_protocol::parser::RequestHeader,
         mut buf: Bytes,
     ) -> Result<Response> {
-        use chronik_protocol::parser::Decoder;
-        let flexible = header.api_version >= 9;
+        // The protocol handler parses the request again (handle_metadata), so
+        // this reads a copy.
+        let request = chronik_protocol::handlers::metadata::MetadataRequestParser::parse(&header, &mut buf.clone())?;
+        let topics = request.topics;
+        let allow_auto_topic_creation = request.allow_auto_topic_creation;
 
-        // Clone the buffer for parsing (so original buf remains unchanged for handle_metadata)
-        let mut buf_for_parsing = buf.clone();
-        let mut decoder = Decoder::new(&mut buf_for_parsing);
-
-        // Parse topics array
-        let topics = if header.api_version >= 1 {
-            let topic_count = if flexible {
-                // Compact array
-                let count = decoder.read_unsigned_varint()? as i32;
-                if count == 0 {
-                    -1  // Null array
-                } else {
-                    count - 1  // Compact arrays use +1 encoding
-                }
-            } else {
-                decoder.read_i32()?
-            };
-
-            if topic_count < 0 {
-                None // All topics
-            } else {
-                let mut topic_names = Vec::with_capacity(topic_count as usize);
-                for _ in 0..topic_count {
-                    // v10+ includes topic_id (UUID) before name
-                    if header.api_version >= 10 {
-                        // Skip the 16-byte UUID
-                        for _ in 0..16 {
-                            decoder.read_i8()?;
-                        }
-                    }
-
-                    let name = if flexible {
-                        decoder.read_compact_string()?
-                    } else {
-                        decoder.read_string()?
-                    };
-
-                    if let Some(name) = name {
-                        topic_names.push(name);
-                    }
-
-                    if flexible {
-                        // Skip tagged fields for each topic
-                        let tagged_count = decoder.read_unsigned_varint()?;
-                        for _ in 0..tagged_count {
-                            let _tag_id = decoder.read_unsigned_varint()?;
-                            let tag_size = decoder.read_unsigned_varint()? as usize;
-                            decoder.advance(tag_size)?;
-                        }
-                    }
-                }
-                Some(topic_names)
-            }
-        } else {
-            // v0 gets all topics - this is where we need to help kafka-python
-            None
-        };
-
-        let allow_auto_topic_creation = if header.api_version >= 4 {
-            decoder.read_bool()?
-        } else {
-            true
-        };
-
-        // Auto-create requested topics if enabled
+        // Auto-create the topics the request names, if allowed. A request for
+        // all topics creates none.
         if allow_auto_topic_creation {
             if let Some(requested_topics) = &topics {
                 if !requested_topics.is_empty() {
                     tracing::debug!("Metadata request for topics: {:?}, auto-creating if needed", requested_topics);
-                    self.track_expected_topics(requested_topics).await;
                     if let Err(e) = self.auto_create_topics(requested_topics).await {
                         tracing::warn!("Failed to auto-create topics on metadata: {:?}", e);
                         // Continue anyway - metadata handler will return UNKNOWN_TOPIC_OR_PARTITION
-                    }
-                }
-            } else if header.api_version == 0 {
-                // Special handling for v0: auto-create any expected topics
-                let expected = self.expected_topics.read().await.clone();
-                if !expected.is_empty() {
-                    let topics_vec: Vec<String> = expected.into_iter().collect();
-                    tracing::info!("Metadata v0 request - auto-creating expected topics: {:?}", topics_vec);
-                    if let Err(e) = self.auto_create_topics(&topics_vec).await {
-                        tracing::warn!("Failed to auto-create expected topics: {:?}", e);
                     }
                 }
             }
