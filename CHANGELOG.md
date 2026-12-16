@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Metadata v0 answers the topics it asks for, and invents none.** A v0
+  request's topic list was ignored, so every v0 client got every topic. Since
+  v2.23.1 that tripped librdkafka 2.3.0's v0 parser ("tmpabuf memory
+  shortage") as soon as a cluster held a dozen small topics, and a v0
+  producer (`api.version.request=false`, broker version 0.9) wrote nothing.
+  The broker also created `test` and `test-topic` on its own whenever it saw
+  a v0 Metadata request, and re-created every topic a client had ever asked
+  about, a deleted one included (since v1.0). Now a v0 request naming topics
+  is answered with those topics and auto-creates only them, as Kafka does;
+  an empty list answers all topics and creates none. Test:
+  `tests/cluster/e2e/metadata_v0.sh`.
+
 ### Removed
 
 - **No macOS release binary.** Releases ship Linux binaries (amd64, arm64; gnu

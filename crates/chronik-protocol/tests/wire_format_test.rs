@@ -165,10 +165,10 @@ fn test_api_versions_v3_wire_format() {
 fn test_metadata_request_wire_format() {
     let test_cases = vec![
         (
-            // Version 0: no request body
+            // Version 0: a topic array, never null; empty means all topics
             0,
             vec![],
-            vec![], // Empty body for v0
+            vec![0x00, 0x00, 0x00, 0x00], // Topics array length: 0
         ),
         (
             // Version 1: topics array
@@ -199,7 +199,10 @@ fn test_metadata_request_wire_format() {
         
         match version {
             0 => {
-                // v0 has no body
+                encoder.write_i32(topics.len() as i32);
+                for topic in &topics {
+                    encoder.write_string(topic.as_deref());
+                }
             }
             1..=3 => {
                 // Topics array

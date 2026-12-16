@@ -57,8 +57,18 @@ impl MetadataRequestParser {
         flexible: bool,
     ) -> Result<Option<Vec<String>>> {
         if api_version < 1 {
-            // v0 gets all topics
-            return Ok(None);
+            // v0 has no null array: an empty one asks for all topics.
+            let count = decoder.read_i32()?;
+            if count <= 0 {
+                return Ok(None);
+            }
+            let mut topics = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                if let Some(name) = decoder.read_string()? {
+                    topics.push(name);
+                }
+            }
+            return Ok(Some(topics));
         }
 
         // Read topic count (compact array for flexible versions)
@@ -191,8 +201,10 @@ mod tests {
     use crate::parser::ApiKey;
 
     #[test]
-    fn test_parse_metadata_v0_all_topics() {
-        // v0 has no topics field, should return None (all topics)
+    fn test_parse_metadata_v0_topics() {
+        // v0 carries a topic array; an empty one asks for all topics. Up to
+        // v2.23.2 it was not read, and a v0 request naming one topic was
+        // answered with every topic.
         let header = RequestHeader {
             api_key: ApiKey::Metadata,
             api_version: 0,
@@ -200,11 +212,14 @@ mod tests {
             client_id: Some("test".to_string()),
         };
 
-        let mut body = Bytes::new();
+        let mut body = Bytes::from_static(&[0, 0, 0, 0]);
         let request = MetadataRequestParser::parse(&header, &mut body).unwrap();
-
         assert_eq!(request.topics, None);
         assert!(request.allow_auto_topic_creation);
+
+        let mut body = Bytes::from_static(&[0, 0, 0, 2, 0, 1, b'a', 0, 2, b'b', b'c']);
+        let request = MetadataRequestParser::parse(&header, &mut body).unwrap();
+        assert_eq!(request.topics, Some(vec!["a".to_string(), "bc".to_string()]));
     }
 
     #[test]
