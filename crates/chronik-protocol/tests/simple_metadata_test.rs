@@ -18,7 +18,8 @@ fn encode_metadata_request_v0() -> Bytes {
     encoder.write_i32(123); // correlation_id
     encoder.write_string(Some("test-client")); // client_id
     
-    // For version 0, no request body (gets all topics)
+    // An empty topic array: all topics.
+    encoder.write_i32(0);
     
     buf.freeze()
 }
