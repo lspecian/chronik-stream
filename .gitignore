@@ -58,6 +58,7 @@ dev-debug.log
 # Added by cargo
 
 target/
+target-*/
 *target/*
 **/target/
 
