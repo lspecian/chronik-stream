@@ -10,25 +10,23 @@
 //!
 //! # Schema
 //!
-//! Plain field names (as `handlers::hits_of_docs` presents archived records,
-//! so hot and cold hits merge directly):
-//! - `topic`      STRING | STORED
-//! - `partition`  i64 indexed | stored
-//! - `offset`     i64 indexed | stored
-//! - `timestamp`  i64 indexed | stored
-//! - `key`        TEXT  | STORED
-//! - `value`      TEXT  | STORED
-//! - `headers`    TEXT  | STORED
+//! The archive's ([`SchemaFields`], [`archive_settings`]: records sorted
+//! newest first, stored records in zstd), documents built by the archive's own
+//! code, so hot and archived records answer alike and an archive can be merged
+//! from the hot index's segments ([`chronik_storage::hot_handoff`]) instead of
+//! indexed again from the WAL.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use chronik_storage::canonical_record::CanonicalRecord;
+use chronik_storage::tantivy_segment::{archive_document, archive_settings, SchemaFields};
 use dashmap::DashMap;
 use tantivy::{
     collector::Count,
+    directory::RamDirectory,
     query::{QueryParser, RangeQuery},
-    schema::{Field, NumericOptions, Schema, STORED, STRING, TEXT},
     Index, IndexReader, IndexWriter, ReloadPolicy, Term,
 };
 use tokio::sync::RwLock;
@@ -61,14 +59,34 @@ fn hot_writer_burst_cap() -> usize {
     })
 }
 
-/// A record to be inserted into the hot index.
+/// A record to be inserted into the hot index: one record of a Kafka batch as
+/// the WAL holds it, so the hot index indexes it exactly as an archive does
+/// ([`chronik_storage::tantivy_segment::archive_document`]).
 #[derive(Debug, Clone)]
 pub struct HotDoc {
-    pub offset: i64,
-    pub timestamp: i64,
-    pub key: Option<String>,
-    pub value: String,
-    pub headers: Option<String>,
+    batch: Arc<CanonicalRecord>,
+    index: usize,
+}
+
+impl HotDoc {
+    /// Every record of `batch`, in order. The batch's wire bytes are not
+    /// kept: documents are built from its records.
+    pub fn of_batch(mut batch: CanonicalRecord) -> Vec<HotDoc> {
+        batch.compressed_records_wire_bytes = None;
+        batch.original_v1_wire_format = None;
+        batch.original_v2_wire_format = None;
+        let batch = Arc::new(batch);
+        (0..batch.records.len()).map(|index| HotDoc { batch: batch.clone(), index }).collect()
+    }
+
+    pub fn offset(&self) -> i64 {
+        self.batch.records[self.index].offset
+    }
+
+    /// Record time, ms.
+    pub fn timestamp(&self) -> i64 {
+        self.batch.records[self.index].timestamp
+    }
 }
 
 /// A hit produced by searching the hot index.
@@ -224,16 +242,7 @@ struct HotSearchView {
     partition: i32,
     index: Index,
     reader: IndexReader,
-    topic_field: Field,
-    partition_field: Field,
-    offset_field: Field,
-    timestamp_field: Field,
-    key_field: Field,
-    value_field: Field,
-    /// The record value, stored (`value` is indexed only, and for JSON values
-    /// of a topic with `searchable.value.index=false` not even that).
-    stored_value_field: Field,
-    headers_field: Field,
+    fields: SchemaFields,
 }
 
 impl HotSearchView {
@@ -266,9 +275,11 @@ impl HotSearchView {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
+        // The record's text fields, as an archive's: the value and the
+        // headers (keys are stored only, as in archives).
         let parser = QueryParser::for_index(
             &self.index,
-            vec![self.value_field, self.key_field, self.headers_field],
+            vec![self.fields.value_text, self.fields.headers_json],
         );
         let query = parser
             .parse_query(sanitized)
@@ -326,24 +337,27 @@ impl HotSearchView {
 
     fn doc_to_hit(&self, doc: &tantivy::TantivyDocument, score: f32) -> Result<HotHit> {
         use tantivy::schema::Value;
-        let get_i64 = |f: Field| -> Option<i64> {
-            doc.get_first(f).and_then(|v| v.as_i64())
+        let f = &self.fields;
+        let bytes = |field| {
+            doc.get_first(field)
+                .and_then(|v| v.as_bytes())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
         };
-        let get_text = |f: Field| -> Option<String> {
-            doc.get_first(f).and_then(|v| v.as_str().map(|s| s.to_string()))
-        };
-
         Ok(HotHit {
-            topic: get_text(self.topic_field).unwrap_or_else(|| self.topic.clone()),
-            partition: get_i64(self.partition_field)
-                .map(|v| v as i32)
-                .unwrap_or(self.partition),
-            offset: get_i64(self.offset_field)
+            topic: self.topic.clone(),
+            partition: self.partition,
+            offset: doc
+                .get_first(f.offset)
+                .and_then(|v| v.as_i64())
                 .context("hot doc missing offset")?,
-            timestamp: get_i64(self.timestamp_field).unwrap_or(0),
+            // Seconds, as archives keep record time.
+            timestamp: doc
+                .get_first(f.timestamp)
+                .and_then(|v| v.as_datetime())
+                .map_or(0, |t| t.into_timestamp_millis()),
             score,
-            key: get_text(self.key_field),
-            value: get_text(self.stored_value_field).unwrap_or_default(),
+            key: bytes(f.key),
+            value: bytes(f.value).unwrap_or_default(),
             sort: None,
         })
     }
@@ -395,19 +409,11 @@ struct HotPartitionIndex {
     /// HP-3 Item 2: most recent produce timestamp (ms since epoch) added to
     /// this partition. Sampled at commit time to report visibility lag.
     last_add_produce_ts_ms: Option<i64>,
-    topic_field: Field,
-    partition_field: Field,
-    offset_field: Field,
-    timestamp_field: Field,
-    key_field: Field,
-    value_field: Field,
-    /// The record value, stored (`value` is indexed only, and for JSON values
-    /// of a topic with `searchable.value.index=false` not even that).
-    stored_value_field: Field,
-    headers_field: Field,
-    /// Field-level index of JSON-object values; same field and options as the
-    /// archived segments, so a field query means the same thing hot and cold.
-    json_field: Field,
+    /// The archive's fields (the index's schema is the archive's).
+    fields: SchemaFields,
+    /// The index's directory, read raw (file footers included) by archive
+    /// hand-offs ([`HotTextIndex::snapshot`]).
+    raw: RamDirectory,
     doc_count: usize,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
@@ -436,39 +442,10 @@ impl HotPartitionIndex {
         live_writers: Arc<std::sync::atomic::AtomicUsize>,
         burst_writers: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<Self> {
-        let mut schema_builder = Schema::builder();
-        let topic_field = schema_builder.add_text_field("topic", STRING | STORED);
-        // Fast: `sort` by partition reads it (crate::sort). The index lives in
-        // memory and is rebuilt at boot, so the schema can change freely.
-        let partition_field = schema_builder.add_i64_field(
-            "partition",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        let offset_field = schema_builder.add_i64_field(
-            "offset",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        let timestamp_field = schema_builder.add_i64_field(
-            "timestamp",
-            NumericOptions::default().set_indexed().set_stored().set_fast(),
-        );
-        // `key` is STRING — Kafka keys are opaque identifiers, not prose. Indexing
-        // them through the English analyzer drops stopword-shaped keys (e.g. "A",
-        // "the") entirely and mangles everything else by stemming/lowercasing. Keep
-        // this consistent with the cold Tantivy schema, where `_key` is also
-        // STRING; otherwise hot and cold paths return different hit sets for the same
-        // query. See docs/SEARCH_FIELD_MODEL_INVESTIGATION.md.
-        let key_field = schema_builder.add_text_field("key", STRING | STORED);
-        let value_field = schema_builder.add_text_field("value", TEXT);
-        let stored_value_field = schema_builder.add_text_field("_stored_value", STORED);
-        let headers_field = schema_builder.add_text_field("headers", TEXT | STORED);
-        let json_field = schema_builder.add_json_field(
-            chronik_storage::json_index::JSON_FIELD,
-            chronik_storage::json_index::json_field_options(),
-        );
-        let schema = schema_builder.build();
-
-        let index = Index::create_in_ram(schema);
+        let (schema, fields) = SchemaFields::build_schema();
+        let raw = RamDirectory::create();
+        let index = Index::create(raw.clone(), schema, archive_settings())
+            .map_err(|e| anyhow!("create hot index for {}-{}: {}", topic, partition, e))?;
         chronik_storage::register_analyzer(&index);
 
         let reader = index
@@ -496,15 +473,8 @@ impl HotPartitionIndex {
             skipped_through: None,
             reader,
             last_add_produce_ts_ms: None,
-            topic_field,
-            partition_field,
-            offset_field,
-            timestamp_field,
-            key_field,
-            value_field,
-            stored_value_field,
-            headers_field,
-            json_field,
+            fields,
+            raw,
             doc_count: 0,
             min_offset: None,
             max_offset: None,
@@ -554,32 +524,10 @@ impl HotPartitionIndex {
         // feed them to the lazily-created writer.
         let mut tantivy_docs = Vec::with_capacity(docs.len());
         for d in docs {
-            let mut doc = tantivy::TantivyDocument::default();
-            doc.add_text(self.topic_field, &self.topic);
-            doc.add_i64(self.partition_field, self.partition as i64);
-            doc.add_i64(self.offset_field, d.offset);
-            doc.add_i64(self.timestamp_field, d.timestamp);
-            if let Some(k) = &d.key {
-                doc.add_text(self.key_field, k);
-            }
-            doc.add_text(self.stored_value_field, &d.value);
-            let json = match chronik_storage::json_index::json_object(d.value.as_bytes()) {
-                Some(object) => {
-                    doc.add_object(
-                        self.json_field,
-                        object.into_iter().map(|(k, v)| (k, v.into())).collect(),
-                    );
-                    true
-                }
-                None => false,
-            };
-            if !json || value_text {
-                doc.add_text(self.value_field, &d.value);
-            }
-            if let Some(h) = &d.headers {
-                doc.add_text(self.headers_field, h);
-            }
-            tantivy_docs.push(doc);
+            tantivy_docs.push(
+                archive_document(&self.fields, &d.batch, d.index, self.partition, value_text)
+                    .map_err(|e| anyhow!("hot document: {}", e))?,
+            );
         }
 
         let writer = self.ensure_writer()?;
@@ -594,12 +542,13 @@ impl HotPartitionIndex {
 
         for d in docs {
             self.doc_count += 1;
-            self.min_offset = Some(self.min_offset.map_or(d.offset, |o| o.min(d.offset)));
-            self.max_offset = Some(self.max_offset.map_or(d.offset, |o| o.max(d.offset)));
+            let offset = d.offset();
+            self.min_offset = Some(self.min_offset.map_or(offset, |o| o.min(offset)));
+            self.max_offset = Some(self.max_offset.map_or(offset, |o| o.max(offset)));
             // HP-3 Item 2: track the newest produce timestamp added since
             // the last commit; consumed there to compute visibility lag.
             self.last_add_produce_ts_ms = Some(
-                self.last_add_produce_ts_ms.map_or(d.timestamp, |t| t.max(d.timestamp)),
+                self.last_add_produce_ts_ms.map_or(d.timestamp(), |t| t.max(d.timestamp())),
             );
         }
         Ok(())
@@ -670,14 +619,7 @@ impl HotPartitionIndex {
             partition: self.partition,
             index: self.index.clone(),
             reader: self.reader.clone(),
-            topic_field: self.topic_field,
-            partition_field: self.partition_field,
-            offset_field: self.offset_field,
-            timestamp_field: self.timestamp_field,
-            key_field: self.key_field,
-            value_field: self.value_field,
-            stored_value_field: self.stored_value_field,
-            headers_field: self.headers_field,
+            fields: self.fields.clone(),
         }
     }
 
@@ -728,8 +670,8 @@ impl HotPartitionIndex {
     /// Docs with offsets in `[lo, hi]`.
     fn offset_range(&self, lo: i64, hi: i64) -> RangeQuery {
         RangeQuery::new(
-            Bound::Included(Term::from_field_i64(self.offset_field, lo)),
-            Bound::Included(Term::from_field_i64(self.offset_field, hi)),
+            Bound::Included(Term::from_field_i64(self.fields.offset, lo)),
+            Bound::Included(Term::from_field_i64(self.fields.offset, hi)),
         )
     }
 
@@ -785,7 +727,7 @@ impl HotPartitionIndex {
         for seg_reader in searcher.segment_readers() {
             let offsets = seg_reader
                 .fast_fields()
-                .i64("offset")
+                .i64("_offset")
                 .map_err(|e| anyhow!("hot offset column: {}", e))?;
             for doc_id in seg_reader.doc_ids_alive() {
                 count += 1;
@@ -1129,7 +1071,7 @@ impl HotTextIndex {
         let room = self.config.hard_max_docs_per_partition.saturating_sub(guard.doc_count);
         let docs = if docs.len() > room {
             chronik_monitoring::MetricsRecorder::record_hot_text_skipped_full((docs.len() - room) as u64);
-            let last = docs.iter().map(|d| d.offset).max();
+            let last = docs.iter().map(HotDoc::offset).max();
             guard.skipped_through = guard.skipped_through.max(last);
             chronik_storage::wal_indexer::request_indexing(topic, partition);
             if room == 0 {
@@ -1176,6 +1118,27 @@ impl HotTextIndex {
             );
         }
         Ok(())
+    }
+
+    /// The committed segments of `(topic, partition)` for an archive hand-off
+    /// ([`chronik_storage::hot_handoff`]), its pending adds made visible
+    /// first; `None` without a hot index there. The partition goes on
+    /// indexing, merging and trimming once this returns.
+    pub async fn snapshot(
+        &self,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<chronik_storage::hot_handoff::IndexSnapshot>> {
+        let Some(part) = self.partitions.get(&(topic.to_string(), partition)).map(|e| e.clone()) else {
+            return Ok(None);
+        };
+        let mut guard = part.write().await;
+        if guard.dirty {
+            guard.make_visible()?;
+        }
+        let snapshot = chronik_storage::hot_handoff::IndexSnapshot::take(&guard.index, &guard.raw)
+            .map_err(|e| anyhow!("hot snapshot of {}-{}: {}", topic, partition, e))?;
+        Ok(Some(snapshot))
     }
 
     /// How many consecutive no-work commit ticks a partition may sit on its
@@ -1667,18 +1630,68 @@ impl chronik_storage::wal_indexer::ColdFlushListener for HotTextColdFlushAdapter
     }
 }
 
+/// The hot index as the source sealed segments' archives are merged from
+/// (`chronik_storage::hot_handoff`). Register with
+/// `WalIndexer::set_hot_archive_source`.
+pub struct HotTextArchiveSource {
+    inner: Arc<HotTextIndex>,
+}
+
+impl HotTextArchiveSource {
+    pub fn new(inner: Arc<HotTextIndex>) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+}
+
+#[async_trait::async_trait]
+impl chronik_storage::hot_handoff::HotArchiveSource for HotTextArchiveSource {
+    async fn snapshot(&self, topic: &str, partition: i32) -> Option<chronik_storage::hot_handoff::IndexSnapshot> {
+        match self.inner.snapshot(topic, partition).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                warn!(topic, partition, "hot index snapshot failed, archiving from the WAL: {}", e);
+                None
+            }
+        }
+    }
+
+    fn built(&self, from_hot: bool) {
+        chronik_monitoring::MetricsRecorder::record_archive_build(from_hot);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn make_doc(offset: i64, value: &str) -> HotDoc {
-        HotDoc {
-            offset,
-            timestamp: 1_700_000_000_000 + offset,
-            key: None,
-            value: value.to_string(),
-            headers: None,
-        }
+        use chronik_storage::canonical_record::{CanonicalRecordEntry, CompressionType, TimestampType};
+        let timestamp = 1_700_000_000_000 + offset;
+        let batch = CanonicalRecord {
+            base_offset: offset,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            is_transactional: false,
+            is_control: false,
+            compression: CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: timestamp,
+            max_timestamp: timestamp,
+            records: vec![CanonicalRecordEntry {
+                offset,
+                timestamp,
+                key: None,
+                value: Some(value.as_bytes().to_vec()),
+                headers: vec![],
+                attributes: 0,
+            }],
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        };
+        HotDoc::of_batch(batch).remove(0)
     }
 
     #[tokio::test]
@@ -2408,18 +2421,8 @@ mod tests {
         use tantivy::query::{BooleanQuery, Occur, Query, QueryParser};
 
         let idx = HotTextIndex::new(HotTextConfig::default());
-        // Produce one doc: value contains "foo", key is "alpha"
-        idx.add_batch(
-            "t",
-            0,
-            &[HotDoc {
-                offset: 0,
-                timestamp: 1,
-                key: Some("alpha".into()),
-                value: "has foo content".into(),
-                headers: None,
-            }],
-        )
+        // One record whose value holds "foo" and "content".
+        idx.add_batch("t", 0, &[make_doc(0, "has foo content")])
         .await
         .unwrap();
         idx.commit("t", 0).await.unwrap();
@@ -2441,7 +2444,7 @@ mod tests {
             .unwrap();
         assert_eq!(sanity.len(), 1, "value=foo alone should hit");
 
-        // Structured bool.must: (value=foo AND key=beta). Second clause has
+        // Structured bool.must: (value=foo AND value=beta). Second clause has
         // no match, so the whole thing must return 0.
         let and_miss: Vec<_> = idx
             .search_topic_structured(
@@ -2449,12 +2452,11 @@ mod tests {
                 |_schema, index| {
                     let schema = index.schema();
                     let value_f = schema.get_field("value").unwrap();
-                    let key_f = schema.get_field("key").unwrap();
                     let value_parser = QueryParser::for_index(index, vec![value_f]);
-                    let key_parser = QueryParser::for_index(index, vec![key_f]);
+                    let second_parser = QueryParser::for_index(index, vec![value_f]);
                     let clauses: Vec<(Occur, Box<dyn Query>)> = vec![
                         (Occur::Must, value_parser.parse_query("foo").unwrap()),
-                        (Occur::Must, key_parser.parse_query("beta").unwrap()),
+                        (Occur::Must, second_parser.parse_query("beta").unwrap()),
                     ];
                     Ok(Box::new(BooleanQuery::new(clauses)) as Box<dyn Query>)
                 },
@@ -2465,22 +2467,21 @@ mod tests {
         assert_eq!(
             and_miss.len(),
             0,
-            "bool.must[value=foo, key=beta] must AND to 0 — the fix for GitHub #2"
+            "bool.must[value=foo, value=beta] must AND to 0 — the fix for GitHub #2"
         );
 
-        // Positive: (value=foo AND key=alpha) → 1 hit.
+        // Positive: (value=foo AND value=content) → 1 hit.
         let and_hit: Vec<_> = idx
             .search_topic_structured(
                 "t",
                 |_schema, index| {
                     let schema = index.schema();
                     let value_f = schema.get_field("value").unwrap();
-                    let key_f = schema.get_field("key").unwrap();
                     let vp = QueryParser::for_index(index, vec![value_f]);
-                    let kp = QueryParser::for_index(index, vec![key_f]);
+                    let second = QueryParser::for_index(index, vec![value_f]);
                     let clauses: Vec<(Occur, Box<dyn Query>)> = vec![
                         (Occur::Must, vp.parse_query("foo").unwrap()),
-                        (Occur::Must, kp.parse_query("alpha").unwrap()),
+                        (Occur::Must, second.parse_query("content").unwrap()),
                     ];
                     Ok(Box::new(BooleanQuery::new(clauses)) as Box<dyn Query>)
                 },

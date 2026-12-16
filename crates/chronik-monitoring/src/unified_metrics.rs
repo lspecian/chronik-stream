@@ -174,6 +174,8 @@ pub struct UnifiedMetrics {
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
     pub archives_repaired: AtomicU64,          // Damaged archives rebuilt from the raw tier
+    pub archive_builds_hot: AtomicU64,         // Sealed segments archived by merging hot index segments
+    pub archive_builds_wal: AtomicU64,         // ... indexed from the WAL although the hot index held the partition
     pub archive_merge_passes: AtomicU64,       // Archive merge passes completed
     pub archive_merge_last_pass_runs: AtomicU64, // Runs the last merge pass merged, lost, failed or deferred (0 = settled)
     pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
@@ -374,6 +376,8 @@ impl UnifiedMetrics {
             search_unsearchable_partitions: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
             archives_repaired: AtomicU64::new(0),
+            archive_builds_hot: AtomicU64::new(0),
+            archive_builds_wal: AtomicU64::new(0),
             archive_merge_passes: AtomicU64::new(0),
             archive_merge_last_pass_runs: AtomicU64::new(0),
             sql_result_cache_hits: AtomicU64::new(0),
@@ -903,6 +907,10 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_archives_repaired_total Damaged archives rebuilt from the raw tier\n");
         output.push_str("# TYPE chronik_archives_repaired_total counter\n");
         output.push_str(&format!("chronik_archives_repaired_total {}\n", self.archives_repaired.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_archive_builds_total Archives of sealed segments of partitions the hot index holds, by what they were built from (hot: its segments merged; wal: indexed from the WAL)\n");
+        output.push_str("# TYPE chronik_archive_builds_total counter\n");
+        output.push_str(&format!("chronik_archive_builds_total{{source=\"hot\"}} {}\n", self.archive_builds_hot.load(Ordering::Relaxed)));
+        output.push_str(&format!("chronik_archive_builds_total{{source=\"wal\"}} {}\n", self.archive_builds_wal.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_archive_merge_passes_total Archive merge passes completed\n");
         output.push_str("# TYPE chronik_archive_merge_passes_total counter\n");
         output.push_str(&format!("chronik_archive_merge_passes_total {}\n", self.archive_merge_passes.load(Ordering::Relaxed)));
@@ -1447,6 +1455,12 @@ impl MetricsRecorder {
     }
     pub fn record_archive_repaired() {
         global_metrics().archives_repaired.fetch_add(1, Ordering::Relaxed);
+    }
+    /// A sealed segment of a partition the hot index holds was archived from
+    /// its segments (`from_hot`) or from the WAL.
+    pub fn record_archive_build(from_hot: bool) {
+        let m = global_metrics();
+        if from_hot { &m.archive_builds_hot } else { &m.archive_builds_wal }.fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_sql_result_cache(hits: u64, misses: u64) {
         let m = global_metrics();

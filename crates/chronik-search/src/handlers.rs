@@ -949,7 +949,7 @@ fn required_time_window(query: Option<&QueryDsl>) -> (i64, i64) {
         match q {
             QueryDsl::Range(r) => {
                 for (field, c) in &r.field_range {
-                    if !matches!(field.as_str(), "timestamp" | "_ts" | "_timestamp") {
+                    if !matches!(field.as_str(), "timestamp" | "_ts") {
                         continue;
                     }
                     let n = |v: &Option<serde_json::Value>| {
@@ -1147,8 +1147,17 @@ async fn count_and_aggregate(
                 if !counts(p) {
                     return None;
                 }
-                let offset = index.schema().get_field("offset").ok()?;
-                Some(run(index, searcher, archived.map(|a| (offset, a))))
+                // The hot index has the archive's schema. Without its offset
+                // field the partition cannot be counted once: say so (the
+                // answer is then incomplete), never leave it out silently.
+                let floor = match archived {
+                    Some(a) => match index.schema().get_field("_offset") {
+                        Ok(offset) => Some((offset, a)),
+                        Err(e) => return Some(Err(anyhow::anyhow!("hot partition {p} has no _offset: {e}").into())),
+                    },
+                    None => None,
+                };
+                Some(run(index, searcher, floor))
             })
             .await;
         for part in parts {
@@ -1789,9 +1798,10 @@ async fn search_in_index(
     Ok(hits)
 }
 
-/// The record's own fields and how each schema spells them: plain (`value`,
-/// `offset`, `timestamp`, …) in the hot index, underscored (`_value`, `_offset`,
-/// `_ts`, …) in archives and legacy indexes. A query on one of these names
+/// The record's own fields and how each schema spells them: underscored
+/// (`_value`, `_offset`, `_ts`, …) in archives and the hot index, plain
+/// (`value`, `offset`, `timestamp`, …) in an index created with explicit
+/// mappings. A query on one of these names
 /// means the record field in every source; any other name is a field of the
 /// record's JSON value.
 const RECORD_FIELDS: &[(&str, &[&str])] = &[
@@ -1799,7 +1809,7 @@ const RECORD_FIELDS: &[(&str, &[&str])] = &[
     ("key", &["key", "_key"]),
     ("offset", &["offset", "_offset"]),
     ("partition", &["partition", "_partition"]),
-    ("timestamp", &["timestamp", "_ts", "_timestamp"]),
+    ("timestamp", &["timestamp", "_ts"]),
     ("headers", &["headers", "_headers"]),
     ("topic", &["topic"]),
 ];

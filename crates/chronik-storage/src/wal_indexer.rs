@@ -291,6 +291,46 @@ struct LocalArchive {
     record_count: usize,
 }
 
+/// A hot index snapshot to merge an archive from, and the source to report the
+/// build to.
+type HotArchive = (Arc<dyn crate::hot_handoff::HotArchiveSource>, crate::hot_handoff::IndexSnapshot);
+
+/// The offset and time ranges of some batches' records.
+struct RecordRanges {
+    min_offset: i64,
+    max_offset: i64,
+    min_timestamp: i64,
+    max_timestamp: i64,
+    record_count: usize,
+    payload_bytes: u64,
+}
+
+impl RecordRanges {
+    fn of(records: &[CanonicalRecord]) -> Self {
+        let mut r = Self {
+            min_offset: i64::MAX,
+            max_offset: i64::MIN,
+            min_timestamp: i64::MAX,
+            max_timestamp: i64::MIN,
+            record_count: 0,
+            payload_bytes: 0,
+        };
+        for record in records {
+            r.min_offset = r.min_offset.min(record.min_offset());
+            r.max_offset = r.max_offset.max(record.last_offset());
+            r.min_timestamp = r.min_timestamp.min(record.min_timestamp());
+            r.max_timestamp = r.max_timestamp.max(record.max_timestamp);
+            r.record_count += record.records.len();
+            r.payload_bytes += record
+                .records
+                .iter()
+                .map(|e| (e.key.as_ref().map_or(0, Vec::len) + e.value.as_ref().map_or(0, Vec::len)) as u64)
+                .sum::<u64>();
+        }
+        r
+    }
+}
+
 /// The CPU-bound part of indexing one sealed segment, done ahead of its turn:
 /// the segment read and decoded, its raw-tier bytes encoded and (searchable
 /// topics) its Tantivy archive built. Everything that publishes (uploads,
@@ -485,7 +525,15 @@ pub struct WalIndexer {
     /// the embedding provider, saving API calls for offsets the hot path
     /// already embedded.
     hot_vector_index: Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
+
+    /// The hot text index, when set: a sealed segment's archive is merged
+    /// from its snapshot when it holds exactly the segment's records
+    /// (`hot_handoff`), and built from the WAL otherwise.
+    hot_archive_source: HotSource,
 }
+
+/// The indexer's handle on the hot text index (see `hot_archive_source`).
+type HotSource = Arc<RwLock<Option<Arc<dyn crate::hot_handoff::HotArchiveSource>>>>;
 
 /// HP-1.4: Trait implemented by hot-index shadows (text, vector) that need
 /// to be notified when an offset is safely persisted to cold storage.
@@ -592,7 +640,15 @@ impl WalIndexer {
             absent_topic_passes: Arc::new(RwLock::new(HashMap::new())),
             cold_flush_listener: Arc::new(RwLock::new(Vec::new())),
             hot_vector_index: Arc::new(RwLock::new(None)),
+            hot_archive_source: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Build sealed segments' archives from `source`'s snapshots where they
+    /// hold the whole segment.
+    pub async fn set_hot_archive_source(&self, source: Arc<dyn crate::hot_handoff::HotArchiveSource>) {
+        *self.hot_archive_source.write().await = Some(source);
+        info!("Hot text index wired to WalIndexer: archives merged from its segments");
     }
 
     /// HP-2 follow-up A: Attach the hot vector index so the cold embedding
@@ -876,6 +932,7 @@ impl WalIndexer {
         let absent_topic_passes = Arc::clone(&self.absent_topic_passes);
         let cold_flush_listener = Arc::clone(&self.cold_flush_listener);
         let hot_vector_index = Arc::clone(&self.hot_vector_index);
+        let hot_archive_source = Arc::clone(&self.hot_archive_source);
         let snapshot_interval = self.config.snapshot_interval_secs();
 
         // CRITICAL v2.2.10: Spawn on dedicated runtime, NOT main runtime
@@ -974,6 +1031,7 @@ impl WalIndexer {
                     &absent_topic_passes,
                     &cold_flush_listener,
                     &hot_vector_index,
+                    &hot_archive_source,
                 ).await {
                     Ok(stats) => {
                         if stats.segments_processed > 0 {
@@ -1036,11 +1094,12 @@ impl WalIndexer {
             &self.absent_topic_passes,
             &self.cold_flush_listener,
             &self.hot_vector_index,
+            &self.hot_archive_source,
         ).await
     }
 
     /// Index sealed segments (internal implementation)
-    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, indexing_in_progress, indexed_segments, segment_failures, vector_index_manager, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index))]
+    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, indexing_in_progress, indexed_segments, segment_failures, vector_index_manager, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source))]
     #[allow(clippy::too_many_arguments)] // the indexer's state, passed to a free-standing pass
     async fn index_sealed_segments_internal(
         config: &WalIndexerConfig,
@@ -1058,6 +1117,7 @@ impl WalIndexer {
         absent_topic_passes: &Arc<RwLock<HashMap<String, u32>>>,
         cold_flush_listener: &Arc<RwLock<Vec<Arc<dyn ColdFlushListener>>>>,
         hot_vector_index: &Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
+        hot_archive_source: &HotSource,
     ) -> Result<IndexingStats> {
         let start_time = std::time::Instant::now();
         let mut stats = IndexingStats::default();
@@ -1093,7 +1153,12 @@ impl WalIndexer {
             while ahead.len() < window {
                 let Some(segment) = queue.pop_front() else { break };
                 let prepare = (window > 1).then(|| {
-                    tokio::spawn(Self::prepare_segment(wal_manager.clone(), metadata_store.clone(), segment.clone()))
+                    tokio::spawn(Self::prepare_segment(
+                        wal_manager.clone(),
+                        metadata_store.clone(),
+                        segment.clone(),
+                        hot_archive_source.clone(),
+                    ))
                 });
                 ahead.push_back((segment, prepare));
             }
@@ -1134,6 +1199,7 @@ impl WalIndexer {
                 replication_progress,
                 cold_flush_listener,
                 hot_vector_index,
+                hot_archive_source,
                 prepared,
             ).await {
                 Ok(_) => {
@@ -1602,6 +1668,7 @@ impl WalIndexer {
         wal_manager: Arc<WalManager>,
         metadata_store: Arc<dyn MetadataStore>,
         segment_id: String,
+        hot_source: HotSource,
     ) -> Option<PreparedSegment> {
         let (topic, partition) = Self::segment_partition(&segment_id)?;
         // Sampled under the archive lock: a truncation holds it from before it
@@ -1629,6 +1696,13 @@ impl WalIndexer {
                 searchable.insert(tp.clone(), config.is_value_text_indexed());
             }
         }
+        // Hot index snapshots, taken here: the merge from them runs below.
+        let mut hot = HashMap::new();
+        for tp in searchable.keys() {
+            if let Some(h) = Self::hot_snapshot(&hot_source, tp).await {
+                hot.insert(tp.clone(), h);
+            }
+        }
         // Encoding and indexing run on blocking threads (they inherit the
         // indexer's lowered priority), so several segments build at once.
         tokio::task::spawn_blocking(move || {
@@ -1639,7 +1713,7 @@ impl WalIndexer {
                     raw.insert(tp.clone(), bytes);
                 }
                 if let (Some(&value_text), false) = (searchable.get(tp), records.is_empty()) {
-                    match Self::build_archive_local(tp, records.clone(), value_text, false) {
+                    match Self::build_segment_archive(tp, records.clone(), value_text, hot.remove(tp)) {
                         Ok(local) => {
                             archives.insert(tp.clone(), local);
                         }
@@ -1661,7 +1735,7 @@ impl WalIndexer {
     }
 
     /// Index a single sealed WAL segment
-    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, vector_index_manager, stats, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, prepared))]
+    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, vector_index_manager, stats, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source, prepared))]
     #[allow(clippy::too_many_arguments)] // the indexer's state, passed to a free-standing pass
     async fn index_segment(
         config: &WalIndexerConfig,
@@ -1677,6 +1751,7 @@ impl WalIndexer {
         replication_progress: &Arc<RwLock<Option<Arc<dyn ReplicationProgress>>>>,
         cold_flush_listener: &Arc<RwLock<Vec<Arc<dyn ColdFlushListener>>>>,
         hot_vector_index: &Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
+        hot_archive_source: &HotSource,
         prepared: Option<PreparedSegment>,
     ) -> Result<()> {
         info!(segment = %segment_id, "Indexing WAL segment");
@@ -1789,9 +1864,14 @@ impl WalIndexer {
             let tantivy = is_searchable.then(|| {
                 let (config, object_store, segment_index, tp) =
                     (config.clone(), object_store.clone(), segment_index.clone(), tp.clone());
+                let hot_archive_source = hot_archive_source.clone();
                 let records = if prebuilt.is_some() { Vec::new() } else { canonical_records.clone() };
                 tokio::spawn(async move {
-                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt, value_text).await
+                    let hot = match prebuilt {
+                        Some(_) => None,
+                        None => Self::hot_snapshot(&hot_archive_source, &tp).await,
+                    };
+                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt, value_text, hot).await
                 })
             });
 
@@ -2195,7 +2275,8 @@ impl WalIndexer {
     }
 
     /// Create Tantivy index from CanonicalRecords
-    #[instrument(skip(config, object_store, segment_index, canonical_records, prebuilt))]
+    #[instrument(skip(config, object_store, segment_index, canonical_records, prebuilt, hot))]
+    #[allow(clippy::too_many_arguments)]
     async fn create_tantivy_index(
         config: &WalIndexerConfig,
         object_store: &Arc<dyn ObjectStore>,
@@ -2204,11 +2285,20 @@ impl WalIndexer {
         canonical_records: Vec<CanonicalRecord>,
         prebuilt: Option<LocalArchive>,
         value_text_for_json: bool,
+        hot: Option<HotArchive>,
     ) -> Result<(u64, i64)> {
         let segment_metadata = match prebuilt {
             Some(local) => Self::upload_archive(config, object_store, tp, local, None).await?,
             None if canonical_records.is_empty() => return Ok((0, -1)),
-            None => Self::build_archive(config, object_store, tp, canonical_records, None, value_text_for_json, false).await?,
+            None => {
+                let tp_owned = tp.clone();
+                let local = tokio::task::spawn_blocking(move || {
+                    Self::build_segment_archive(&tp_owned, canonical_records, value_text_for_json, hot)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("Tantivy archive build task failed: {}", e)))??;
+                Self::upload_archive(config, object_store, tp, local, None).await?
+            }
         };
         let (segment_id, bytes_written, max_offset) =
             (segment_metadata.segment_id.clone(), segment_metadata.size_bytes, segment_metadata.max_offset);
@@ -2259,27 +2349,9 @@ impl WalIndexer {
             return Err(Error::Internal("no records to archive".into()));
         }
 
-        // Get base offset and calculate ranges from all records
         let base_offset = canonical_records[0].base_offset;
-        let mut min_offset = i64::MAX;
-        let mut max_offset = i64::MIN;
-        let mut min_timestamp = i64::MAX;
-        let mut max_timestamp = i64::MIN;
-        let mut record_count = 0;
-        let mut payload_bytes = 0u64;
-
-        for record in &canonical_records {
-            min_offset = min_offset.min(record.min_offset());
-            max_offset = max_offset.max(record.last_offset());
-            min_timestamp = min_timestamp.min(record.min_timestamp());
-            max_timestamp = max_timestamp.max(record.max_timestamp);
-            record_count += record.records.len();
-            payload_bytes += record
-                .records
-                .iter()
-                .map(|r| (r.key.as_ref().map_or(0, Vec::len) + r.value.as_ref().map_or(0, Vec::len)) as u64)
-                .sum::<u64>();
-        }
+        let RecordRanges { min_offset, max_offset, min_timestamp, max_timestamp, record_count, payload_bytes } =
+            RecordRanges::of(&canonical_records);
 
         // In memory when the build budget has room (only the tar reaches the
         // disk); an archive comes out about the size of its records.
@@ -2317,6 +2389,81 @@ impl WalIndexer {
             max_timestamp,
             record_count,
         })
+    }
+
+    /// The hot index snapshot `tp`'s archive may be merged from, with the
+    /// source to report the build to.
+    async fn hot_snapshot(source: &HotSource, tp: &TopicPartition) -> Option<HotArchive> {
+        let source = source.read().await.clone()?;
+        let snapshot = source.snapshot(&tp.topic, tp.partition).await?;
+        Some((source, snapshot))
+    }
+
+    /// [`Self::build_archive_local`] for one sealed segment's records of `tp`:
+    /// merged from `hot`'s snapshot when it holds exactly them, else indexed
+    /// from them. Blocking.
+    fn build_segment_archive(
+        tp: &TopicPartition,
+        records: Vec<CanonicalRecord>,
+        value_text_for_json: bool,
+        hot: Option<HotArchive>,
+    ) -> Result<LocalArchive> {
+        let Some((source, snapshot)) = hot else {
+            return Self::build_archive_local(tp, records, value_text_for_json, false);
+        };
+        match Self::archive_from_hot(tp, &records, &snapshot) {
+            Ok(Ok(local)) => {
+                source.built(true);
+                return Ok(local);
+            }
+            Ok(Err(reason)) => debug!(topic = %tp.topic, partition = tp.partition, %reason, "archive built from the WAL"),
+            Err(e) => warn!(topic = %tp.topic, partition = tp.partition, "hot index hand-off failed, building from the WAL: {}", e),
+        }
+        drop(snapshot);
+        let local = Self::build_archive_local(tp, records, value_text_for_json, false)?;
+        source.built(false);
+        Ok(local)
+    }
+
+    /// The archive of `records` merged from `snapshot`; `Err(reason)` when
+    /// the snapshot does not hold exactly them.
+    fn archive_from_hot(
+        tp: &TopicPartition,
+        records: &[CanonicalRecord],
+        snapshot: &crate::hot_handoff::IndexSnapshot,
+    ) -> Result<std::result::Result<LocalArchive, String>> {
+        use crate::hot_handoff::{archive_range, range_of, Handoff};
+        if records.is_empty() {
+            return Ok(Err("no records".into()));
+        }
+        let (metadata, offsets) = range_of(&tp.topic, tp.partition, records);
+        let dir = crate::scratch::tempdir()
+            .map_err(|e| Error::Internal(format!("Failed to create temp dir: {}", e)))?;
+        let archive_path = match archive_range(snapshot, &offsets, &metadata, dir.path())? {
+            Handoff::Built(path) => path,
+            Handoff::Incomplete(reason) => return Ok(Err(reason)),
+        };
+        let ranges = RecordRanges::of(records);
+        info!(
+            topic = %tp.topic,
+            partition = tp.partition,
+            record_count = metadata.record_count,
+            base_offset = metadata.base_offset,
+            last_offset = metadata.last_offset,
+            "Committed Tantivy index from the hot index (record_count={})",
+            metadata.record_count
+        );
+        Ok(Ok(LocalArchive {
+            _dir: dir,
+            archive_path,
+            base_offset: metadata.base_offset,
+            last_offset: metadata.last_offset,
+            min_offset: ranges.min_offset,
+            max_offset: ranges.max_offset,
+            min_timestamp: ranges.min_timestamp,
+            max_timestamp: ranges.max_timestamp,
+            record_count: ranges.record_count,
+        }))
     }
 
     /// The I/O half of [`Self::build_archive`]: upload a built archive and its
@@ -4556,6 +4703,7 @@ mod prepare_tests {
             &w.replication_progress,
             &w.cold_flush_listener,
             &w.hot_vector_index,
+            &w.hot_archive_source,
             prepared,
         )
         .await
@@ -4588,7 +4736,7 @@ mod prepare_tests {
         let dir = tempfile::tempdir().unwrap();
         let w = indexer(dir.path()).await;
         let segment = sealed(&w);
-        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone())
+        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone())
             .await
             .expect("a sealed segment of a searchable topic is prepared");
         assert_eq!(prepared.records_indexed, 100);
@@ -4607,7 +4755,7 @@ mod prepare_tests {
         let dir = tempfile::tempdir().unwrap();
         let w = indexer(dir.path()).await;
         let segment = sealed(&w);
-        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone())
+        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone())
             .await
             .unwrap();
         assert_eq!(prepared.archives.len(), 1);
@@ -4625,5 +4773,108 @@ mod prepare_tests {
             got.iter().all(|&(_, max, _)| max < 50),
             "offsets the truncation removed were archived from stale prepared work: {got:?}"
         );
+    }
+
+    /// What the hot index would hold of the sealed segment: its records, as
+    /// the produce path indexes them, without the offsets in `skip`.
+    struct TestHot {
+        index: tantivy::Index,
+        raw: tantivy::directory::RamDirectory,
+        built: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl TestHot {
+        async fn of(w: &WalIndexer, segment: &str, skip: &[i64]) -> Arc<Self> {
+            use crate::tantivy_segment::{archive_document, archive_settings, SchemaFields};
+            let records = w.wal_manager.read_segment(segment).await.unwrap();
+            let (tp_records, _) = WalIndexer::decode_segment(records).unwrap();
+            let batches = &tp_records[&TopicPartition::new(TOPIC.to_string(), 0)];
+            let (schema, fields) = SchemaFields::build_schema();
+            let raw = tantivy::directory::RamDirectory::create();
+            let index = tantivy::Index::create(raw.clone(), schema, archive_settings()).unwrap();
+            crate::text_analysis::register_analyzer(&index);
+            let mut writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+            for batch in batches {
+                for (i, record) in batch.records.iter().enumerate() {
+                    if !skip.contains(&record.offset) {
+                        writer.add_document(archive_document(&fields, batch, i, 0, true).unwrap()).unwrap();
+                    }
+                }
+                writer.commit().unwrap();
+            }
+            writer.wait_merging_threads().unwrap();
+            Arc::new(Self { index, raw, built: Default::default() })
+        }
+
+        fn built(&self) -> Vec<bool> {
+            self.built.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::hot_handoff::HotArchiveSource for TestHot {
+        async fn snapshot(&self, topic: &str, partition: i32) -> Option<crate::hot_handoff::IndexSnapshot> {
+            assert_eq!((topic, partition), (TOPIC, 0));
+            Some(crate::hot_handoff::IndexSnapshot::take(&self.index, &self.raw).unwrap())
+        }
+
+        fn built(&self, from_hot: bool) {
+            self.built.lock().unwrap().push(from_hot);
+        }
+    }
+
+    /// Every stored record of the partition's archives, by offset.
+    async fn archived_records(w: &WalIndexer) -> Vec<(i64, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        for segment in w.segment_index.get_segments_for_partition(TOPIC, 0).await.unwrap_or_default() {
+            let bytes = w.object_store.get(&segment.object_store_path).await.unwrap();
+            let reader = crate::tantivy_segment::TantivySegmentReader::open_tar(tantivy::directory::OwnedBytes::new(bytes.to_vec())).unwrap();
+            let entries = reader.query_by_offset_range(segment.min_offset, segment.max_offset + 1).unwrap();
+            out.extend(entries.into_iter().map(|r| (r.offset, r.value)));
+        }
+        out.sort();
+        out
+    }
+
+    /// A sealed segment the hot index holds whole is archived from its
+    /// segments, prepared ahead or built at its turn, with the records the WAL
+    /// build stores.
+    #[tokio::test]
+    async fn a_segment_the_hot_index_holds_is_merged_from_it() {
+        for prepare in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let w = indexer(dir.path()).await;
+            let segment = sealed(&w);
+            let hot = TestHot::of(&w, &segment, &[]).await;
+            w.set_hot_archive_source(hot.clone()).await;
+            let prepared = if prepare {
+                WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await
+            } else {
+                None
+            };
+            finish(&w, &segment, prepared).await;
+            assert_eq!(hot.built(), vec![true], "prepare={prepare}: archived from the hot index");
+            assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+            let records = archived_records(&w).await;
+            let expected: Vec<_> = (0..100).map(|o| (o, Some(format!("{{\"n\":{o}}}").into_bytes()))).collect();
+            assert_eq!(records, expected, "prepare={prepare}");
+        }
+    }
+
+    /// One offset missing from the hot index and the archive is built from
+    /// the WAL, whole.
+    #[tokio::test]
+    async fn a_hot_index_missing_a_record_leaves_the_segment_to_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        let hot = TestHot::of(&w, &segment, &[42]).await;
+        w.set_hot_archive_source(hot.clone()).await;
+        let prepared =
+            WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await;
+        finish(&w, &segment, prepared).await;
+        assert_eq!(hot.built(), vec![false], "built from the WAL");
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+        assert_eq!(archived_records(&w).await.len(), 100);
     }
 }

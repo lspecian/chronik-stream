@@ -192,7 +192,7 @@ fn column_name(schema: &tantivy::schema::Schema, name: &str) -> String {
     crate::topic_aggs::resolve_agg_field(schema, name)
 }
 
-const TIMESTAMP_COLUMNS: [&str; 3] = ["_ts", "timestamp", "_timestamp"];
+const TIMESTAMP_COLUMNS: [&str; 2] = ["_ts", "timestamp"];
 
 fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &SortKey) -> (Accessor, bool) {
     let SortField::Field(name) = &key.field else {
@@ -260,7 +260,7 @@ impl SortSegment {
         match acc {
             Accessor::Score => num(f64::from(score)),
             Accessor::I64(c) => c.first(doc).map_or(SegValue::Missing, |v| {
-                // Hot partitions keep timestamps in milliseconds: by the second.
+                // An explicit-mapping index keeps `timestamp` in ms: by the second, as archives.
                 num(if *is_timestamp { (v.div_euclid(1000) * 1000) as f64 } else { v as f64 })
             }),
             Accessor::U64(c) => c.first(doc).map_or(SegValue::Missing, |v| num(v as f64)),
@@ -573,7 +573,7 @@ impl KeyBounds {
             let extremes = stored.or_else(|| chronik_storage::column_bounds::block_extremes(&dynamic, segment.max_doc()))?;
             Some(Arc::new(Self::from_blocks(extremes, floor_seconds)))
         };
-        if segment.schema().get_field(ARCHIVE_TIMESTAMP).is_err() {
+        if !directory.is_some_and(|d| chronik_storage::segment_files::is_archived(d, segment.segment_id())) {
             // A hot partition's segments are replaced every commit.
             return make();
         }
@@ -603,8 +603,6 @@ impl KeyBounds {
     }
 }
 
-/// The timestamp column of an archived segment, which marks one.
-const ARCHIVE_TIMESTAMP: &str = "_ts";
 /// Segment and column pairs whose bounds are kept at most (~60 KB each for a
 /// 3.8M-document archive).
 const BOUND_SEGMENTS: usize = 2048;

@@ -79,6 +79,16 @@ pub fn open(directory: &ManagedDirectory, segment: SegmentId, extension: &str) -
     directory.open_read(Path::new(&file_name(segment, extension))).ok()
 }
 
+/// Whether the segment is an archive's: archives are packed with these files
+/// ([`write_for`]), the hot index's segments never have them. Caches keyed by
+/// segment id keep archives' only, as a hot partition replaces its segments at
+/// every commit and the cache would hold their memory after they are gone.
+pub fn is_archived(directory: &ManagedDirectory, segment: SegmentId) -> bool {
+    directory
+        .exists(Path::new(&file_name(segment, crate::column_bounds::EXTENSION)))
+        .unwrap_or(false)
+}
+
 /// The files of these segments that fail their checksum, by name. A segment
 /// without one has nothing to fail.
 pub fn verify(directory: &ManagedDirectory, segments: impl IntoIterator<Item = SegmentId>) -> Vec<String> {

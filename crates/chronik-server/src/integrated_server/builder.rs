@@ -1062,30 +1062,13 @@ impl IntegratedKafkaServerBuilder {
                                 Ok(c) => c,
                                 Err(_) => continue,
                             };
-                            for entry in &canonical.records {
-                                let value_str = entry
-                                    .value
-                                    .as_deref()
-                                    .map(|v| String::from_utf8_lossy(v).into_owned())
-                                    .unwrap_or_default();
-                                let key_str = entry
-                                    .key
-                                    .as_deref()
-                                    .and_then(|k| String::from_utf8(k.to_vec()).ok());
-                                docs.push(HotDoc {
-                                    offset: entry.offset,
-                                    timestamp: entry.timestamp,
-                                    key: key_str,
-                                    value: value_str,
-                                    headers: None,
-                                });
-                            }
+                            docs.extend(HotDoc::of_batch(canonical));
                         }
                     }
                 }
 
                 // A batch straddling the start brings records before it.
-                docs.retain(|d| d.offset >= start_offset);
+                docs.retain(|d| d.offset() >= start_offset);
 
                 if docs.is_empty() {
                     continue;
@@ -1630,6 +1613,22 @@ impl IntegratedKafkaServerBuilder {
             metadata_store.clone(),
             is_leader_flag,
         ));
+
+        // Wired before the first run, which starts at once: an archive it
+        // built unannounced was counted again from the hot index until the
+        // next archive of the partition, and its WAL segment could be deleted
+        // before the followers had fetched it.
+        if let Some(tracker) = self.isr_tracker.clone() {
+            wal_indexer.set_replication_progress(tracker).await;
+        }
+        if let Some(hot) = self.hot_text_index.clone() {
+            wal_indexer
+                .set_hot_archive_source(chronik_search::hot_text_index::HotTextArchiveSource::new(hot.clone()))
+                .await;
+            wal_indexer
+                .set_cold_flush_listener(chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot))
+                .await;
+        }
 
         // Start the background indexing task
         wal_indexer.start().await

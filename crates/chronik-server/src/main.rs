@@ -1435,12 +1435,6 @@ async fn run_cluster_mode(
         wal_indexer.set_hot_buffer(hb.clone()).await;
         unified_state = unified_state.with_hot_buffer(hb.clone());
     }
-    // HP-1.4: Wire hot text index to WalIndexer for eviction after cold flush
-    #[cfg(feature = "search")]
-    if let Some(hot_text_idx) = server.get_hot_text_index() {
-        let adapter = chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot_text_idx);
-        wal_indexer.set_cold_flush_listener(adapter).await;
-    }
     // HP-2.6/2.8: Build the micro-batcher once we have an embedder, populate
     // the shared slot, wire the hot vector index into WalIndexer for
     // eviction, and expose it to the unified API for query-time merge.
@@ -1732,18 +1726,6 @@ async fn run_single_node_mode(
             // v2.4.1: Wire hot buffer to WalIndexer for flushed offset notifications
             wal_indexer.set_hot_buffer(hb.clone()).await;
             unified_state = unified_state.with_hot_buffer(hb.clone());
-        }
-        // RP-1.1: Wire follower progress so WAL retention waits for replication.
-        // Cluster mode only — with no followers the tracker reports None and the
-        // interlock is inert, which is exactly right for single-node.
-        if let Some(isr_tracker) = server.isr_tracker() {
-            wal_indexer.set_replication_progress(isr_tracker).await;
-        }
-        // HP-1.4: Wire hot text index to WalIndexer for eviction after cold flush
-        #[cfg(feature = "search")]
-        if let Some(hot_text_idx) = server.get_hot_text_index() {
-            let adapter = chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot_text_idx);
-            wal_indexer.set_cold_flush_listener(adapter).await;
         }
         // HP-2.x: Hot vector batcher + cold-flush adapter + unified state wiring.
         if let (Some(provider), Some(hot_vec_idx), Some(slot)) = (
