@@ -18,7 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the hot index lacks any offset of the range (a follower, a partition at its
   hard cap, a restart, the hot index off), the archive is built from the WAL
   as before. Metric `chronik_archive_builds_total{source="hot"|"wal"}`. Test:
-  `tests/cluster/e2e/archive_from_hot.sh`.
+  `tests/cluster/e2e/archive_from_hot.sh`. 100M records into a searchable
+  topic: server CPU 6,657 → 5,218 s, producers 9.5% faster, the time until
+  all are searchable unchanged (merges bound it). The Tantivy fork now counts
+  a merged field's tokens exactly when its sources have deletes (as these
+  merges always do); Tantivy estimated them, and the archives' documents then
+  scored a float step apart from equal ones elsewhere, so equal scores no
+  longer ranked newest first (docs/TANTIVY_FORK.md).
 - Records still in the hot index compare timestamps by the second and their
   keys are stored but not indexed, as archived records always did: a `term`
   on `key` no longer finds them (it never found archived ones).

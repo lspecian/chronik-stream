@@ -148,12 +148,12 @@ raft-proto = { path = "crates/raft-proto" }
 # Tantivy fork: 0.27.0 plus fixes upstream has not merged yet. Branch
 # `chronik` of github.com/lspecian/tantivy, pinned by rev; see
 # docs/TANTIVY_FORK.md for what it carries and how to rebase it.
-tantivy = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-bitpacker = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-columnar = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-common = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-query-grammar = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-sstable = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-stacker = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-tantivy-tokenizer-api = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
-ownedbytes = { git = "https://github.com/lspecian/tantivy", rev = "ab9fb7a52720ec942efd7f8be2bc706667e95e85" }
+tantivy = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-bitpacker = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-columnar = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-common = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-query-grammar = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-sstable = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-stacker = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+tantivy-tokenizer-api = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }
+ownedbytes = { git = "https://github.com/lspecian/tantivy", rev = "9a60e9535c373a5b53be44598109b5c50cea7d3f" }

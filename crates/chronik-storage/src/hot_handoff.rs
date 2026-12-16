@@ -396,6 +396,51 @@ mod tests {
         assert_eq!(wal_order.len(), hot_order.len());
         assert_eq!(TantivySegmentReader::open_tar_file(&hot_path).unwrap().searcher().segment_readers().len(), 1);
         assert!(std::path::Path::new(&crate::term_filter::term_filter_key(&hot_path.to_string_lossy())).exists());
+        assert_eq!(token_totals(&hot_path), token_totals(&wal_path), "token totals (BM25 field lengths)");
+    }
+
+    /// Records long enough that their field lengths are stored rounded: the
+    /// merged archive still counts the tokens the WAL build counts.
+    #[test]
+    fn a_hot_range_counts_the_tokens_of_long_records() {
+        let mut b = batches(1_200);
+        for c in &mut b {
+            for r in &mut c.records {
+                let words: Vec<String> =
+                    (0..(40 + r.offset % 97)).map(|i| format!("w{}", (r.offset * 31 + i) % 500)).collect();
+                r.value = Some(
+                    format!(r#"{{"Body":"{}","ServiceName":"svc{}"}}"#, words.join(" "), r.offset % 4).into_bytes(),
+                );
+            }
+        }
+        let (index, raw, _writer) = hot_index(&b, 170);
+        let (base, last) = (250, 1_049);
+        let out = tempfile::tempdir().unwrap();
+        let (wal_path, metadata) = wal_archive(&b, base, last, &out.path().join("wal"));
+        let snapshot = IndexSnapshot::take(&index, &raw).unwrap();
+        let Handoff::Built(hot_path) =
+            archive_range(&snapshot, &offsets(base, last), &metadata, &out.path().join("hot")).unwrap()
+        else {
+            panic!("the hot index holds the whole range")
+        };
+        assert_eq!(token_totals(&hot_path), token_totals(&wal_path), "token totals (BM25 field lengths)");
+    }
+
+    /// Each indexed field's token total, which BM25 divides by the document
+    /// count for the average field length.
+    fn token_totals(path: &Path) -> Vec<(String, u64)> {
+        let r = TantivySegmentReader::open_tar_file(path).unwrap();
+        let s = r.searcher();
+        let schema = s.schema();
+        let mut totals = Vec::new();
+        for (field, entry) in schema.fields() {
+            if !entry.is_indexed() {
+                continue;
+            }
+            let n: u64 = s.segment_readers().iter().map(|sr| sr.inverted_index(field).unwrap().total_num_tokens()).sum();
+            totals.push((entry.name().to_string(), n));
+        }
+        totals
     }
 
     /// The hot writer goes on (commits, merges everything, collects the
