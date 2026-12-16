@@ -1630,6 +1630,36 @@ impl chronik_storage::wal_indexer::ColdFlushListener for HotTextColdFlushAdapter
     }
 }
 
+/// The hot index as the source sealed segments' archives are merged from
+/// (`chronik_storage::hot_handoff`). Register with
+/// `WalIndexer::set_hot_archive_source`.
+pub struct HotTextArchiveSource {
+    inner: Arc<HotTextIndex>,
+}
+
+impl HotTextArchiveSource {
+    pub fn new(inner: Arc<HotTextIndex>) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+}
+
+#[async_trait::async_trait]
+impl chronik_storage::hot_handoff::HotArchiveSource for HotTextArchiveSource {
+    async fn snapshot(&self, topic: &str, partition: i32) -> Option<chronik_storage::hot_handoff::IndexSnapshot> {
+        match self.inner.snapshot(topic, partition).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                warn!(topic, partition, "hot index snapshot failed, archiving from the WAL: {}", e);
+                None
+            }
+        }
+    }
+
+    fn built(&self, from_hot: bool) {
+        chronik_monitoring::MetricsRecorder::record_archive_build(from_hot);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1438,6 +1438,9 @@ async fn run_cluster_mode(
     // HP-1.4: Wire hot text index to WalIndexer for eviction after cold flush
     #[cfg(feature = "search")]
     if let Some(hot_text_idx) = server.get_hot_text_index() {
+        wal_indexer
+            .set_hot_archive_source(chronik_search::hot_text_index::HotTextArchiveSource::new(hot_text_idx.clone()))
+            .await;
         let adapter = chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot_text_idx);
         wal_indexer.set_cold_flush_listener(adapter).await;
     }
@@ -1742,6 +1745,9 @@ async fn run_single_node_mode(
         // HP-1.4: Wire hot text index to WalIndexer for eviction after cold flush
         #[cfg(feature = "search")]
         if let Some(hot_text_idx) = server.get_hot_text_index() {
+            wal_indexer
+                .set_hot_archive_source(chronik_search::hot_text_index::HotTextArchiveSource::new(hot_text_idx.clone()))
+                .await;
             let adapter = chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot_text_idx);
             wal_indexer.set_cold_flush_listener(adapter).await;
         }

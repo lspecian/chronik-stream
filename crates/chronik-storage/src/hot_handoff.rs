@@ -29,6 +29,7 @@ use tantivy::fastfield::{write_alive_bitset, AliveBitSet};
 use tantivy::index::SegmentReader;
 use tantivy::{BitSet, Index};
 
+use crate::canonical_record::CanonicalRecord;
 use crate::tantivy_segment::{archive_settings, SegmentMetadata, TantivySegmentWriter};
 use crate::tar_directory::TarDirectory;
 
@@ -86,6 +87,44 @@ impl IndexSnapshot {
     pub fn open(&self) -> Result<Index> {
         Index::open(self.directory.clone()).map_err(tantivy_error)
     }
+}
+
+/// Where the WAL indexer takes hot index snapshots from: the hot text index,
+/// which lives in a crate above this one.
+#[async_trait::async_trait]
+pub trait HotArchiveSource: Send + Sync + 'static {
+    /// A snapshot of `(topic, partition)`'s hot index; `None` when it holds
+    /// none or the snapshot fails.
+    async fn snapshot(&self, topic: &str, partition: i32) -> Option<IndexSnapshot>;
+    /// An archive of a sealed segment was built: from a snapshot
+    /// (`from_hot`), or from the WAL after the snapshot was taken.
+    fn built(&self, from_hot: bool);
+}
+
+/// The archive metadata a writer would record for `records` (one sealed
+/// segment's, in offset order), and every record's offset.
+pub fn range_of(topic: &str, partition: i32, records: &[CanonicalRecord]) -> (SegmentMetadata, Vec<i64>) {
+    let base_offset = records.first().map_or(0, |r| r.base_offset);
+    let mut metadata = SegmentMetadata {
+        topic: topic.to_string(),
+        partition,
+        base_offset,
+        last_offset: base_offset - 1,
+        record_count: 0,
+        min_timestamp: i64::MAX,
+        max_timestamp: i64::MIN,
+        created_at: chrono::Utc::now().timestamp(),
+        compression: crate::canonical_record::CompressionType::None,
+    };
+    let mut offsets = Vec::with_capacity(records.iter().map(|r| r.records.len()).sum());
+    for record in records.iter().flat_map(|batch| &batch.records) {
+        offsets.push(record.offset);
+        metadata.last_offset = record.offset;
+        metadata.record_count += 1;
+        metadata.min_timestamp = metadata.min_timestamp.min(record.timestamp);
+        metadata.max_timestamp = metadata.max_timestamp.max(record.timestamp);
+    }
+    (metadata, offsets)
 }
 
 /// What [`archive_range`] made of a range.

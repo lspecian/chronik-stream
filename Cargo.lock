@@ -1752,6 +1752,7 @@ name = "chronik-search"
 version = "2.23.2"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-test",
  "base64 0.21.7",
