@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A sealed segment's archive is merged from the hot index instead of indexed
+  again.** The hot index now writes the archive's own schema and documents,
+  so when the indexer archives a sealed WAL segment of a searchable topic and
+  the hot index holds every one of its offsets, it merges those in-memory
+  segments into the archive (a snapshot of their files, no lock held while
+  merging) instead of tokenizing the records a second time from the WAL. When
+  the hot index lacks any offset of the range (a follower, a partition at its
+  hard cap, a restart, the hot index off), the archive is built from the WAL
+  as before. Metric `chronik_archive_builds_total{source="hot"|"wal"}`. Test:
+  `tests/cluster/e2e/archive_from_hot.sh`.
+- Records still in the hot index compare timestamps by the second and their
+  keys are stored but not indexed, as archived records always did: a `term`
+  on `key` no longer finds them (it never found archived ones).
+
+### Fixed
+
+- **Records archived right after a restart were counted twice.** The indexer's
+  first run starts with the server, but the hot index and the replication
+  tracker were registered with it only after the server was built. An archive
+  built in that window was never announced to the hot index, so searches
+  counted its records again from the hot index (a kill -9 during a load: 25,000
+  hits for 20,000 records), and its WAL segment could be deleted before
+  followers had fetched it. Both are now registered before the indexer starts.
+
 ### Removed
 
 - **No macOS release binary.** Releases ship Linux binaries (amd64, arm64; gnu
