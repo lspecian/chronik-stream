@@ -1614,6 +1614,22 @@ impl IntegratedKafkaServerBuilder {
             is_leader_flag,
         ));
 
+        // Wired before the first run, which starts at once: an archive it
+        // built unannounced was counted again from the hot index until the
+        // next archive of the partition, and its WAL segment could be deleted
+        // before the followers had fetched it.
+        if let Some(tracker) = self.isr_tracker.clone() {
+            wal_indexer.set_replication_progress(tracker).await;
+        }
+        if let Some(hot) = self.hot_text_index.clone() {
+            wal_indexer
+                .set_hot_archive_source(chronik_search::hot_text_index::HotTextArchiveSource::new(hot.clone()))
+                .await;
+            wal_indexer
+                .set_cold_flush_listener(chronik_search::hot_text_index::HotTextColdFlushAdapter::new(hot))
+                .await;
+        }
+
         // Start the background indexing task
         wal_indexer.start().await
             .map_err(|e| anyhow::anyhow!("Failed to start WAL indexer: {}", e))?;
