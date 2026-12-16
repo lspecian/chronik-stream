@@ -1062,30 +1062,13 @@ impl IntegratedKafkaServerBuilder {
                                 Ok(c) => c,
                                 Err(_) => continue,
                             };
-                            for entry in &canonical.records {
-                                let value_str = entry
-                                    .value
-                                    .as_deref()
-                                    .map(|v| String::from_utf8_lossy(v).into_owned())
-                                    .unwrap_or_default();
-                                let key_str = entry
-                                    .key
-                                    .as_deref()
-                                    .and_then(|k| String::from_utf8(k.to_vec()).ok());
-                                docs.push(HotDoc {
-                                    offset: entry.offset,
-                                    timestamp: entry.timestamp,
-                                    key: key_str,
-                                    value: value_str,
-                                    headers: None,
-                                });
-                            }
+                            docs.extend(HotDoc::of_batch(canonical));
                         }
                     }
                 }
 
                 // A batch straddling the start brings records before it.
-                docs.retain(|d| d.offset >= start_offset);
+                docs.retain(|d| d.offset() >= start_offset);
 
                 if docs.is_empty() {
                     continue;

@@ -391,7 +391,9 @@ impl RankColumns {
     /// each time is what it was before.
     fn of(segment: &SegmentReader, fields: RankFields, directory: Option<&tantivy::directory::ManagedDirectory>) -> std::sync::Arc<Self> {
         use std::sync::Arc;
-        if fields.timestamp != ARCHIVE_TIMESTAMP {
+        if fields.timestamp != ARCHIVE_TIMESTAMP
+            || !directory.is_some_and(|d| chronik_storage::segment_files::is_archived(d, segment.segment_id()))
+        {
             return Arc::new(Self::open(segment, fields, directory));
         }
         let key = segment.segment_id();
@@ -1335,25 +1337,34 @@ mod tests {
     #[test]
     fn archived_rank_columns_are_reused_until_their_archive_closes() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};
-        for (ts_name, cached) in [("_ts", true), ("timestamp", false)] {
+        // An archive (packed with its side files), a hot segment of the same
+        // schema (none), a plain schema.
+        for (ts_name, archived, cached) in [("_ts", true, true), ("_ts", false, false), ("timestamp", false, false)] {
+            let date = ts_name == "_ts";
             let mut sb = Schema::builder();
-            let ts = if cached { sb.add_date_field(ts_name, INDEXED | STORED | FAST) } else { sb.add_i64_field(ts_name, INDEXED | STORED | FAST) };
-            let off = sb.add_i64_field(if cached { "_offset" } else { "offset" }, INDEXED | STORED | FAST);
+            let ts = if date { sb.add_date_field(ts_name, INDEXED | STORED | FAST) } else { sb.add_i64_field(ts_name, INDEXED | STORED | FAST) };
+            let off = sb.add_i64_field(if date { "_offset" } else { "offset" }, INDEXED | STORED | FAST);
             let index = tantivy::Index::create_in_ram(sb.build());
             let mut w: tantivy::IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
             let mut d = tantivy::TantivyDocument::new();
-            if cached { d.add_date(ts, tantivy::DateTime::from_timestamp_millis(5_000)) } else { d.add_i64(ts, 5_000) }
+            if date { d.add_date(ts, tantivy::DateTime::from_timestamp_millis(5_000)) } else { d.add_i64(ts, 5_000) }
             d.add_i64(off, 1);
             w.add_document(d).unwrap();
             w.commit().unwrap();
+            w.wait_merging_threads().unwrap();
+            if archived {
+                chronik_storage::segment_files::write_for(&index).unwrap();
+            }
             let searcher = index.reader().unwrap().searcher();
             let segment = &searcher.segment_readers()[0];
+            let directory = index.directory().clone();
             let fields = RankFields::detect(searcher.schema()).unwrap();
-            let first = RankColumns::of(segment, fields, None);
+            let first = RankColumns::of(segment, fields, Some(&directory));
             assert_eq!(first.second(0), 5);
-            assert_eq!(std::sync::Arc::ptr_eq(&first, &RankColumns::of(segment, fields, None)), cached, "{ts_name}");
+            let again = RankColumns::of(segment, fields, Some(&directory));
+            assert_eq!(std::sync::Arc::ptr_eq(&first, &again), cached, "{ts_name} archived={archived}");
             forget_segments([segment.segment_id()]);
-            assert!(!std::sync::Arc::ptr_eq(&first, &RankColumns::of(segment, fields, None)), "{ts_name}: reopened after forget");
+            assert!(!std::sync::Arc::ptr_eq(&first, &RankColumns::of(segment, fields, Some(&directory))), "{ts_name}: reopened after forget");
         }
     }
 

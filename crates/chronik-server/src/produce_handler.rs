@@ -2593,6 +2593,9 @@ impl ProduceHandler {
         debug!("🔍 DIAGNOSTIC: wal_manager present: {}, topic: {}, partition: {}",
               self.wal_manager.is_some(), topic, partition);
 
+        // The batch as the WAL holds it, kept for the hot index: its documents
+        // are built the way the archive builds them.
+        let mut hot_record: Option<chronik_storage::canonical_record::CanonicalRecord> = None;
         if let Some(ref wal_mgr) = self.wal_manager {
             debug!("✅ WAL_MGR_FOUND: Entering WAL write path for topic={} partition={}", topic, partition);
             use chronik_storage::canonical_record::CanonicalRecord;
@@ -2658,6 +2661,7 @@ impl ProduceHandler {
 
                             let wal_elapsed = wal_start.elapsed();
                             debug!("⏱️  PERF: WAL write (acks={}, sync path): {:?}", acks, wal_elapsed);
+                            hot_record = Some(canonical_record);
                         }
                         Err(e) => {
                             error!("WAL SERIALIZATION FAILED: topic={} partition={} error={}", topic, partition, e);
@@ -2706,7 +2710,13 @@ impl ProduceHandler {
         {
             let is_searchable = self.is_topic_searchable(topic).await;
             if is_searchable {
-                self.send_to_hot_text_index(topic, partition, &records);
+                let record = match hot_record.take() {
+                    Some(r) => Some(r),
+                    None => chronik_storage::canonical_record::CanonicalRecord::from_kafka_batch(&re_encoded_bytes).ok(),
+                };
+                if let Some(record) = record {
+                    self.send_to_hot_text_index(topic, partition, record);
+                }
             }
         }
 
@@ -3444,24 +3454,20 @@ impl ProduceHandler {
     ///
     /// No disk I/O. No backpressure. If the hot index falls behind, cold path
     /// still catches every record from WAL.
-    fn send_to_hot_text_index(&self, topic: &str, partition: i32, records: &[ProduceRecord]) {
+    fn send_to_hot_text_index(
+        &self,
+        topic: &str,
+        partition: i32,
+        record: chronik_storage::canonical_record::CanonicalRecord,
+    ) {
         let Some(idx) = &self.hot_text_index else { return };
-        if records.is_empty() {
+        if record.records.is_empty() {
             return;
         }
         let hot_idx = Arc::clone(idx);
         let topic_owned = topic.to_string();
         let metadata_store = Arc::clone(&self.metadata_store);
-        let docs: Vec<HotDoc> = records
-            .iter()
-            .map(|r| HotDoc {
-                offset: r.offset,
-                timestamp: r.timestamp,
-                key: r.key.as_ref().and_then(|k| String::from_utf8(k.clone()).ok()),
-                value: String::from_utf8_lossy(&r.value).into_owned(),
-                headers: None,
-            })
-            .collect();
+        let docs = HotDoc::of_batch(record);
         // Queued until added: throttled topics count these as pending.
         hot_idx.note_queued(topic, partition, docs.len());
         tokio::spawn(async move {

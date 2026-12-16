@@ -1147,8 +1147,17 @@ async fn count_and_aggregate(
                 if !counts(p) {
                     return None;
                 }
-                let offset = index.schema().get_field("offset").ok()?;
-                Some(run(index, searcher, archived.map(|a| (offset, a))))
+                // The hot index has the archive's schema. Without its offset
+                // field the partition cannot be counted once: say so (the
+                // answer is then incomplete), never leave it out silently.
+                let floor = match archived {
+                    Some(a) => match index.schema().get_field("_offset") {
+                        Ok(offset) => Some((offset, a)),
+                        Err(e) => return Some(Err(anyhow::anyhow!("hot partition {p} has no _offset: {e}").into())),
+                    },
+                    None => None,
+                };
+                Some(run(index, searcher, floor))
             })
             .await;
         for part in parts {

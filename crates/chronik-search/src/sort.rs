@@ -573,7 +573,7 @@ impl KeyBounds {
             let extremes = stored.or_else(|| chronik_storage::column_bounds::block_extremes(&dynamic, segment.max_doc()))?;
             Some(Arc::new(Self::from_blocks(extremes, floor_seconds)))
         };
-        if segment.schema().get_field(ARCHIVE_TIMESTAMP).is_err() {
+        if !directory.is_some_and(|d| chronik_storage::segment_files::is_archived(d, segment.segment_id())) {
             // A hot partition's segments are replaced every commit.
             return make();
         }
@@ -603,8 +603,6 @@ impl KeyBounds {
     }
 }
 
-/// The timestamp column of an archived segment, which marks one.
-const ARCHIVE_TIMESTAMP: &str = "_ts";
 /// Segment and column pairs whose bounds are kept at most (~60 KB each for a
 /// 3.8M-document archive).
 const BOUND_SEGMENTS: usize = 2048;
