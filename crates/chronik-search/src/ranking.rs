@@ -24,13 +24,12 @@ use crate::corpus_stats::CorpusStats;
 use crate::sort::SortSpec;
 
 /// The per-document rank inside one Tantivy index; compared field by field,
-/// highest wins (TopDocs keeps the largest keys). `neg_partition` puts lower
-/// partitions first among equal timestamps, as [`hit_order`] does.
+/// highest wins (TopDocs keeps the largest keys). One index holds one
+/// partition, so partitions are ordered when sources merge ([`hit_order`]).
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub(crate) struct RankKey {
     pub(crate) score: Score,
     pub(crate) timestamp_s: i64,
-    pub(crate) neg_partition: i64,
     pub(crate) offset: i64,
 }
 
@@ -60,8 +59,6 @@ struct RankFields {
     /// `timestamp` is a date field (else i64 milliseconds).
     timestamp_is_date: bool,
     offset: &'static str,
-    /// Absent when the index holds a single partition.
-    partition: Option<&'static str>,
     /// Every segment keeps its documents highest offset first (an archive
     /// written with `archive_settings`; one partition): a document scoring
     /// the same as an earlier one ranks higher only with a newer timestamp
@@ -71,10 +68,10 @@ struct RankFields {
 }
 
 impl RankFields {
-    /// The layouts written by Chronik, newest first: an archived segment
-    /// (`_ts`, `_offset`, one partition), a hot partition index (`timestamp`,
-    /// `offset`, one partition), and an index with `_timestamp`, `_offset` and
-    /// `_partition` (all partitions of a topic in one index).
+    /// The layouts ranked by their columns: Chronik's archive schema (`_ts`,
+    /// `_offset`, one partition; archives and hot partitions), and an index
+    /// created with explicit mappings holding fast `timestamp` (i64 epoch ms)
+    /// and `offset` fields.
     fn detect(schema: &tantivy::schema::Schema) -> Option<Self> {
         let fast = |name: &str| {
             schema.get_field(name).map(|f| schema.get_field_entry(f).is_fast()).unwrap_or(false)
@@ -84,26 +81,17 @@ impl RankFields {
                 timestamp: ARCHIVE_TIMESTAMP,
                 timestamp_is_date: true,
                 offset: "_offset",
-                partition: None,
-                newest_first: false,
-            },
-            RankFields {
-                timestamp: "_timestamp",
-                timestamp_is_date: true,
-                offset: "_offset",
-                partition: Some("_partition"),
                 newest_first: false,
             },
             RankFields {
                 timestamp: "timestamp",
                 timestamp_is_date: false,
                 offset: "offset",
-                partition: None,
                 newest_first: false,
             },
         ];
         candidates.into_iter().find(|c| {
-            fast(c.timestamp) && fast(c.offset) && c.partition.is_none_or(&fast)
+            fast(c.timestamp) && fast(c.offset)
         })
     }
 
@@ -111,7 +99,6 @@ impl RankFields {
     fn of(searcher: &Searcher) -> Option<Self> {
         let fields = Self::detect(searcher.schema())?;
         let newest_first = fields.timestamp == ARCHIVE_TIMESTAMP
-            && fields.partition.is_none()
             && searcher
                 .index()
                 .settings()
@@ -271,7 +258,6 @@ pub(crate) fn forget_segments(ids: impl IntoIterator<Item = tantivy::index::Segm
 struct RankColumns {
     ts: TsColumn,
     offset: Option<Col>,
-    partition: Option<Col>,
     /// In a segment kept highest offset first (`RankFields::newest_first`):
     /// per block of `SUFFIX_BLOCK` documents, the newest second of every
     /// document from that block to the end. Built once per segment (one pass
@@ -341,7 +327,6 @@ impl RankColumns {
         let mut cols = RankColumns {
             ts,
             offset: i64col(fields.offset),
-            partition: fields.partition.and_then(i64col),
             newest_after: None,
             block_seconds,
             block_offsets,
@@ -461,10 +446,6 @@ impl RankColumns {
         self.offset.as_ref().map_or(0, |c| c.get_val(doc))
     }
 
-    #[inline]
-    fn partition(&self, doc: DocId) -> i64 {
-        self.partition.as_ref().map_or(0, |c| c.get_val(doc))
-    }
 }
 
 struct RankSegmentCollector {
@@ -598,7 +579,6 @@ impl tantivy::collector::SegmentCollector for RankSegmentCollector {
         let key = RankKey {
             score,
             timestamp_s: timestamp_s.unwrap_or_else(|| self.cols.second(doc)),
-            neg_partition: -self.cols.partition(doc),
             offset: self.cols.offset(doc),
         };
         let held = Held(key, DocAddress::new(self.ord, doc));
@@ -660,7 +640,6 @@ fn newest_of_all(searcher: &Searcher, fields: RankFields, limit: usize, floor: O
         let bound = RankKey {
             score: 1.0,
             timestamp_s: cols.newest_second(),
-            neg_partition: -cols.partition.as_ref().map_or(0, |c| c.min_value()),
             offset: cols.offset.as_ref().map_or(i64::MAX, |c| c.max_value()),
         };
         segments.push(Seg { ord: ord as u32, bound, cols });
@@ -719,7 +698,6 @@ fn newest_of_all(searcher: &Searcher, fields: RankFields, limit: usize, floor: O
             let key = RankKey {
                 score: 1.0,
                 timestamp_s,
-                neg_partition: -seg.cols.partition(doc),
                 offset: seg.cols.offset(doc),
             };
             let ranked = Ranked(key, DocAddress::new(seg.ord, doc));
@@ -959,7 +937,6 @@ mod tests {
                     move |doc: DocId, score: Score| RankKey {
                         score,
                         timestamp_s: second(doc),
-                        neg_partition: 0,
                         offset: of.first(doc).unwrap(),
                     }
                 });
@@ -1031,7 +1008,6 @@ mod tests {
                     move |doc: DocId, score: Score| RankKey {
                         score,
                         timestamp_s: t.first(doc).unwrap().into_timestamp_secs(),
-                        neg_partition: 0,
                         offset: of.first(doc).unwrap(),
                     }
                 });
@@ -1118,7 +1094,6 @@ mod tests {
                     move |doc: DocId, score: Score| RankKey {
                         score,
                         timestamp_s: t.first(doc).unwrap().into_timestamp_secs(),
-                        neg_partition: 0,
                         offset: of.first(doc).unwrap(),
                     }
                 });
@@ -1325,7 +1300,7 @@ mod tests {
         let mut scorer = w.scorer(segment, 1.0).unwrap();
         let mut doc = scorer.doc();
         while doc != tantivy::TERMINATED {
-            let key = RankKey { score: scorer.score(), timestamp_s: from_columns.second(doc), neg_partition: 0, offset: from_columns.offset(doc) };
+            let key = RankKey { score: scorer.score(), timestamp_s: from_columns.second(doc), offset: from_columns.offset(doc) };
             want.push((key, DocAddress::new(0, doc)));
             doc = scorer.advance();
         }

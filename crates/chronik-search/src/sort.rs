@@ -192,7 +192,7 @@ fn column_name(schema: &tantivy::schema::Schema, name: &str) -> String {
     crate::topic_aggs::resolve_agg_field(schema, name)
 }
 
-const TIMESTAMP_COLUMNS: [&str; 3] = ["_ts", "timestamp", "_timestamp"];
+const TIMESTAMP_COLUMNS: [&str; 2] = ["_ts", "timestamp"];
 
 fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &SortKey) -> (Accessor, bool) {
     let SortField::Field(name) = &key.field else {
@@ -260,7 +260,7 @@ impl SortSegment {
         match acc {
             Accessor::Score => num(f64::from(score)),
             Accessor::I64(c) => c.first(doc).map_or(SegValue::Missing, |v| {
-                // Hot partitions keep timestamps in milliseconds: by the second.
+                // An explicit-mapping index keeps `timestamp` in ms: by the second, as archives.
                 num(if *is_timestamp { (v.div_euclid(1000) * 1000) as f64 } else { v as f64 })
             }),
             Accessor::U64(c) => c.first(doc).map_or(SegValue::Missing, |v| num(v as f64)),
