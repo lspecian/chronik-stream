@@ -106,6 +106,57 @@ fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8])
     }
 }
 
+/// The archive document of one record of `canonical` (`records[record_index]`)
+/// in `partition`: every field of the Kafka record, its value indexed by its
+/// JSON fields when it is a JSON object, and as one text under `value` unless
+/// `value_text_for_json` is off for JSON values. Archive builds and the hot
+/// index both index records with it, so an archive merged from hot-index
+/// segments holds the same documents as one built from the records.
+pub fn archive_document(
+    fields: &SchemaFields,
+    canonical: &CanonicalRecord,
+    record_index: usize,
+    partition: i32,
+    value_text_for_json: bool,
+) -> Result<TantivyDocument> {
+    let record = &canonical.records[record_index];
+    let mut doc = TantivyDocument::new();
+
+    doc.add_i64(fields.offset, record.offset);
+    doc.add_date(fields.timestamp, TantivyDateTime::from_timestamp_millis(record.timestamp));
+
+    if let Some(ref k) = record.key {
+        doc.add_bytes(fields.key, k);
+    }
+    if let Some(ref v) = record.value {
+        doc.add_bytes(fields.value, v);
+        let json = add_json_document(&mut doc, fields.json, v);
+        if !json || value_text_for_json {
+            doc.add_text(fields.value_text, String::from_utf8_lossy(v));
+        }
+    }
+
+    doc.add_i64(fields.partition, partition as i64);
+
+    let headers_json = serde_json::to_string(&record.headers)
+        .map_err(|e| Error::Internal(format!("Failed to serialize headers: {}", e)))?;
+    doc.add_text(fields.headers_json, headers_json);
+
+    doc.add_i64(fields.attributes, record.attributes as i64);
+    doc.add_i64(fields.base_offset, canonical.base_offset);
+    doc.add_i64(fields.partition_leader_epoch, canonical.partition_leader_epoch as i64);
+    doc.add_i64(fields.producer_id, canonical.producer_id);
+    doc.add_i64(fields.producer_epoch, canonical.producer_epoch as i64);
+    doc.add_i64(fields.base_sequence, canonical.base_sequence as i64);
+    let sequence = canonical.base_sequence + record_index as i32;
+    doc.add_i64(fields.sequence, sequence as i64);
+    doc.add_bool(fields.is_transactional, canonical.is_transactional);
+    doc.add_bool(fields.is_control, canonical.is_control);
+    doc.add_u64(fields.compression, canonical.compression as u64);
+    doc.add_u64(fields.timestamp_type, canonical.timestamp_type as u64);
+    Ok(doc)
+}
+
 /// Archives keep their records newest first: highest offset first (Tantivy
 /// index sorting on `_offset`, descending; merges of such archives stay
 /// sorted). Search ranks equal scores by timestamp second, then offset, newest
@@ -333,52 +384,18 @@ impl TantivySegmentWriter {
     }
 
     pub fn write_batch(&mut self, canonical: &CanonicalRecord) -> Result<()> {
-        for (record_index, record) in canonical.records.iter().enumerate() {
-            let mut doc = TantivyDocument::new();
-
-            doc.add_i64(self.schema_fields.offset, record.offset);
-
-            let dt = TantivyDateTime::from_timestamp_millis(record.timestamp);
-            doc.add_date(self.schema_fields.timestamp, dt);
-
-            if let Some(ref k) = record.key {
-                doc.add_bytes(self.schema_fields.key, k);
-            }
-            if let Some(ref v) = record.value {
-                doc.add_bytes(self.schema_fields.value, v);
-                // Indexed by its fields when it is a JSON object, and as one
-                // text under `value` unless the topic turned that off for
-                // JSON values.
-                let json = add_json_document(&mut doc, self.schema_fields.json, v);
-                if !json || self.value_text_for_json {
-                    doc.add_text(self.schema_fields.value_text, String::from_utf8_lossy(v));
-                }
-            }
-
-            doc.add_i64(self.schema_fields.partition, self.metadata.partition as i64);
-
-            let headers_json = serde_json::to_string(&record.headers)
-                .map_err(|e| Error::Internal(format!("Failed to serialize headers: {}", e)))?;
-            doc.add_text(self.schema_fields.headers_json, headers_json);
-
-            doc.add_i64(self.schema_fields.attributes, record.attributes as i64);
-            doc.add_i64(self.schema_fields.base_offset, canonical.base_offset);
-            doc.add_i64(self.schema_fields.partition_leader_epoch, canonical.partition_leader_epoch as i64);
-            doc.add_i64(self.schema_fields.producer_id, canonical.producer_id);
-            doc.add_i64(self.schema_fields.producer_epoch, canonical.producer_epoch as i64);
-            doc.add_i64(self.schema_fields.base_sequence, canonical.base_sequence as i64);
-
-            let sequence = canonical.base_sequence + record_index as i32;
-            doc.add_i64(self.schema_fields.sequence, sequence as i64);
-
-            doc.add_bool(self.schema_fields.is_transactional, canonical.is_transactional);
-            doc.add_bool(self.schema_fields.is_control, canonical.is_control);
-            doc.add_u64(self.schema_fields.compression, canonical.compression as u64);
-            doc.add_u64(self.schema_fields.timestamp_type, canonical.timestamp_type as u64);
-
+        for record_index in 0..canonical.records.len() {
+            let doc = archive_document(
+                &self.schema_fields,
+                canonical,
+                record_index,
+                self.metadata.partition,
+                self.value_text_for_json,
+            )?;
             self.writer.add_document(doc)
                 .map_err(|e| Error::Internal(format!("Failed to add document: {}", e)))?;
 
+            let record = &canonical.records[record_index];
             self.metadata.last_offset = record.offset;
             self.metadata.record_count += 1;
             self.metadata.min_timestamp = self.metadata.min_timestamp.min(record.timestamp);
@@ -444,34 +461,42 @@ impl TantivySegmentWriter {
         self.writer.wait_merging_threads()
             .map_err(|e| Error::Internal(format!("Failed to join Tantivy merge threads: {}", e)))?;
 
+        let path = Self::pack(&self.index, &build, &self.metadata, output_dir)?;
+        Ok((path, self.metadata))
+    }
+
+    /// Pack a finished index (no writer open on it) with its metadata into
+    /// `<output_dir>/segment_<topic>_<partition>_<base>_<last>.tar`, its term
+    /// filter beside it.
+    fn pack(index: &Index, build: &Build, metadata: &SegmentMetadata, output_dir: &Path) -> Result<PathBuf> {
         // The metadata we are about to ship says how many records this segment
         // holds. If the index does not hold that many, the segment would serve
         // confident partial answers forever.
-        let indexed = archived_reader(&self.index)
+        let indexed = archived_reader(index)
             .map_err(|e| Error::Internal(format!("Failed to create reader: {}", e)))?
             .searcher()
             .num_docs() as usize;
-        if indexed != self.metadata.record_count {
+        if indexed != metadata.record_count {
             return Err(Error::Internal(format!(
                 "Tantivy index for {}:{} holds {} documents but the segment metadata says {} — \
                  refusing to publish an index that cannot answer for its own offset range",
-                self.metadata.topic, self.metadata.partition, indexed, self.metadata.record_count
+                metadata.topic, metadata.partition, indexed, metadata.record_count
             )));
         }
 
-        let metadata_json = serde_json::to_string_pretty(&self.metadata)
+        let metadata_json = serde_json::to_string_pretty(metadata)
             .map_err(|e| Error::Internal(format!("Failed to serialize metadata: {}", e)))?;
 
         fs::create_dir_all(output_dir)
             .map_err(|e| Error::Internal(format!("Failed to create output dir: {}", e)))?;
 
         let segment_filename = format!("segment_{}_{}_{}_{}.tar",
-            self.metadata.topic, self.metadata.partition, self.metadata.base_offset, self.metadata.last_offset);
+            metadata.topic, metadata.partition, metadata.base_offset, metadata.last_offset);
         let output_path = output_dir.join(&segment_filename);
 
         // By reference: the scratch directory and the reservation stay until the
         // term filter below has been built from the index.
-        match &build {
+        match build {
             Build::Disk(temp_dir) => {
                 let metadata_path = temp_dir.path().join("metadata.json");
                 fs::write(&metadata_path, metadata_json)
@@ -479,14 +504,14 @@ impl TantivySegmentWriter {
                 Self::write_archive(&output_path, &temp_dir.path().join("index"), &metadata_path)?;
             }
             Build::Ram { raw, .. } => {
-                Self::write_archive_from_index(&output_path, &self.index, raw, metadata_json.as_bytes())?;
+                Self::write_archive_from_index(&output_path, index, raw, metadata_json.as_bytes())?;
             }
         }
 
         // The archive's term filter, beside it (`<archive>.terms`), so a search
         // can skip this archive without opening it. Optional: an archive
         // without one is simply always opened.
-        match crate::term_filter::TermFilter::build(&self.index) {
+        match crate::term_filter::TermFilter::build(index) {
             Ok(filter) => {
                 let path = PathBuf::from(crate::term_filter::term_filter_key(&output_path.to_string_lossy()));
                 if let Err(e) = fs::write(&path, filter.to_bytes()) {
@@ -496,7 +521,20 @@ impl TantivySegmentWriter {
             Err(e) => tracing::warn!("could not build the term filter for {}: {}", output_path.display(), e),
         }
 
-        Ok((output_path, self.metadata))
+        Ok(output_path)
+    }
+
+    /// Pack an index built elsewhere in memory (no writer open on it), holding
+    /// `reservation` until the tar is written: [`Self::commit_and_serialize`]
+    /// for an index a merge made ([`crate::hot_handoff`]).
+    pub(crate) fn pack_ram_index(
+        index: &Index,
+        raw: tantivy::directory::RamDirectory,
+        reservation: Option<crate::build_memory::BuildReservation>,
+        metadata: &SegmentMetadata,
+        output_dir: &Path,
+    ) -> Result<PathBuf> {
+        Self::pack(index, &Build::Ram { raw, reservation }, metadata, output_dir)
     }
 
     /// Pack a committed index whose directory is in memory, with its metadata,
