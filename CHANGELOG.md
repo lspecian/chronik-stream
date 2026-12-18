@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Kafka transactions are exactly-once.** Up to v2.23.3 they were not:
+  - TxnOffsetCommit committed a transaction's offsets at once, so an aborted
+    transaction still moved its group forward and its input was skipped;
+  - transactions never timed out: one left open kept its records invisible to
+    read_committed readers forever, and its late commit succeeded;
+  - a new producer session (InitProducerId with the same transactional id) did
+    not abort the open transaction it replaced, and its first commit made the
+    old session's records visible;
+  - AddPartitionsToTxn, AddOffsetsToTxn and TxnOffsetCommit did not check the
+    producer epoch, so a fenced producer could keep writing;
+  - ListOffsets ignored `read_committed` and answered the log end, past open
+    transactions;
+  - the coordinator's state lived on one node, so a failover lost the
+    transactions in flight; and EndTxn answered success when its markers were
+    not written.
+
+  The transaction coordinator is now catalog state, replicated with the
+  catalog and moving with its leadership: a transaction's offsets are
+  committed only when it commits, an open transaction is aborted after its
+  `transaction.timeout.ms` (fencing its producer) or by a new session, and a
+  decided transaction is finished (markers written with acks=all, then
+  completed) by whichever node coordinates, after a failover too.
+  OffsetFetch with `require_stable` answers UNSTABLE_OFFSET_COMMIT while a
+  transaction holds the partition's offset. Producer ids for idempotent
+  producers are reserved from the catalog, so a restart never hands one out
+  twice (they came from a per-node counter that restarted).
+  Tests: `tests/cluster/e2e/txn_eos.sh`, `txn_eos_cluster.sh`.
+- **A produce forwarded to another broker's partition leader was refused.**
+  The forwarded request encoded its client id as a compact string in a header
+  that carries a plain one; the leader read a 4,195-byte id and failed. It
+  also dropped the transactional id. Transaction markers for partitions led
+  by another node were never written.
+- **A Heartbeat or SyncGroup for a group this coordinator does not know**
+  (it took over from another broker) was an internal error, answered with a
+  response that lacked the flexible header's tagged-fields byte; the Java
+  consumer failed with "Buffer underflow" and exited. It now answers
+  UNKNOWN_MEMBER_ID, so the member rejoins, and every such fallback error
+  response carries the byte for flexible versions.
+
+### Upgrading
+
+- The catalog snapshot format changed (transactions are catalog state): a
+  cluster upgrades with fresh `catalog-raft` directories.
+
 ## [2.23.3] - 2026-12-18
 
 ### Changed

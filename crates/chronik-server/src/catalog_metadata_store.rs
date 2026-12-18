@@ -23,6 +23,7 @@ use chronik_common::metadata::{
     AclBindingRecord, BrokerMetadata, BrokerStatus, ConsumerGroupMetadata, ConsumerOffset, MetadataError, MetadataStore, ParquetSegmentMetadata, PartitionAssignment, Result, ScramCredentialRecord,
     SegmentMetadata, TopicConfig, TopicMetadata, TransactionMetadata, WalMetadataStore,
 };
+use chronik_common::metadata::transaction::{TxnError, TxnOp, TxnOutcome};
 use tokio::sync::watch;
 
 use crate::cluster_catalog::ClusterCatalog;
@@ -32,7 +33,14 @@ pub struct CatalogMetadataStore {
     local: Arc<WalMetadataStore>,
     /// Bumped whenever ACLs or SCRAM credentials change, for the security caches.
     security_generation: watch::Sender<u64>,
+    /// Producer ids reserved from the catalog for idempotent producers on
+    /// this node: (next, end). A restart reserves a new block, so an id is
+    /// never handed out twice.
+    producer_ids: tokio::sync::Mutex<(i64, i64)>,
 }
+
+/// Producer ids reserved from the catalog at a time.
+const PRODUCER_ID_BLOCK: u32 = 1000;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -104,7 +112,7 @@ impl CatalogMetadataStore {
 
     pub fn new(catalog: Arc<ClusterCatalog>, local: Arc<WalMetadataStore>) -> Self {
         let (security_generation, _) = watch::channel(0);
-        Self { catalog, local, security_generation }
+        Self { catalog, local, security_generation, producer_ids: tokio::sync::Mutex::new((0, 0)) }
     }
 
     #[cfg(test)]
@@ -483,90 +491,38 @@ impl MetadataStore for CatalogMetadataStore {
         Ok(self.catalog.read().offset_groups().into_iter().collect())
     }
 
-    async fn commit_transactional_offsets(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        group_id: String,
-        offsets: Vec<(String, u32, i64, Option<String>)>,
-    ) -> Result<()> {
-        // Committed as plain commits, as the local store does.
-        let _ = (transactional_id, producer_id, producer_epoch);
-        let now = chrono::Utc::now();
-        let batch = offsets
-            .into_iter()
-            .map(|(topic, partition, offset, metadata)| ConsumerOffset {
-                group_id: group_id.clone(),
-                topic,
-                partition,
-                offset,
-                metadata,
-                commit_timestamp: now,
-            })
-            .collect();
-        for outcome in self.commit_offsets(batch).await? {
-            outcome?;
-        }
-        Ok(())
-    }
-
-
-    async fn begin_transaction(&self, transactional_id: String, producer_id: i64, producer_epoch: i16, timeout_ms: i32) -> Result<()> {
-        self.local.begin_transaction(transactional_id, producer_id, producer_epoch, timeout_ms).await
-    }
-
-    async fn add_partitions_to_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        partitions: Vec<(String, u32)>,
-    ) -> Result<()> {
-        self.local.add_partitions_to_transaction(transactional_id, producer_id, producer_epoch, partitions).await
-    }
-
-    async fn add_offsets_to_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        group_id: String,
-    ) -> Result<()> {
-        self.local.add_offsets_to_transaction(transactional_id, producer_id, producer_epoch, group_id).await
-    }
-
-    async fn prepare_commit_transaction(&self, transactional_id: String, producer_id: i64, producer_epoch: i16) -> Result<()> {
-        self.local.prepare_commit_transaction(transactional_id, producer_id, producer_epoch).await
-    }
-
-    async fn commit_transaction(&self, transactional_id: String, producer_id: i64, producer_epoch: i16) -> Result<()> {
-        self.local.commit_transaction(transactional_id, producer_id, producer_epoch).await
-    }
-
-    async fn abort_transaction(&self, transactional_id: String, producer_id: i64, producer_epoch: i16) -> Result<()> {
-        self.local.abort_transaction(transactional_id, producer_id, producer_epoch).await
-    }
-
-    async fn fence_producer(
-        &self,
-        transactional_id: String,
-        old_producer_id: i64,
-        old_producer_epoch: i16,
-        new_producer_id: i64,
-        new_producer_epoch: i16,
-    ) -> Result<()> {
-        self.local
-            .fence_producer(transactional_id, old_producer_id, old_producer_epoch, new_producer_id, new_producer_epoch)
-            .await
-    }
-
     async fn allocate_producer_id(&self) -> Result<i64> {
-        self.local.allocate_producer_id().await
+        let mut ids = self.producer_ids.lock().await;
+        if ids.0 >= ids.1 {
+            let first = match self.catalog.execute(CatalogCommand::AllocateProducerIds { count: PRODUCER_ID_BLOCK }).await? {
+                CatalogResult::ProducerIds { first } => first,
+                other => return Err(MetadataError::StorageError(format!("producer id reservation: {:?}", other))),
+            };
+            *ids = (first, first + PRODUCER_ID_BLOCK as i64);
+        }
+        let id = ids.0;
+        ids.0 += 1;
+        Ok(id)
+    }
+
+    async fn execute_txn(&self, op: TxnOp) -> Result<std::result::Result<TxnOutcome, TxnError>> {
+        match self.catalog.execute(CatalogCommand::Txn { op, now_ms: now_ms() }).await? {
+            CatalogResult::Txn(outcome) => Ok(Ok(outcome)),
+            CatalogResult::Err(CatalogError::Txn(e)) => Ok(Err(e)),
+            other => Err(MetadataError::StorageError(format!("transaction request: {:?}", other))),
+        }
     }
 
     async fn get_transaction(&self, transactional_id: &str) -> Result<Option<TransactionMetadata>> {
-        self.local.get_transaction(transactional_id).await
+        Ok(self.catalog.read().transaction(transactional_id).cloned())
+    }
+
+    async fn list_transactions(&self) -> Result<Vec<TransactionMetadata>> {
+        Ok(self.catalog.read().transactions().cloned().collect())
+    }
+
+    async fn has_pending_txn_offset(&self, group_id: &str, topic: &str, partition: u32) -> Result<bool> {
+        Ok(self.catalog.read().has_pending_offset(group_id, topic, partition))
     }
 
     async fn update_partition_offset(&self, topic: &str, partition: u32, high_watermark: i64, log_start_offset: i64) -> Result<()> {

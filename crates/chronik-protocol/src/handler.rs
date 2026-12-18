@@ -954,9 +954,7 @@ impl ProtocolHandler {
             }
 
             // RequireStable field (v7+)
-            if header.api_version >= 7 {
-                let _require_stable = decoder.read_bool()?;
-            }
+            let require_stable = header.api_version >= 7 && decoder.read_bool()?;
 
             // Tagged fields at request level (flexible only)
             if flexible {
@@ -966,6 +964,7 @@ impl ProtocolHandler {
             Ok(OffsetFetchRequest {
                 group_id,
                 topics,
+                require_stable,
             })
         } else {
             // V0-7: Original structure with group_id and topics
@@ -1044,9 +1043,7 @@ impl ProtocolHandler {
             };
 
             // RequireStable field (v7+)
-            if header.api_version >= 7 {
-                let _require_stable = decoder.read_bool()?;
-            }
+            let require_stable = header.api_version >= 7 && decoder.read_bool()?;
 
             // Tagged fields at request level (flexible only)
             if flexible {
@@ -1056,6 +1053,7 @@ impl ProtocolHandler {
             Ok(OffsetFetchRequest {
                 group_id,
                 topics,
+                require_stable,
             })
         }
     }
@@ -3785,45 +3783,10 @@ impl ProtocolHandler {
             request.committed
         );
 
-        // Persist transaction commit/abort to WAL if available
-        let error_code = if let Some(ref metadata_store) = self.metadata_store {
-            if request.committed {
-                // Prepare and commit the transaction
-                if let Err(e) = metadata_store.prepare_commit_transaction(
-                    request.transactional_id.clone(),
-                    request.producer_id,
-                    request.producer_epoch,
-                ).await {
-                    tracing::warn!("Failed to prepare transaction commit: {}", e);
-                    error_codes::COORDINATOR_NOT_AVAILABLE
-                } else if let Err(e) = metadata_store.commit_transaction(
-                    request.transactional_id.clone(),
-                    request.producer_id,
-                    request.producer_epoch,
-                ).await {
-                    tracing::warn!("Failed to commit transaction: {}", e);
-                    error_codes::COORDINATOR_NOT_AVAILABLE
-                } else {
-                    tracing::info!("Transaction committed: {}", request.transactional_id);
-                    error_codes::NONE
-                }
-            } else {
-                // Abort the transaction
-                if let Err(e) = metadata_store.abort_transaction(
-                    request.transactional_id.clone(),
-                    request.producer_id,
-                    request.producer_epoch,
-                ).await {
-                    tracing::warn!("Failed to abort transaction: {}", e);
-                    error_codes::COORDINATOR_NOT_AVAILABLE
-                } else {
-                    tracing::info!("Transaction aborted: {}", request.transactional_id);
-                    error_codes::NONE
-                }
-            }
-        } else {
-            error_codes::NOT_COORDINATOR
-        };
+        // Ending a transaction writes its markers to the partitions, which
+        // only the broker can do: chronik-server handles EndTxn itself
+        // (`txn_coordinator.rs`). A bare protocol handler cannot.
+        let error_code = error_codes::COORDINATOR_NOT_AVAILABLE;
 
         let response = EndTxnResponse {
             throttle_time_ms: 0,
@@ -3872,62 +3835,40 @@ impl ProtocolHandler {
         // (e.g. bare-protocol tests). Real deployments always have one.
         static FALLBACK_PRODUCER_ID: AtomicI64 = AtomicI64::new(1);
 
-        // Allocate a DURABLE producer id and, for transactional producers, register
-        // the producer with the coordinator (bumping the epoch to fence any zombie
-        // from a previous session — see TransactionMetadata::is_fenced).
+        // A transactional producer is registered with the coordinator (the
+        // catalog), which aborts and fences a previous session's open
+        // transaction; an idempotent one gets an id reserved from the catalog.
         let (producer_id, producer_epoch, error_code) = match (&request.transactional_id, &self.metadata_store) {
             (Some(transactional_id), Some(metadata_store)) => {
-                match metadata_store.get_transaction(transactional_id).await {
-                    Ok(Some(existing)) => {
-                        // Returning producer for this transactional.id: keep its
-                        // producer id, bump the epoch to fence zombies, and re-register
-                        // (state resets to Empty; the first send re-enrolls partitions).
-                        let new_epoch = existing.producer_epoch.wrapping_add(1);
-                        match metadata_store.begin_transaction(
-                            transactional_id.clone(), existing.producer_id, new_epoch, request.transaction_timeout_ms,
-                        ).await {
-                            Ok(()) => {
-                                tracing::info!("Re-init transactional producer '{}': producer_id={}, epoch {}->{}",
-                                    transactional_id, existing.producer_id, existing.producer_epoch, new_epoch);
-                                (existing.producer_id, new_epoch, error_codes::NONE)
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to re-register transactional producer: {}", e);
-                                (existing.producer_id, existing.producer_epoch, error_codes::COORDINATOR_NOT_AVAILABLE)
-                            }
-                        }
+                let op = chronik_common::metadata::transaction::TxnOp::Init {
+                    transactional_id: transactional_id.clone(),
+                    timeout_ms: request.transaction_timeout_ms,
+                };
+                match metadata_store.execute_txn(op).await {
+                    Ok(Ok(o)) => {
+                        tracing::info!(
+                            "Transactional producer '{}': producer_id={}, epoch={}",
+                            transactional_id, o.producer_id, o.producer_epoch
+                        );
+                        (o.producer_id, o.producer_epoch, error_codes::NONE)
                     }
-                    Ok(None) => {
-                        // First time we see this transactional.id: allocate a durable
-                        // producer id and register it at epoch 0.
-                        let pid = metadata_store.allocate_producer_id().await.unwrap_or(-1);
-                        match metadata_store.begin_transaction(
-                            transactional_id.clone(), pid, 0, request.transaction_timeout_ms,
-                        ).await {
-                            Ok(()) => {
-                                tracing::info!("Registered new transactional producer '{}': producer_id={}, epoch=0",
-                                    transactional_id, pid);
-                                (pid, 0, error_codes::NONE)
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to register transactional producer: {}", e);
-                                (pid, 0, error_codes::COORDINATOR_NOT_AVAILABLE)
-                            }
-                        }
-                    }
+                    Ok(Err(e)) => (-1, -1, e.kafka_code()),
                     Err(e) => {
-                        tracing::warn!("Failed to look up transaction state: {}", e);
-                        (FALLBACK_PRODUCER_ID.fetch_add(1, Ordering::SeqCst), 0, error_codes::COORDINATOR_NOT_AVAILABLE)
+                        tracing::warn!("InitProducerId for '{}' failed: {}", transactional_id, e);
+                        (-1, -1, error_codes::COORDINATOR_NOT_AVAILABLE)
                     }
                 }
             }
-            (None, Some(metadata_store)) => {
-                // Idempotent (non-transactional) producer: durable id, epoch 0.
-                let pid = metadata_store.allocate_producer_id().await.unwrap_or_else(|_| FALLBACK_PRODUCER_ID.fetch_add(1, Ordering::SeqCst));
-                (pid, 0, error_codes::NONE)
-            }
-            (_, None) => {
-                // No coordinator available: fall back to a process-local id.
+            (None, Some(metadata_store)) => match metadata_store.allocate_producer_id().await {
+                Ok(pid) => (pid, 0, error_codes::NONE),
+                Err(e) => {
+                    tracing::warn!("Producer id reservation failed: {}", e);
+                    (-1, -1, error_codes::COORDINATOR_NOT_AVAILABLE)
+                }
+            },
+            (Some(_), None) => (-1, -1, error_codes::COORDINATOR_NOT_AVAILABLE),
+            (None, None) => {
+                // No metadata store (bare-protocol tests): a process-local id.
                 (FALLBACK_PRODUCER_ID.fetch_add(1, Ordering::SeqCst), 0, error_codes::NONE)
             }
         };
@@ -4005,68 +3946,45 @@ impl ProtocolHandler {
             request.topics.len()
         );
 
-        // Collect all offsets for atomic commit
-        let mut offsets_for_wal: Vec<(String, u32, i64, Option<String>)> = Vec::new();
-        for topic in &request.topics {
-            for partition in &topic.partitions {
-                offsets_for_wal.push((
-                    topic.name.clone(),
-                    partition.partition_index as u32,
-                    partition.committed_offset,
-                    partition.metadata.clone(),
-                ));
-            }
-        }
-
-        // Persist transactional offsets to WAL if available
-        if let Some(ref metadata_store) = self.metadata_store {
-
-            if let Err(e) = metadata_store.commit_transactional_offsets(
-                request.transactional_id.clone(),
-                request.producer_id,
-                request.producer_epoch,
-                request.consumer_group_id.clone(),
-                offsets_for_wal.clone(),
-            ).await {
-                tracing::warn!("Failed to persist transactional offset commit to WAL: {}", e);
-            }
-        }
-
-        // Also update in-memory state for backward compatibility
-        let mut consumer_groups = self.consumer_groups.lock().await;
-        let group = consumer_groups.groups.entry(request.consumer_group_id.clone())
-            .or_insert_with(|| ConsumerGroup {
-                group_id: request.consumer_group_id.clone(),
-                state: "Stable".to_string(),
-                protocol: None,
-                protocol_type: None,
-                generation_id: 0,
-                leader_id: None,
-                members: Vec::new(),
-                offsets: HashMap::new(),
-            });
-
-        // Update offsets in memory
-        for (topic, partition, offset, metadata) in &offsets_for_wal {
-            let partition_offsets = group.offsets.entry(topic.clone()).or_insert_with(HashMap::new);
-            partition_offsets.insert(
-                *partition as i32,
-                OffsetInfo {
-                    offset: *offset,
-                    metadata: metadata.clone(),
-                    timestamp: chronik_common::Utc::now().timestamp_millis(),
+        // The offsets are held by the transaction and committed with it
+        // (or dropped when it aborts): one coordinator decision for all.
+        let offsets: Vec<(String, u32, i64, Option<String>)> = request
+            .topics
+            .iter()
+            .flat_map(|t| {
+                t.partitions.iter().map(move |p| {
+                    (t.name.clone(), p.partition_index as u32, p.committed_offset, p.metadata.clone())
+                })
+            })
+            .collect();
+        let error_code = match &self.metadata_store {
+            Some(metadata_store) => {
+                let op = chronik_common::metadata::transaction::TxnOp::CommitOffsets {
+                    transactional_id: request.transactional_id.clone(),
+                    producer_id: request.producer_id,
+                    producer_epoch: request.producer_epoch,
+                    group_id: request.consumer_group_id.clone(),
+                    offsets,
+                };
+                match metadata_store.execute_txn(op).await {
+                    Ok(Ok(_)) => error_codes::NONE,
+                    Ok(Err(e)) => e.kafka_code(),
+                    Err(e) => {
+                        tracing::warn!("TxnOffsetCommit for '{}' failed: {}", request.transactional_id, e);
+                        crate::error_codes::COORDINATOR_NOT_AVAILABLE
+                    }
                 }
-            );
-        }
+            }
+            None => crate::error_codes::COORDINATOR_NOT_AVAILABLE,
+        };
 
-        // Build response - all offsets are successfully committed
         let mut topic_responses = Vec::new();
         for topic in &request.topics {
             let mut partition_responses = Vec::new();
             for partition in &topic.partitions {
                 partition_responses.push(TxnOffsetCommitPartitionResponse {
                     partition_index: partition.partition_index,
-                    error_code: error_codes::NONE,
+                    error_code,
                 });
             }
             topic_responses.push(TxnOffsetCommitTopicResponse {
@@ -4114,11 +4032,26 @@ impl ProtocolHandler {
             request.consumer_group_id
         );
 
-        // Build response - for now, successfully add the consumer group offsets to the transaction
-        let response = AddOffsetsToTxnResponse {
-            throttle_time_ms: 0,
-            error_code: error_codes::NONE,
+        let error_code = match &self.metadata_store {
+            Some(metadata_store) => {
+                let op = chronik_common::metadata::transaction::TxnOp::AddOffsets {
+                    transactional_id: request.transactional_id.clone(),
+                    producer_id: request.producer_id,
+                    producer_epoch: request.producer_epoch,
+                    group_id: request.consumer_group_id.clone(),
+                };
+                match metadata_store.execute_txn(op).await {
+                    Ok(Ok(_)) => error_codes::NONE,
+                    Ok(Err(e)) => e.kafka_code(),
+                    Err(e) => {
+                        tracing::warn!("AddOffsetsToTxn for '{}' failed: {}", request.transactional_id, e);
+                        crate::error_codes::COORDINATOR_NOT_AVAILABLE
+                    }
+                }
+            }
+            None => crate::error_codes::COORDINATOR_NOT_AVAILABLE,
         };
+        let response = AddOffsetsToTxnResponse { throttle_time_ms: 0, error_code };
 
         // Encode response
         let mut body_buf = BytesMut::new();
@@ -4175,33 +4108,41 @@ impl ProtocolHandler {
             request.topics.len()
         );
 
-        // Persist partitions to WAL if available
-        if let Some(ref metadata_store) = self.metadata_store {
-            let mut partitions_for_wal: Vec<(String, u32)> = Vec::new();
-            for topic in &request.topics {
-                for partition in &topic.partitions {
-                    partitions_for_wal.push((topic.name.clone(), partition.partition as u32));
+        // Enroll the partitions: their markers are written when the
+        // transaction ends. Refused as a whole (fenced producer, unknown
+        // partition, transaction being completed).
+        let partitions: Vec<(String, u32)> = request
+            .topics
+            .iter()
+            .flat_map(|t| t.partitions.iter().map(move |p| (t.name.clone(), p.partition as u32)))
+            .collect();
+        let error_code = match &self.metadata_store {
+            Some(metadata_store) => {
+                let op = chronik_common::metadata::transaction::TxnOp::AddPartitions {
+                    transactional_id: request.transactional_id.clone(),
+                    producer_id: request.producer_id,
+                    producer_epoch: request.producer_epoch,
+                    partitions,
+                };
+                match metadata_store.execute_txn(op).await {
+                    Ok(Ok(_)) => error_codes::NONE,
+                    Ok(Err(e)) => e.kafka_code(),
+                    Err(e) => {
+                        tracing::warn!("AddPartitionsToTxn for '{}' failed: {}", request.transactional_id, e);
+                        crate::error_codes::COORDINATOR_NOT_AVAILABLE
+                    }
                 }
             }
+            None => crate::error_codes::COORDINATOR_NOT_AVAILABLE,
+        };
 
-            if let Err(e) = metadata_store.add_partitions_to_transaction(
-                request.transactional_id.clone(),
-                request.producer_id,
-                request.producer_epoch,
-                partitions_for_wal,
-            ).await {
-                tracing::warn!("Failed to persist AddPartitionsToTxn to WAL: {}", e);
-            }
-        }
-
-        // Build response - all partitions are successfully added
         let mut results = Vec::new();
         for topic in &request.topics {
             let mut partition_results = Vec::new();
             for partition in &topic.partitions {
                 partition_results.push(AddPartitionsToTxnPartitionResult {
                     partition: partition.partition,
-                    error_code: error_codes::NONE,
+                    error_code,
                 });
             }
             results.push(AddPartitionsToTxnTopicResult {

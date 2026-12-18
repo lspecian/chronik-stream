@@ -366,6 +366,9 @@ pub struct OffsetFetchRequestTopic {
 pub struct OffsetFetchRequest {
     pub group_id: String,
     pub topics: Option<Vec<OffsetFetchRequestTopic>>,
+    /// v7+: answer UNSTABLE_OFFSET_COMMIT for a partition an open transaction
+    /// holds an offset for (read_committed consumers ask this).
+    pub require_stable: bool,
 }
 
 /// Offset fetch response
