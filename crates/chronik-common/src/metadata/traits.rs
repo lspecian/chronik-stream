@@ -515,88 +515,40 @@ pub trait MetadataStore: Send + Sync {
     async fn list_offset_groups(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
-    async fn commit_transactional_offsets(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        group_id: String,
-        offsets: Vec<(String, u32, i64, Option<String>)>, // (topic, partition, offset, metadata)
-    ) -> Result<()>;
-
-    // Transaction lifecycle operations
-    async fn begin_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        timeout_ms: i32,
-    ) -> Result<()>;
-
-    async fn add_partitions_to_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        partitions: Vec<(String, u32)>, // (topic, partition)
-    ) -> Result<()>;
-
-    async fn add_offsets_to_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-        group_id: String,
-    ) -> Result<()>;
-
-    async fn prepare_commit_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-    ) -> Result<()>;
-
-    async fn commit_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-    ) -> Result<()>;
-
-    async fn abort_transaction(
-        &self,
-        transactional_id: String,
-        producer_id: i64,
-        producer_epoch: i16,
-    ) -> Result<()>;
-
-    async fn fence_producer(
-        &self,
-        transactional_id: String,
-        old_producer_id: i64,
-        old_producer_epoch: i16,
-        new_producer_id: i64,
-        new_producer_epoch: i16,
-    ) -> Result<()>;
-    
-    /// Allocate a durable, monotonic, cluster-unique producer id for InitProducerId.
-    ///
-    /// The default impl uses a process-local counter — correct in a single process
-    /// but it collides across restarts and cluster nodes, which breaks idempotence
-    /// and transactions. Production stores (WalMetadataStore) override this with a
-    /// persisted block allocator that survives restart and never hands out a
-    /// duplicate id. Kept as a default so in-memory/mocks keep working.
+    /// Allocate a cluster-unique producer id for an idempotent producer
+    /// (InitProducerId without a transactional id). Ids are never handed out
+    /// twice, across restarts and nodes. The default, a process-local
+    /// counter, is for stores without a catalog.
     async fn allocate_producer_id(&self) -> Result<i64> {
         use std::sync::atomic::{AtomicI64, Ordering};
         static COUNTER: AtomicI64 = AtomicI64::new(1);
         Ok(COUNTER.fetch_add(1, Ordering::SeqCst))
     }
 
-    /// Look up the current transaction-coordinator state for a `transactional.id`.
-    /// Returns `None` if the id is unknown. Default impl returns `None` (stores
-    /// without transaction support).
+    /// Run a transactional request through the transaction coordinator (the
+    /// catalog). The outer error is a failure to reach a decision (no catalog
+    /// leader, shutdown); the inner one the coordinator's refusal.
+    async fn execute_txn(
+        &self,
+        _op: super::transaction::TxnOp,
+    ) -> Result<std::result::Result<super::transaction::TxnOutcome, super::transaction::TxnError>> {
+        Err(MetadataError::StorageError("transactions are not supported by this metadata store".into()))
+    }
+
+    /// The coordinator state of a transactional id.
     async fn get_transaction(&self, _transactional_id: &str) -> Result<Option<super::transaction::TransactionMetadata>> {
         Ok(None)
+    }
+
+    /// Every transactional id's coordinator state.
+    async fn list_transactions(&self) -> Result<Vec<super::transaction::TransactionMetadata>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether an open transaction holds an offset for this group partition
+    /// that is not committed yet (OffsetFetch `require_stable`).
+    async fn has_pending_txn_offset(&self, _group_id: &str, _topic: &str, _partition: u32) -> Result<bool> {
+        Ok(false)
     }
 
     // Partition offset operations

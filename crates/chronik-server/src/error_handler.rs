@@ -166,6 +166,16 @@ impl ErrorHandler {
         
         // Correlation ID (4 bytes)
         response.extend_from_slice(&correlation_id.to_be_bytes());
+        // A flexible response header (v1) carries a tagged-fields byte after
+        // the correlation id, except ApiVersions's. Without it every field is
+        // read one byte early: a Heartbeat v4 error killed a Java consumer
+        // ("Buffer underflow while parsing response").
+        use chronik_protocol::parser::{is_flexible_version, ApiKey};
+        if let Some(key) = ApiKey::from_i16(api_key) {
+            if key != ApiKey::ApiVersions && is_flexible_version(key, api_version) {
+                response.push(0x00);
+            }
+        }
         
         // Error handling based on API
         match api_key {
@@ -424,5 +434,25 @@ mod tests {
             }
             _ => panic!("Expected ReturnError recovery"),
         }
+    }
+
+    /// A flexible response carries the header's tagged-fields byte: a
+    /// Heartbeat v4 error without it was read one byte early by the Java
+    /// client, which died with "Buffer underflow".
+    #[test]
+    fn flexible_error_responses_have_a_flexible_header() {
+        let h = ErrorHandler::new();
+        // v4: size, correlation id, header tags, throttle, error, body tags.
+        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 12, 4);
+        assert_eq!(r.len(), 4 + 4 + 1 + 4 + 2 + 1);
+        assert_eq!(&r[4..8], &7i32.to_be_bytes());
+        assert_eq!(r[8], 0, "header tagged fields");
+        assert_eq!(&r[13..15], &ErrorCode::CoordinatorNotAvailable.to_i16().to_be_bytes());
+        // v3 is not flexible: no tagged fields anywhere.
+        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 12, 3);
+        assert_eq!(r.len(), 4 + 4 + 4 + 2);
+        // ApiVersions keeps a v0 header at every version.
+        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 18, 3);
+        assert_eq!(&r[8..10], &ErrorCode::CoordinatorNotAvailable.to_i16().to_be_bytes());
     }
 }

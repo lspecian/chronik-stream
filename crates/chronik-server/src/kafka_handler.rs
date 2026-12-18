@@ -45,6 +45,8 @@ pub struct KafkaProtocolHandler {
     host: String,
     /// Port number
     port: i32,
+    /// Ends transactions: writes their markers (see `txn_coordinator`).
+    txn_coordinator: Arc<crate::txn_coordinator::TxnCoordinator>,
     /// ACL authorization (Security Phase 3). Disabled unless CHRONIK_ACL_ENABLED.
     authorizer: Authorizer,
 }
@@ -85,6 +87,13 @@ impl KafkaProtocolHandler {
         // another broker are enforced here without a restart.
         acl_store.clone().spawn_reload_on_change(metadata_store.clone());
 
+        let txn_coordinator = crate::txn_coordinator::TxnCoordinator::new(
+            metadata_store.clone(),
+            wal_handler.clone(),
+            group_manager.clone(),
+        );
+        txn_coordinator.spawn_completer();
+
         Ok(Self {
             // CreateTopics with -1 counts gets what auto-create gives.
             protocol_handler: ProtocolHandler::with_full_config(
@@ -117,6 +126,7 @@ impl KafkaProtocolHandler {
             node_id,
             host: host.clone(),
             port,
+            txn_coordinator,
             authorizer: Authorizer::new(acl_store),
         })
     }
@@ -1365,110 +1375,22 @@ impl KafkaProtocolHandler {
         })
     }
 
-    /// Handle EndTxn (commit/abort a transaction). EOS layer 5b.
-    ///
-    /// Intercepted here (rather than delegated to the protocol handler) because
-    /// completing a transaction requires WRITING control markers into the log,
-    /// which needs produce-path access. On EndTxn we: look up the transaction's
-    /// enrolled partitions from the coordinator, append a COMMIT or ABORT control
-    /// batch to each of them through the normal produce/WAL path (so the marker
-    /// gets a real offset, is durable, replicates, and is fetchable), then finalize
-    /// the coordinator state. `read_committed` consumers use these markers to know
-    /// where each transaction commits or aborts in the log.
+    /// EndTxn: the broker writes the markers, so it handles this itself
+    /// (`txn_coordinator`).
     async fn handle_end_txn_request(
         &self,
         header: chronik_protocol::parser::RequestHeader,
         mut buf: Bytes,
     ) -> Result<Response> {
-        use chronik_protocol::end_txn_types::{EndTxnRequest, EndTxnResponse, error_codes};
+        use chronik_protocol::end_txn_types::{EndTxnRequest, EndTxnResponse};
         use chronik_protocol::parser::{Decoder, Encoder, KafkaDecodable, KafkaEncodable};
-        use chronik_protocol::types::{ProduceRequest, ProduceRequestTopic, ProduceRequestPartition};
-        use chronik_storage::control_batch::{build_end_txn_marker, ControlMarker};
-        use std::collections::HashMap;
 
         let mut decoder = Decoder::new(&mut buf);
         let request = EndTxnRequest::decode(&mut decoder, header.api_version)?;
-        let marker = if request.committed { ControlMarker::Commit } else { ControlMarker::Abort };
-        let ts = chrono::Utc::now().timestamp_millis();
-
-        tracing::info!(
-            "EndTxn: txn={}, producer_id={}, epoch={}, committed={}",
-            request.transactional_id, request.producer_id, request.producer_epoch, request.committed
-        );
-
-        // Another broker (the catalog leader) coordinates transactional ids.
-        let error_code = if self.group_manager.coordination_is_local() == Some(false) {
-            error_codes::NOT_COORDINATOR
-        } else { match self.metadata_store.get_transaction(&request.transactional_id).await {
-            Ok(Some(txn)) => {
-                if txn.is_fenced(request.producer_id, request.producer_epoch) {
-                    tracing::warn!("EndTxn fenced: request pid/epoch {}/{} vs bound {}/{}",
-                        request.producer_id, request.producer_epoch, txn.producer_id, txn.producer_epoch);
-                    error_codes::INVALID_PRODUCER_EPOCH
-                } else {
-                    // Prepare (durable intent) before writing markers, for commit.
-                    if request.committed {
-                        let _ = self.metadata_store.prepare_commit_transaction(
-                            request.transactional_id.clone(), request.producer_id, request.producer_epoch,
-                        ).await;
-                    }
-
-                    // One control marker per enrolled partition, grouped by topic.
-                    let mut topics_map: HashMap<String, Vec<ProduceRequestPartition>> = HashMap::new();
-                    for (topic, partition) in &txn.partitions {
-                        let bytes = build_end_txn_marker(0, request.producer_id, request.producer_epoch, marker, ts);
-                        topics_map.entry(topic.clone()).or_default().push(ProduceRequestPartition {
-                            index: *partition as i32,
-                            records: bytes,
-                        });
-                    }
-                    if !topics_map.is_empty() {
-                        let topics: Vec<ProduceRequestTopic> = topics_map.into_iter()
-                            .map(|(name, partitions)| ProduceRequestTopic { name, partitions })
-                            .collect();
-                        let marker_req = ProduceRequest {
-                            transactional_id: Some(request.transactional_id.clone()),
-                            acks: 1,
-                            timeout_ms: 30000,
-                            topics,
-                        };
-                        if let Err(e) = self.wal_handler.handle_produce(marker_req, header.correlation_id).await {
-                            tracing::error!("EndTxn: failed to write control markers: {}", e);
-                        } else {
-                            tracing::info!("EndTxn: wrote {} marker(s) for txn {}",
-                                txn.partitions.len(), request.transactional_id);
-                        }
-                    }
-
-                    // EOS layer 6: the per-partition transaction index is NOT updated
-                    // here. It is driven by the control markers written above as they
-                    // land in each partition's LEADER log (produce_handler::apply_log_batch)
-                    // and on followers via replication apply. In a cluster the coordinator
-                    // (this node) is frequently NOT the partition leader, so updating the
-                    // index from this RPC handler would touch the wrong node's index and
-                    // leave the leader's LSO stuck / aborts leaked. Log-derived updates are
-                    // correct on whichever node serves read_committed for the partition.
-
-                    // Finalize coordinator state (clears enrollment).
-                    let fin = if request.committed {
-                        self.metadata_store.commit_transaction(
-                            request.transactional_id.clone(), request.producer_id, request.producer_epoch).await
-                    } else {
-                        self.metadata_store.abort_transaction(
-                            request.transactional_id.clone(), request.producer_id, request.producer_epoch).await
-                    };
-                    match fin {
-                        Ok(()) => error_codes::NONE,
-                        Err(e) => { tracing::warn!("EndTxn finalize failed: {}", e); error_codes::COORDINATOR_NOT_AVAILABLE }
-                    }
-                }
-            }
-            // No coordinator state for this transactional.id: nothing to mark. Ack so
-            // the client isn't stuck (matches Kafka's lenient handling of an empty txn).
-            Ok(None) => error_codes::NONE,
-            Err(e) => { tracing::warn!("EndTxn get_transaction failed: {}", e); error_codes::COORDINATOR_NOT_AVAILABLE }
-        } };
-
+        let error_code = self
+            .txn_coordinator
+            .end_txn(&request.transactional_id, request.producer_id, request.producer_epoch, request.committed)
+            .await;
         let response = EndTxnResponse { throttle_time_ms: 0, error_code };
         let mut body_buf = BytesMut::new();
         let mut encoder = Encoder::new(&mut body_buf);
@@ -2466,12 +2388,13 @@ impl KafkaProtocolHandler {
         &self,
         topics: Vec<chronik_protocol::list_offsets_types::ListOffsetsRequestTopic>,
         api_version: i16,
+        read_committed: bool,
     ) -> Result<Vec<chronik_protocol::list_offsets_types::ListOffsetsResponseTopic>> {
         
 
         let mut response_topics = Vec::new();
         for topic in topics {
-            response_topics.push(self.build_list_offsets_response_for_topic(topic, api_version).await?);
+            response_topics.push(self.build_list_offsets_response_for_topic(topic, api_version, read_committed).await?);
         }
         Ok(response_topics)
     }
@@ -2483,6 +2406,7 @@ impl KafkaProtocolHandler {
         &self,
         topic: chronik_protocol::list_offsets_types::ListOffsetsRequestTopic,
         api_version: i16,
+        read_committed: bool,
     ) -> Result<chronik_protocol::list_offsets_types::ListOffsetsResponseTopic> {
         use chronik_protocol::list_offsets_types::{ListOffsetsResponseTopic, ListOffsetsResponsePartition};
 
@@ -2498,7 +2422,8 @@ impl KafkaProtocolHandler {
             let (offset, timestamp_found) = self.resolve_list_offsets_partition_offset(
                 &topic.name,
                 partition.partition_index,
-                partition.timestamp
+                partition.timestamp,
+                read_committed,
             ).await?;
 
             let response_part = ListOffsetsResponsePartition {
@@ -2531,6 +2456,7 @@ impl KafkaProtocolHandler {
         topic_name: &str,
         partition_index: i32,
         timestamp: i64,
+        read_committed: bool,
     ) -> Result<(i64, i64)> {
         const LATEST_TIMESTAMP: i64 = -1;
         const EARLIEST_TIMESTAMP: i64 = -2;
@@ -2554,7 +2480,14 @@ impl KafkaProtocolHandler {
                 };
 
                 // Use the maximum of in-memory and segment high watermarks
-                let high_watermark = in_memory_hw.max(segment_hw);
+                let mut high_watermark = in_memory_hw.max(segment_hw);
+                if read_committed {
+                    high_watermark = self.produce_handler.transaction_index().last_stable_offset(
+                        topic_name,
+                        partition_index,
+                        high_watermark,
+                    );
+                }
 
                 tracing::debug!("ListOffsets: Returning high watermark {} for {}-{} (in-memory: {}, segments: {})",
                     high_watermark, topic_name, partition_index, in_memory_hw, segment_hw);
@@ -2752,13 +2685,16 @@ impl KafkaProtocolHandler {
         let mut decoder = Decoder::new(&mut buf);
 
         // Phase 1: Parse request header fields
-        let (_replica_id, _isolation_level) = Self::parse_list_offsets_header(&mut decoder, header.api_version)?;
+        let (_replica_id, isolation_level) = Self::parse_list_offsets_header(&mut decoder, header.api_version)?;
+        // read_committed (1): the latest offset is the last stable offset, below
+        // any transaction still open, as Fetch bounds such a consumer.
+        let read_committed = isolation_level == 1;
 
         // Phase 2: Parse topics array
         let topics = Self::parse_list_offsets_topics(&mut decoder, is_flexible, header.api_version)?;
 
         // Phase 3: Build response topics
-        let response_topics = self.build_list_offsets_response_topics(topics, header.api_version).await?;
+        let response_topics = self.build_list_offsets_response_topics(topics, header.api_version, read_committed).await?;
 
         // Phase 4: Build response
         let response = ListOffsetsResponse {

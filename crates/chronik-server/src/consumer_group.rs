@@ -562,6 +562,10 @@ pub trait Coordination: Send + Sync {
 
 /// Kafka's NOT_COORDINATOR: the client looks the coordinator up again.
 pub const NOT_COORDINATOR: i16 = 16;
+/// OffsetFetch with require_stable while a transaction holds an offset for the partition.
+pub const UNSTABLE_OFFSET_COMMIT: i16 = 88;
+/// A member (or its group) the coordinator does not know: it rejoins.
+pub const UNKNOWN_MEMBER_ID: i16 = 25;
 /// Kafka's COORDINATOR_NOT_AVAILABLE.
 pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
 
@@ -1234,8 +1238,10 @@ impl GroupManager {
         };
 
         let mut groups = self.groups.write().await;
-        let group = groups.get_mut(&group_id)
-            .ok_or_else(|| Error::InvalidInput(format!("Unknown group: {}", group_id)))?;
+        // An unknown group (another broker coordinated it): the member rejoins.
+        let Some(group) = groups.get_mut(&group_id) else {
+            return Ok(SyncGroupResponse { error_code: UNKNOWN_MEMBER_ID, assignment: Vec::new() });
+        };
 
         // Phase 1: Validation
         if let Some(error_response) = SyncValidator::validate_generation(group, generation_id) {
@@ -1494,8 +1500,16 @@ impl GroupManager {
         member_epoch: Option<i32>,
     ) -> Result<HeartbeatResponse> {
         let mut groups = self.groups.write().await;
-        let group = groups.get_mut(&group_id)
-            .ok_or_else(|| Error::InvalidInput(format!("Unknown group: {}", group_id)))?;
+        // A group or member this coordinator does not know (it took over
+        // from another broker, or the member expired): the member rejoins.
+        // This was an internal error, answered with a body the Java client
+        // could not parse, which killed the consumer.
+        let Some(group) = groups.get_mut(&group_id) else {
+            return Ok(HeartbeatResponse { error_code: UNKNOWN_MEMBER_ID });
+        };
+        if !group.members.contains_key(&member_id) {
+            return Ok(HeartbeatResponse { error_code: UNKNOWN_MEMBER_ID });
+        }
         
         // Validate generation
         if group.generation_id != generation_id {
@@ -1787,7 +1801,6 @@ impl GroupManager {
         // Actually remove them. This used to build the response below and
         // return, never calling `leave_group` — which was implemented, correct,
         // and reachable only from a unit test.
-        const UNKNOWN_MEMBER_ID: i16 = 25;
 
         let mut member_responses: Vec<MemberResponse> = Vec::with_capacity(request.members.len());
         for member in &request.members {
@@ -1973,6 +1986,25 @@ impl GroupManager {
                 for partition_id in partitions {
                     debug!("Fetching offset for group={} topic={} partition={}",
                           request.group_id, topic_request.name, partition_id);
+
+                    // A read_committed consumer must not start from an offset an
+                    // open transaction is about to replace: it would re-read
+                    // what that transaction already wrote. It retries instead.
+                    if request.require_stable
+                        && self
+                            .metadata_store
+                            .has_pending_txn_offset(&request.group_id, &topic_request.name, partition_id as u32)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        partition_responses.push(OffsetFetchResponsePartition {
+                            partition_index: partition_id,
+                            committed_offset: -1,
+                            metadata: None,
+                            error_code: UNSTABLE_OFFSET_COMMIT,
+                        });
+                        continue;
+                    }
 
                     match self.metadata_store.get_consumer_offset(&request.group_id, &topic_request.name, partition_id as u32).await {
                         Ok(Some(offset_info)) => {
@@ -2409,7 +2441,7 @@ mod tests {
         assert_eq!(commit.topics[0].partitions[0].error_code, NOT_COORDINATOR);
 
         let fetch = m
-            .handle_offset_fetch(chronik_protocol::types::OffsetFetchRequest { group_id: "g".into(), topics: None })
+            .handle_offset_fetch(chronik_protocol::types::OffsetFetchRequest { group_id: "g".into(), topics: None, require_stable: false })
             .await
             .unwrap();
         assert_eq!(fetch.error_code, NOT_COORDINATOR);

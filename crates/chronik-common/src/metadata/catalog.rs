@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::transaction::{TransactionMetadata, TxnError, TxnOp, TxnOutcome};
 use super::traits::{
     AclBindingRecord, BrokerMetadata, BrokerStatus, PartitionAssignment, ScramCredentialRecord, TopicConfig,
     TopicMetadata,
@@ -35,7 +36,7 @@ pub const CATALOG_FORMAT_VERSION: u8 = 2;
 
 /// Encoding version of snapshots; it moves whenever the state's fields do.
 /// Only this version is read.
-pub const CATALOG_SNAPSHOT_VERSION: u8 = 3;
+pub const CATALOG_SNAPSHOT_VERSION: u8 = 4;
 
 /// A committed consumer-group offset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +132,11 @@ pub enum CatalogCommand {
     CommitOffsets { group_id: String, offsets: Vec<OffsetCommitEntry> },
     /// Remove a group's offsets: these partitions, or all of them.
     DeleteOffsets { group_id: String, partitions: Option<Vec<(String, u32)>> },
+    /// A transactional request (see [`TxnOp`]). `now_ms` is the proposer's
+    /// clock: transactions time out by it.
+    Txn { op: TxnOp, now_ms: i64 },
+    /// Reserve `count` producer ids for one node to hand out.
+    AllocateProducerIds { count: u32 },
 }
 
 impl CatalogCommand {
@@ -167,6 +173,8 @@ pub enum CatalogError {
     NotFound,
     /// The command could not be decoded.
     Malformed(String),
+    /// A transactional request was refused.
+    Txn(TxnError),
 }
 
 impl std::fmt::Display for CatalogError {
@@ -183,6 +191,7 @@ impl std::fmt::Display for CatalogError {
             CatalogError::NotLeader { current } => write!(f, "not the partition leader (current {})", current),
             CatalogError::NotFound => write!(f, "not found"),
             CatalogError::Malformed(m) => write!(f, "malformed command: {}", m),
+            CatalogError::Txn(e) => write!(f, "transaction: {}", e),
         }
     }
 }
@@ -196,6 +205,10 @@ pub enum CatalogResult {
     /// One outcome per item of a batch, in order.
     Items(Vec<Result<(), CatalogError>>),
     Err(CatalogError),
+    /// A transactional request's answer.
+    Txn(TxnOutcome),
+    /// The first of a block of reserved producer ids.
+    ProducerIds { first: i64 },
 }
 
 impl CatalogResult {
@@ -241,6 +254,10 @@ pub struct CatalogState {
     applied_index: u64,
     /// Committed consumer-group offsets keyed (group, topic, partition).
     offsets: BTreeMap<(String, String, u32), GroupOffset>,
+    /// Transaction coordinator state per transactional id.
+    transactions: BTreeMap<String, TransactionMetadata>,
+    /// Next producer id to hand out (transactional ids and reserved blocks).
+    next_producer_id: i64,
 }
 
 /// `AclBindingRecord` ordered, for a deterministic set.
@@ -474,6 +491,14 @@ impl CatalogState {
                     }
                 }
                 CatalogResult::Ok
+            }
+            CatalogCommand::Txn { op, now_ms } => match self.apply_txn(op, now_ms) {
+                Ok(outcome) => CatalogResult::Txn(outcome),
+                Err(e) => CatalogResult::Err(CatalogError::Txn(e)),
+            },
+            CatalogCommand::AllocateProducerIds { count } => {
+                let first = self.take_producer_ids(count as i64);
+                CatalogResult::ProducerIds { first }
             }
             CatalogCommand::RemoveNodeAddress { node_id } => {
                 if self.node_addresses.remove(&node_id).is_some() {
@@ -833,6 +858,9 @@ fn set_config(config: &mut TopicConfig, key: String, value: String) -> Result<()
     }
     Ok(())
 }
+
+#[path = "catalog_txn.rs"]
+mod txn;
 
 #[cfg(test)]
 mod tests {

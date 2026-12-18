@@ -1927,6 +1927,7 @@ impl ProduceHandler {
                                     partition_data.index,
                                     &partition_data.records,
                                     acks,
+                                    transactional_id.as_deref(),
                                 ).await {
                                     Ok(response) => {
                                         debug!(
@@ -2037,6 +2038,7 @@ impl ProduceHandler {
         partition: i32,
         records_data: &[u8],
         acks: i16,
+        transactional_id: Option<&str>,
     ) -> Result<ProduceResponsePartition> {
         use bytes::{BytesMut, BufMut};
         use chronik_protocol::parser::{Encoder, Decoder};
@@ -2066,68 +2068,7 @@ impl ProduceHandler {
         let conn = self.pipelined_pool.get_connection(&leader_addr).await?;
 
         // Build Kafka Produce request frame (Kafka wire format: length + header + body)
-        let request_frame = {
-            let api_version = 9i16; // Use v9 for modern protocol
-
-            // Encode request header
-            let mut header_buf = BytesMut::new();
-            {
-                let mut encoder = Encoder::new(&mut header_buf);
-                encoder.write_i16(0); // API key 0 = Produce
-                encoder.write_i16(api_version);
-                encoder.write_i32(0); // correlation_id (will be set by pipelined connection)
-                encoder.write_compact_string(Some(FORWARD_CLIENT_ID)); // client_id
-                encoder.write_unsigned_varint(0); // No tagged fields
-            }
-
-            // Encode request body (following parse_produce_request in reverse)
-            let mut body_buf = BytesMut::new();
-            {
-                let mut body_encoder = Encoder::new(&mut body_buf);
-
-                // transactional_id (v3+, compact string for v9+)
-                body_encoder.write_compact_string(None);
-
-                // acks
-                body_encoder.write_i16(acks);
-
-                // timeout_ms
-                body_encoder.write_i32(5000); // 5 second timeout for forwarded requests
-
-                // topics array (compact for v9+)
-                body_encoder.write_unsigned_varint(2); // 1 topic + 1
-
-                // topic name (compact string for v9+)
-                body_encoder.write_compact_string(Some(topic));
-
-                // partitions array (compact for v9+)
-                body_encoder.write_unsigned_varint(2); // 1 partition + 1
-
-                // partition index
-                body_encoder.write_i32(partition);
-
-                // records (compact bytes for v9+)
-                body_encoder.write_compact_bytes(Some(records_data));
-
-                // Tagged fields for partition (v9+)
-                body_encoder.write_unsigned_varint(0);
-
-                // Tagged fields for topic (v9+)
-                body_encoder.write_unsigned_varint(0);
-
-                // Tagged fields for request (v9+)
-                body_encoder.write_unsigned_varint(0);
-            }
-
-            // Combine header + body with length prefix
-            let message_size = header_buf.len() + body_buf.len();
-            let mut frame_buf = BytesMut::with_capacity(4 + message_size);
-            frame_buf.put_i32(message_size as i32);
-            frame_buf.extend_from_slice(&header_buf);
-            frame_buf.extend_from_slice(&body_buf);
-
-            frame_buf.freeze()
-        };
+        let request_frame = forward_produce_frame(topic, partition, records_data, acks, transactional_id);
 
         // CRITICAL: Send request via pipelined connection (NON-BLOCKING!)
         // Multiple requests can be in-flight simultaneously (100-500 expected)
@@ -3809,6 +3750,82 @@ impl Clone for ProduceHandler {
     }
 }
 
+
+/// The Produce v9 request a broker sends a partition's leader on a client's
+/// behalf (length-prefixed, client id [`FORWARD_CLIENT_ID`]).
+fn forward_produce_frame(
+    topic: &str,
+    partition: i32,
+    records_data: &[u8],
+    acks: i16,
+    transactional_id: Option<&str>,
+) -> bytes::Bytes {
+    use bytes::{BufMut, BytesMut};
+    use chronik_protocol::parser::Encoder;
+    let api_version = 9i16; // Use v9 for modern protocol
+
+    // Encode request header
+    let mut header_buf = BytesMut::new();
+    {
+        let mut encoder = Encoder::new(&mut header_buf);
+        encoder.write_i16(0); // API key 0 = Produce
+        encoder.write_i16(api_version);
+        encoder.write_i32(0); // correlation_id (will be set by pipelined connection)
+        // client_id: a plain nullable string even in the flexible
+        // header (v2); a compact one was misread as a 4,195-byte id.
+        encoder.write_string(Some(FORWARD_CLIENT_ID));
+        encoder.write_unsigned_varint(0); // No tagged fields
+    }
+
+    // Encode request body (following parse_produce_request in reverse)
+    let mut body_buf = BytesMut::new();
+    {
+        let mut body_encoder = Encoder::new(&mut body_buf);
+
+        // transactional_id (compact string for v9+): a transaction's
+        // records and markers keep it on the leader.
+        body_encoder.write_compact_string(transactional_id);
+
+        // acks
+        body_encoder.write_i16(acks);
+
+        // timeout_ms
+        body_encoder.write_i32(5000); // 5 second timeout for forwarded requests
+
+        // topics array (compact for v9+)
+        body_encoder.write_unsigned_varint(2); // 1 topic + 1
+
+        // topic name (compact string for v9+)
+        body_encoder.write_compact_string(Some(topic));
+
+        // partitions array (compact for v9+)
+        body_encoder.write_unsigned_varint(2); // 1 partition + 1
+
+        // partition index
+        body_encoder.write_i32(partition);
+
+        // records (compact bytes for v9+)
+        body_encoder.write_compact_bytes(Some(records_data));
+
+        // Tagged fields for partition (v9+)
+        body_encoder.write_unsigned_varint(0);
+
+        // Tagged fields for topic (v9+)
+        body_encoder.write_unsigned_varint(0);
+
+        // Tagged fields for request (v9+)
+        body_encoder.write_unsigned_varint(0);
+    }
+
+    // Combine header + body with length prefix
+    let message_size = header_buf.len() + body_buf.len();
+    let mut frame_buf = BytesMut::with_capacity(4 + message_size);
+    frame_buf.put_i32(message_size as i32);
+    frame_buf.extend_from_slice(&header_buf);
+    frame_buf.extend_from_slice(&body_buf);
+
+    frame_buf.freeze()
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -5940,6 +5957,31 @@ pub(crate) mod tests {
         let history: Vec<_> =
             handler.leader_epochs().snapshot("t", 0).iter().map(|e| (e.epoch, e.start_offset)).collect();
         assert_eq!(history, vec![(1, 150), (2, 200)]);
+    }
+
+    /// A produce forwarded to a partition's leader parses there as written:
+    /// the client id was encoded as a compact string in a header that carries
+    /// a plain one, so the leader read a 4,195-byte id and refused every
+    /// forwarded write (transaction markers for partitions led elsewhere
+    /// were never written).
+    #[test]
+    fn a_forwarded_produce_parses_on_the_leader() {
+        let mut frame = forward_produce_frame("orders", 3, b"batch-bytes", -1, Some("tx-1"));
+        let len = bytes::Buf::get_i32(&mut frame);
+        assert_eq!(len as usize, frame.len());
+        let header = chronik_protocol::parser::parse_request_header(&mut frame).unwrap();
+        assert_eq!(header.client_id.as_deref(), Some(FORWARD_CLIENT_ID));
+        assert!(matches!(header.api_key, chronik_protocol::parser::ApiKey::Produce));
+        assert_eq!(header.api_version, 9);
+        let request = chronik_protocol::handler::ProtocolHandler::new()
+            .parse_produce_request(&header, &mut frame)
+            .unwrap();
+        assert_eq!(request.transactional_id.as_deref(), Some("tx-1"));
+        assert_eq!(request.acks, -1);
+        assert_eq!(request.topics.len(), 1);
+        assert_eq!(request.topics[0].name, "orders");
+        assert_eq!(request.topics[0].partitions[0].index, 3);
+        assert_eq!(&request.topics[0].partitions[0].records[..], b"batch-bytes");
     }
 }
 
