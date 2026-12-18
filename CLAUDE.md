@@ -398,6 +398,7 @@ After successful persistence, old WAL segments are truncated.
 - `GroupManager` tracks groups and members
 - In a cluster the catalog Raft leader coordinates every group: `FindCoordinator` names it, other brokers answer group/offset/transactional-coordinator requests with `NOT_COORDINATOR` (16), and group state moves with catalog leadership (`CatalogCoordination` in `catalog_metadata_store.rs`). Single node: itself.
 - Committed offsets are catalog state (`CatalogCommand::CommitOffsets`), read the same through every node. Test: `tests/cluster/e2e/group_coordination.sh`.
+- Transactions (exactly-once) are catalog state too (`CatalogCommand::Txn`, `catalog_txn.rs`): producer ids and epochs, the open transaction's partitions, and its offsets, which reach the group only when it commits. The catalog leader coordinates (`txn_coordinator.rs`): it writes the COMMIT/ABORT markers, finishes decided transactions after a failover, and aborts and fences one left open past its timeout. `read_committed` ListOffsets and Fetch stop at the last stable offset; OffsetFetch with `require_stable` answers `UNSTABLE_OFFSET_COMMIT` while a transaction holds offsets for the partition. Tests: `tests/cluster/e2e/txn_eos.sh`, `txn_eos_cluster.sh` (catalog leader killed twice mid-copy).
 - `JoinGroup` / `SyncGroup` / `Heartbeat` / `LeaveGroup` fully implemented
 
 ## Common Development Tasks
