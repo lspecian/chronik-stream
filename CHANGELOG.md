@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An idempotent producer could write a record twice, or be refused, after
+  a failover or restart.** A producer's last sequence per partition lived
+  only in the memory of the leader that accepted its batches. A new leader
+  after a failover, and a broker after a restart, did not know the producer:
+  a resend of a batch already in the log was written a second time (and
+  acknowledged as success), and the producer's next batch was refused as out
+  of order. With a stock Java producer (acks=all) and two brokers killed in
+  turn, 123 of 300,000 records were written twice. The sequences now come
+  from the log: followers record them as they replicate, a boot replays them
+  from the WAL tail (the same `CHRONIK_TXN_INDEX_REBUILD_WINDOW` as open
+  transactions), and a truncation rebuilds them, so a batch cut away is
+  written again when resent instead of answered as a duplicate.
+  Test: `tests/cluster/e2e/idem_producer_failover.sh`.
 - **Kafka transactions are exactly-once.** Up to v2.23.3 they were not:
   - TxnOffsetCommit committed a transaction's offsets at once, so an aborted
     transaction still moved its group forward and its input was skipped;

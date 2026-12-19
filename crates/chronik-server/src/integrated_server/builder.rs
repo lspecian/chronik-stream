@@ -1311,6 +1311,11 @@ impl IntegratedKafkaServerBuilder {
     /// transaction left open for longer than the window is not reconstructed (a full
     /// coordinator would have timed it out and written an ABORT); this is a
     /// best-effort safety net, not a substitute for transaction-timeout recovery.
+    ///
+    /// The same pass rebuilds each producer's last sequence per partition, so a
+    /// resend of a batch written before the restart is answered as a duplicate
+    /// instead of being written twice. A producer whose last batch lies before
+    /// the window is unknown, as after Kafka's producer expiry.
     async fn rebuild_transaction_index_from_wal(
         produce_handler: &Arc<crate::produce_handler::ProduceHandler>,
         wal_manager: &Arc<WalManager>,
@@ -1319,11 +1324,7 @@ impl IntegratedKafkaServerBuilder {
         use chronik_wal::record::WalRecord;
         use chronik_storage::CanonicalRecord;
 
-        let window: usize = std::env::var("CHRONIK_TXN_INDEX_REBUILD_WINDOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(1_000_000);
+        let window = crate::produce_handler::log_state_rebuild_window();
 
         let txn_index = produce_handler.transaction_index();
         let mut open_total = 0usize;
@@ -1345,6 +1346,11 @@ impl IntegratedKafkaServerBuilder {
             };
 
             for wal_record in &records {
+                // Producer sequences, so a resend of a batch already in the
+                // log is recognised after the restart.
+                if let Some(batch) = crate::produce_handler::LogProducerBatch::from_wal_record(wal_record) {
+                    produce_handler.observe_producer_batch(&tp.topic, tp.partition, batch).await;
+                }
                 let WalRecord::V2 { flags, canonical_data, .. } = wal_record;
                 // A Kafka batch says in its attributes (bytes 21..23: 0x10
                 // transactional, 0x20 control) whether it matters here, so the

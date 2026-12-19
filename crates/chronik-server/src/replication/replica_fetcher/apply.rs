@@ -404,6 +404,22 @@ pub async fn apply_canonical_batch(
             canonical.base_offset,
         );
 
+        // Producer sequences, so this replica recognises a producer's resend
+        // when it becomes the leader.
+        handler
+            .observe_producer_batch(
+                topic,
+                partition,
+                crate::produce_handler::LogProducerBatch {
+                    producer_id: canonical.producer_id,
+                    producer_epoch: canonical.producer_epoch,
+                    base_sequence: canonical.base_sequence,
+                    record_count: canonical.records.len() as i32,
+                    is_control: canonical.is_control,
+                },
+            )
+            .await;
+
         if let Err(e) = handler.update_high_watermark(topic, partition, next_offset).await {
             warn!("Failed to update watermark for {}-{} to {}: {}", topic, partition, next_offset, e);
         }

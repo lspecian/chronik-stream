@@ -419,6 +419,74 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// How many offsets at the end of each partition's WAL a boot (or a
+/// truncation) replays to rebuild the state derived from the log: open
+/// transactions and producer sequences. `CHRONIK_TXN_INDEX_REBUILD_WINDOW`,
+/// default 1,000,000.
+pub(crate) fn log_state_rebuild_window() -> usize {
+    std::env::var("CHRONIK_TXN_INDEX_REBUILD_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1_000_000)
+}
+
+/// The producer fields of a batch in the log: who wrote it, under which
+/// epoch, and the sequences it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogProducerBatch {
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub base_sequence: i32,
+    pub record_count: i32,
+    pub is_control: bool,
+}
+
+impl LogProducerBatch {
+    /// Data batches of an idempotent or transactional producer. Control
+    /// batches (transaction markers) are outside the sequence space.
+    fn is_sequenced(&self) -> bool {
+        self.producer_id >= 0 && self.base_sequence >= 0 && self.record_count > 0 && !self.is_control
+    }
+
+    fn last_sequence(&self) -> i32 {
+        self.base_sequence.wrapping_add(self.record_count - 1)
+    }
+
+    /// From the header of a Kafka record batch (producer id at byte 43,
+    /// epoch 51, base sequence 53, record count 57; attributes 21).
+    pub fn from_kafka_batch(data: &[u8]) -> Option<Self> {
+        if data.len() < 61 {
+            return None;
+        }
+        let i64_at = |o: usize| i64::from_be_bytes(data[o..o + 8].try_into().unwrap());
+        let i32_at = |o: usize| i32::from_be_bytes(data[o..o + 4].try_into().unwrap());
+        let attributes = i16::from_be_bytes([data[21], data[22]]);
+        Some(Self {
+            producer_id: i64_at(43),
+            producer_epoch: i16::from_be_bytes([data[51], data[52]]),
+            base_sequence: i32_at(53),
+            record_count: i32_at(57),
+            is_control: attributes & 0x20 != 0,
+        })
+    }
+
+    pub fn from_wal_record(record: &chronik_wal::record::WalRecord) -> Option<Self> {
+        let chronik_wal::record::WalRecord::V2 { flags, canonical_data, .. } = record;
+        if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 {
+            return Self::from_kafka_batch(canonical_data);
+        }
+        let c = chronik_storage::CanonicalRecord::from_wal_payload(*flags, canonical_data).ok()?;
+        Some(Self {
+            producer_id: c.producer_id,
+            producer_epoch: c.producer_epoch,
+            base_sequence: c.base_sequence,
+            record_count: c.records.len() as i32,
+            is_control: c.is_control,
+        })
+    }
+}
+
 /// Producer information for idempotence tracking
 #[derive(Debug, Clone)]
 struct ProducerInfo {
@@ -1078,6 +1146,10 @@ impl ProduceHandler {
                 warn!("Truncation of {}-{} to {}: hot text index not cut: {}", topic, partition, new_log_end, e);
             }
         }
+        // Producer sequences too: a batch cut away must be written again when
+        // its producer resends it, not answered as a duplicate of records
+        // this log no longer holds.
+        self.rebuild_producer_state(topic, partition).await;
         let key = (topic.to_string(), partition);
         let Some(state) = self.partition_states.get(&key) else {
             // No state to walk back. Creating one at the truncated end keeps
@@ -2040,8 +2112,7 @@ impl ProduceHandler {
         acks: i16,
         transactional_id: Option<&str>,
     ) -> Result<ProduceResponsePartition> {
-        use bytes::{BytesMut, BufMut};
-        use chronik_protocol::parser::{Encoder, Decoder};
+        use chronik_protocol::parser::Decoder;
 
         // Get leader's Kafka address from metadata store
         let leader_addr = match self.metadata_store.get_broker(leader_id as i32).await {
@@ -3693,6 +3764,79 @@ impl ProduceHandler {
     /// and aborted-transactions list for read_committed.
     pub fn transaction_index(&self) -> &Arc<crate::transaction_index::TransactionIndex> {
         &self.transaction_index
+    }
+
+    /// Record a producer's batch as it lands in this node's log by another
+    /// path than a produce (replication, boot replay): its epoch and last
+    /// sequence for the partition, exactly as the leader recorded them when
+    /// it accepted the batch.
+    ///
+    /// Without it the sequences lived only in the memory of the leader that
+    /// accepted them. A new leader after a failover, or a broker after a
+    /// restart, knew nothing of the producer: a resend of a batch already in
+    /// the log was written again, and the producer's next batch was refused
+    /// as out of order (`tests/cluster/e2e/idem_producer_failover.sh`).
+    pub async fn observe_producer_batch(&self, topic: &str, partition: i32, batch: LogProducerBatch) {
+        if !batch.is_sequenced() {
+            return;
+        }
+        let mut producers = self.producer_info.write().await;
+        Self::apply_producer_batch(&mut producers, topic, partition, batch);
+    }
+
+    fn apply_producer_batch(
+        producers: &mut HashMap<i64, ProducerInfo>,
+        topic: &str,
+        partition: i32,
+        batch: LogProducerBatch,
+    ) {
+        let info = producers.entry(batch.producer_id).or_insert_with(|| ProducerInfo {
+            producer_epoch: batch.producer_epoch,
+            sequence_numbers: HashMap::new(),
+            transactional_id: None,
+            last_activity: Instant::now(),
+        });
+        if batch.producer_epoch < info.producer_epoch {
+            // An older session's batch: the producer starts every partition
+            // again at sequence 0 under its new epoch.
+            return;
+        }
+        if batch.producer_epoch > info.producer_epoch {
+            info.producer_epoch = batch.producer_epoch;
+            info.sequence_numbers.clear();
+        }
+        info.sequence_numbers.insert((topic.to_string(), partition), batch.last_sequence());
+    }
+
+    /// Rebuild a partition's producer sequences from what its log holds, after
+    /// the log changed under them (truncation). Reads the same tail of the WAL
+    /// the boot replay reads.
+    pub async fn rebuild_producer_state(&self, topic: &str, partition: i32) {
+        let key = (topic.to_string(), partition);
+        let batches = match &self.wal_manager {
+            Some(wal) => match wal.get_max_offset_for_partition(topic, partition).await {
+                Ok(Some(max)) if max >= 0 => {
+                    let window = log_state_rebuild_window();
+                    let start = (max + 1).saturating_sub(window as i64).max(0);
+                    match wal.read_from(topic, partition, start, window).await {
+                        Ok(records) => records.iter().filter_map(LogProducerBatch::from_wal_record).collect(),
+                        Err(e) => {
+                            warn!("{}-{}: producer state not rebuilt, WAL unreadable: {}", topic, partition, e);
+                            Vec::new()
+                        }
+                    }
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let mut producers = self.producer_info.write().await;
+        for info in producers.values_mut() {
+            info.sequence_numbers.remove(&key);
+        }
+        for batch in batches {
+            Self::apply_producer_batch(&mut producers, topic, partition, batch);
+        }
     }
 
     /// Get the high watermark for a partition (includes in-memory messages)
@@ -5941,6 +6085,92 @@ pub(crate) mod tests {
         restarted.update_high_watermark("t", 1, 100).await.unwrap();
         assert_eq!(restarted.get_log_start_offset("t", 0).await, 60, "restored by WAL recovery");
         assert_eq!(restarted.get_log_start_offset("t", 1).await, 70, "created by replication");
+    }
+
+    fn idem_produce(topic: &str, records: Vec<u8>) -> ProduceRequest {
+        ProduceRequest {
+            transactional_id: None,
+            acks: 1,
+            timeout_ms: 30000,
+            topics: vec![ProduceRequestTopic {
+                name: topic.to_string(),
+                partitions: vec![ProduceRequestPartition { index: 0, records }],
+            }],
+        }
+    }
+
+    async fn produce_code(handler: &ProduceHandler, topic: &str, batch: Vec<u8>) -> i16 {
+        handler.handle_produce(idem_produce(topic, batch), 1).await.unwrap().topics[0].partitions[0].error_code
+    }
+
+    /// The producer fields are read from the batch header where Kafka puts them.
+    #[test]
+    fn a_batch_header_gives_its_producer_fields() {
+        let batch = create_test_record_batch(4242, 17, vec![("a", "1"), ("b", "2"), ("c", "3")]);
+        assert_eq!(
+            LogProducerBatch::from_kafka_batch(&batch),
+            Some(LogProducerBatch { producer_id: 4242, producer_epoch: 0, base_sequence: 17, record_count: 3, is_control: false })
+        );
+        assert_eq!(LogProducerBatch::from_kafka_batch(&batch[..60]), None);
+    }
+
+    /// A replica promoted by failover knows the producer from the batches it
+    /// replicated: the producer's resend is a duplicate, its next batch is in
+    /// order. Before, the new leader knew nothing: the resend of sequence 0
+    /// was written a second time and sequence 3 was refused as out of order.
+    #[tokio::test]
+    async fn a_new_leader_knows_the_producers_it_replicated() {
+        let (handler, _tmp) = create_test_handler().await;
+        let first = create_test_record_batch(7171, 0, vec![("a", "1"), ("b", "2"), ("c", "3")]);
+        handler
+            .observe_producer_batch("test-topic", 0, LogProducerBatch::from_kafka_batch(&first).unwrap())
+            .await;
+        assert_eq!(
+            produce_code(&handler, "test-topic", first).await,
+            ErrorCode::DuplicateSequenceNumber.code(),
+            "a resend of a replicated batch is a duplicate"
+        );
+        let next = create_test_record_batch(7171, 3, vec![("d", "4")]);
+        assert_eq!(produce_code(&handler, "test-topic", next).await, 0, "the next batch is in order");
+    }
+
+    /// A batch cut away by truncation is written again when its producer
+    /// resends it, not answered as a duplicate of records the log no longer
+    /// holds (a success to the client, and the records lost).
+    #[tokio::test]
+    async fn truncation_forgets_the_sequences_it_cut() {
+        let store = Arc::new(InMemoryMetadataStore::new());
+        store
+            .create_topic(
+                "t",
+                chronik_common::metadata::TopicConfig {
+                    partition_count: 1,
+                    replication_factor: 1,
+                    retention_ms: None,
+                    segment_bytes: 1024 * 1024 * 1024,
+                    config: std::collections::HashMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = handler_with_wal(&tmp, store).await;
+        let first = create_test_record_batch(8181, 0, vec![("a", "1"), ("b", "2"), ("c", "3")]);
+        let second = create_test_record_batch(8181, 3, vec![("d", "4"), ("e", "5")]);
+        assert_eq!(produce_code(&handler, "t", first).await, 0);
+        assert_eq!(produce_code(&handler, "t", second.clone()).await, 0);
+
+        let wal = handler.wal_manager.clone().unwrap();
+        wal.truncate_to("t", 0, 3).await.unwrap();
+        handler.reset_offsets_after_truncation("t", 0, 3).await.unwrap();
+
+        assert_eq!(produce_code(&handler, "t", second).await, 0, "the cut batch is written again");
+        let again = create_test_record_batch(8181, 3, vec![("d", "4"), ("e", "5")]);
+        assert_eq!(
+            produce_code(&handler, "t", again).await,
+            ErrorCode::DuplicateSequenceNumber.code(),
+            "and, once written, recognised"
+        );
     }
 
     /// Moving the log start trims the leader-epoch history below it.
