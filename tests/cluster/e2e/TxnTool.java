@@ -1,5 +1,5 @@
-// Transaction checks with the stock Java client, for txn_eos.sh and
-// txn_eos_cluster.sh. Run as a single-file program:
+// Transaction and idempotence checks with the stock Java client, for
+// txn_eos.sh, txn_eos_cluster.sh and idem_producer_failover.sh. Run as a single-file program:
 //   java -cp "$KAFKA_HOME/libs/*" TxnTool.java <command> <bootstrap> ...
 // Every command prints `key=value` lines the scripts compare.
 
@@ -23,6 +23,10 @@ public class TxnTool {
             case "reinit" -> reinit(a[2], a[3]);
             case "copy" -> copy(a[2], a[3], a[4], a[5], Long.parseLong(a[6]));
             case "count" -> count(a[2]);
+            case "idem" -> idem(a[2], Long.parseLong(a[3]));
+            case "initpid" -> initPid();
+            case "seqsend" -> seqSend(a[2], Integer.parseInt(a[3]), Long.parseLong(a[4]), Short.parseShort(a[5]), Integer.parseInt(a[6]), Integer.parseInt(a[7]));
+            case "leader" -> System.out.println("leader=" + leaderOf(a[2], Integer.parseInt(a[3])).id());
             default -> throw new IllegalArgumentException(a[0]);
         }
         System.exit(0);
@@ -255,6 +259,126 @@ public class TxnTool {
             var o = committed.get(tp);
             if (o == null) c.seekToBeginning(List.of(tp));
             else c.seek(tp, o.offset());
+        }
+    }
+
+    // An idempotent producer (no transactions) sends values 1..total, paced
+    // so a test can fail brokers mid-send. Every send is retried by the
+    // client until delivery.timeout; prints progress=, then acked= and the
+    // errors by kind (a lost or refused record shows here).
+    static void idem(String topic, long total) throws Exception {
+        Properties p = new Properties();
+        p.put("bootstrap.servers", bootstrap);
+        p.put("enable.idempotence", "true");
+        p.put("acks", "all");
+        p.put("max.in.flight.requests.per.connection", "5");
+        p.put("linger.ms", "5");
+        p.put("batch.size", "4096");
+        p.put("delivery.timeout.ms", "180000");
+        p.put("request.timeout.ms", "10000");
+        p.put("max.block.ms", "180000");
+        p.put("key.serializer", StringSerializer.class.getName());
+        p.put("value.serializer", StringSerializer.class.getName());
+        long pause = Long.parseLong(System.getenv().getOrDefault("IDEM_PAUSE_EVERY_MS", "10"));
+        var acked = new java.util.concurrent.atomic.AtomicLong();
+        var errors = new java.util.concurrent.ConcurrentHashMap<String, Long>();
+        try (var prod = new KafkaProducer<String, String>(p)) {
+            for (long i = 1; i <= total; i++) {
+                prod.send(new org.apache.kafka.clients.producer.ProducerRecord<>(topic, Long.toString(i), "v-" + i), (m, e) -> {
+                    if (e == null) acked.incrementAndGet(); else errors.merge(error(e), 1L, Long::sum);
+                });
+                if (i % 100 == 0) { System.out.println("progress=" + i); System.out.flush(); Thread.sleep(pause); }
+            }
+            prod.flush();
+        }
+        System.out.println("acked=" + acked.get());
+        errors.forEach((k, v) -> System.out.println("error=" + k + ":" + v));
+    }
+
+    // Raw requests, for a resend the stock producer does not make on demand:
+    // one batch of an idempotent producer with a chosen sequence, sent to
+    // whichever broker leads the partition now.
+    static org.apache.kafka.common.requests.AbstractResponse raw(Node node, org.apache.kafka.common.requests.AbstractRequest req) throws Exception {
+        var header = new org.apache.kafka.common.requests.RequestHeader(req.apiKey(), req.version(), "txn-tool", 1);
+        java.nio.ByteBuffer out = req.serializeWithHeader(header);
+        try (var s = new java.net.Socket(node.host(), node.port())) {
+            s.setSoTimeout(60000);
+            var os = new java.io.DataOutputStream(s.getOutputStream());
+            os.writeInt(out.remaining());
+            os.write(out.array(), out.arrayOffset() + out.position(), out.remaining());
+            os.flush();
+            var is = new java.io.DataInputStream(s.getInputStream());
+            byte[] body = new byte[is.readInt()];
+            is.readFully(body);
+            return org.apache.kafka.common.requests.AbstractResponse.parseResponse(java.nio.ByteBuffer.wrap(body), header);
+        }
+    }
+
+    static Node leaderOf(String topic, int partition) throws Exception {
+        long deadline = System.currentTimeMillis() + 60000;
+        while (true) {
+            try (Admin admin = Admin.create(Map.of("bootstrap.servers", bootstrap))) {
+                var d = admin.describeTopics(List.of(topic)).allTopicNames().get().get(topic);
+                var l = d.partitions().get(partition).leader();
+                if (l != null && !l.isEmpty()) return l;
+            } catch (Exception e) {
+                if (System.currentTimeMillis() > deadline) throw e;
+            }
+            if (System.currentTimeMillis() > deadline) throw new IllegalStateException("no leader for " + topic + "-" + partition);
+            Thread.sleep(500);
+        }
+    }
+
+    static void initPid() throws Exception {
+        var req = new org.apache.kafka.common.requests.InitProducerIdRequest.Builder(
+            new org.apache.kafka.common.message.InitProducerIdRequestData()
+                .setTransactionalId(null).setTransactionTimeoutMs(Integer.MAX_VALUE)).build((short) 1);
+        String first = bootstrap.split(",")[0];
+        var node = new Node(-1, first.substring(0, first.lastIndexOf(':')), Integer.parseInt(first.substring(first.lastIndexOf(':') + 1)));
+        var resp = (org.apache.kafka.common.requests.InitProducerIdResponse) raw(node, req);
+        System.out.println("error=" + resp.error().name());
+        System.out.println("pid=" + resp.data().producerId());
+        System.out.println("epoch=" + resp.data().producerEpoch());
+    }
+
+    // Values are "s-<sequence>", so a record written twice shows in count.
+    static void seqSend(String topic, int partition, long pid, short epoch, int baseSeq, int count) throws Exception {
+        var recs = new org.apache.kafka.common.record.SimpleRecord[count];
+        for (int i = 0; i < count; i++) {
+            int seq = baseSeq + i;
+            recs[i] = new org.apache.kafka.common.record.SimpleRecord(System.currentTimeMillis(),
+                ("k-" + seq).getBytes(), ("s-" + seq).getBytes());
+        }
+        var records = org.apache.kafka.common.record.MemoryRecords.withIdempotentRecords(
+            org.apache.kafka.common.record.CompressionType.NONE, pid, epoch, baseSeq, recs);
+        var data = new org.apache.kafka.common.message.ProduceRequestData().setAcks((short) -1).setTimeoutMs(30000);
+        var tpd = new org.apache.kafka.common.message.ProduceRequestData.TopicProduceData().setName(topic)
+            .setPartitionData(List.of(new org.apache.kafka.common.message.ProduceRequestData.PartitionProduceData()
+                .setIndex(partition).setRecords(records)));
+        var coll = new org.apache.kafka.common.message.ProduceRequestData.TopicProduceDataCollection();
+        coll.add(tpd);
+        data.setTopicData(coll);
+        var req = new org.apache.kafka.common.requests.ProduceRequest.Builder((short) 8, (short) 8, data).build((short) 8);
+        // Until a live leader answers, as a client retries: the metadata still
+        // names a killed leader until the failover.
+        long deadline = System.currentTimeMillis() + 60000;
+        while (true) {
+            org.apache.kafka.common.protocol.Errors err;
+            try {
+                var resp = (org.apache.kafka.common.requests.ProduceResponse) raw(leaderOf(topic, partition), req);
+                err = org.apache.kafka.common.protocol.Errors.forCode(
+                    resp.data().responses().iterator().next().partitionResponses().get(0).errorCode());
+            } catch (java.io.IOException e) {
+                err = org.apache.kafka.common.protocol.Errors.NETWORK_EXCEPTION;
+            }
+            boolean retriable = err == org.apache.kafka.common.protocol.Errors.NETWORK_EXCEPTION
+                || err == org.apache.kafka.common.protocol.Errors.NOT_LEADER_OR_FOLLOWER
+                || err == org.apache.kafka.common.protocol.Errors.LEADER_NOT_AVAILABLE;
+            if (!retriable || System.currentTimeMillis() > deadline) {
+                System.out.println("error=" + err.name());
+                return;
+            }
+            Thread.sleep(500);
         }
     }
 
