@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "searchbench-load"
 path = "src/bin/searchbench_load.rs"
 
+[[bin]]
+name = "describe-configs-probe"
+path = "src/bin/describe_configs_probe.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }

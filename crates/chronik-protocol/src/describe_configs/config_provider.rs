@@ -64,6 +64,34 @@ impl ConfigProvider {
                 api_version,
             ));
         }
+        // Chronik's feature switches, with their effective value: an
+        // auto-created topic stores none of them, and leaving them out hid
+        // whether it was searchable (#192). Unset on the topic, the value is
+        // the node's default (`CHRONIK_DEFAULT_SEARCHABLE`, `_COLUMNAR`,
+        // `_VECTOR_ENABLED`, else false), reported as a default.
+        let switches = [
+            ("searchable", topic.config.is_searchable(), "Index the topic for full-text search"),
+            ("columnar.enabled", topic.config.is_columnar_enabled(), "Write the topic to Parquet for SQL"),
+            ("vector.enabled", topic.config.is_vector_enabled(), "Embed the topic for vector search"),
+        ];
+        for (name, effective, doc) in switches {
+            if !Self::should_include_config(name, configuration_keys) {
+                overrides.remove(name);
+                continue;
+            }
+            let value = overrides.remove(name);
+            let effective = if effective { "true" } else { "false" };
+            configs.push(match value {
+                Some(v) => Self::build_topic_config_entry(
+                    name, None, Some(&v), doc, config_type::BOOLEAN,
+                    include_synonyms, include_documentation, api_version,
+                ),
+                None => Self::build_topic_config_entry(
+                    name, Some(effective), None, doc, config_type::BOOLEAN,
+                    include_synonyms, include_documentation, api_version,
+                ),
+            });
+        }
         for (name, value) in overrides {
             if Self::should_include_config(&name, configuration_keys) {
                 // No known default: report the topic value alone, never the
@@ -250,8 +278,8 @@ mod tests {
         let configs = ConfigProvider::get_topic_configs(&topic(TopicConfig::default()), &None, false, false, 0)
             .await
             .unwrap();
-        // The 7 known keys, all at their defaults.
-        assert_eq!(configs.len(), 7);
+        // The 7 known Kafka keys and the 3 feature switches, all at their defaults.
+        assert_eq!(configs.len(), 10);
         assert!(configs.iter().all(|c| c.is_default), "{:?}", configs);
     }
 
@@ -298,6 +326,36 @@ mod tests {
         let c = get("columnar.enabled");
         assert_eq!(c.synonyms.len(), 1, "{:?}", c.synonyms);
         assert_eq!(c.synonyms[0].source, config_source::TOPIC_CONFIG);
+    }
+
+    /// An auto-created topic stores no `searchable`, `columnar.enabled` or
+    /// `vector.enabled`, so DescribeConfigs left them out and a client could
+    /// not tell whether the topic was searchable (#192). They are reported
+    /// with their effective value, as defaults.
+    #[tokio::test]
+    async fn feature_switches_are_reported_with_their_effective_default() {
+        let configs = ConfigProvider::get_topic_configs(&topic(TopicConfig::default()), &None, true, false, 3)
+            .await
+            .unwrap();
+        for key in ["searchable", "columnar.enabled", "vector.enabled"] {
+            let c = configs.iter().find(|c| c.name == key).unwrap_or_else(|| panic!("{key} missing: {configs:?}"));
+            let expected = match key {
+                "searchable" => TopicConfig::default().is_searchable(),
+                "columnar.enabled" => TopicConfig::default().is_columnar_enabled(),
+                _ => TopicConfig::default().is_vector_enabled(),
+            };
+            assert_eq!(c.value.as_deref(), Some(if expected { "true" } else { "false" }), "{key}");
+            assert!(c.is_default, "{key}");
+            assert_eq!(c.config_type, Some(config_type::BOOLEAN), "{key}");
+        }
+        // Set on the topic: reported once, as the topic's value.
+        let mut config = TopicConfig::default();
+        config.config.insert("searchable".into(), "true".into());
+        let configs = ConfigProvider::get_topic_configs(&topic(config), &None, true, false, 3).await.unwrap();
+        let s: Vec<_> = configs.iter().filter(|c| c.name == "searchable").collect();
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!((s[0].value.as_deref(), s[0].is_default), (Some("true"), false));
+        assert_eq!(s[0].config_type, Some(config_type::BOOLEAN));
     }
 
     #[tokio::test]
