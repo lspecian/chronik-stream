@@ -19,6 +19,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   length (the same on every node), and `/_sql` logs one INFO line per query
   with its row limit, HTTP status and duration. Test:
   `tests/cluster/e2e/query_text_not_logged.sh`.
+- **DescribeConfigs reports a topic's `searchable`, `columnar.enabled` and
+  `vector.enabled` (#192).** A topic auto-created by its first produce stores
+  none of them, and DescribeConfigs left out what a topic does not store, so a
+  client could not tell whether the topic was searchable. They are now always
+  reported: the topic's own value, or the node's default
+  (`CHRONIK_DEFAULT_SEARCHABLE`, `_COLUMNAR`, `_VECTOR_ENABLED`, else `false`)
+  marked as a default.
+- **A failed DescribeConfigs, AlterConfigs or IncrementalAlterConfigs is
+  answered in its own response shape (#192).** The broker's generic error
+  answer was a bare 2-byte error code, which librdkafka, expecting the 4-byte
+  throttle time first, rejected with "Read underflow". It is now a throttle
+  time and an empty results array. Test:
+  `tests/cluster/e2e/describe_configs_librdkafka.sh` (librdkafka, with
+  version negotiation off as chronik-signal runs it, and the Java client).
 
 ## [2.23.4] - 2026-12-19
 

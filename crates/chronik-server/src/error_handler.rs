@@ -335,6 +335,22 @@ impl ErrorHandler {
                     response.push(0x00); // tagged fields
                 }
             }
+            // DescribeConfigs (32), AlterConfigs (33), IncrementalAlterConfigs
+            // (44): throttle_time_ms, then an empty results array. Their
+            // responses carry the error per resource, which this builder
+            // cannot name; the bare error code below was read as a truncated
+            // throttle time ("Read underflow" in librdkafka, #192).
+            32 | 33 | 44 => {
+                response.extend_from_slice(&0i32.to_be_bytes());
+                let flexible = ApiKey::from_i16(api_key)
+                    .is_some_and(|key| is_flexible_version(key, api_version));
+                if flexible {
+                    response.push(1); // compact array: 0 entries
+                    response.push(0); // tagged fields
+                } else {
+                    response.extend_from_slice(&0i32.to_be_bytes());
+                }
+            }
             _ => {
                 // Generic error response
                 response.extend_from_slice(&error_code.to_i16().to_be_bytes());
@@ -454,5 +470,46 @@ mod tests {
         // ApiVersions keeps a v0 header at every version.
         let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 18, 3);
         assert_eq!(&r[8..10], &ErrorCode::CoordinatorNotAvailable.to_i16().to_be_bytes());
+    }
+}
+#[cfg(test)]
+mod config_api_error_tests {
+    use super::*;
+    use chronik_protocol::parser::{is_flexible_version, ApiKey};
+
+    /// A DescribeConfigs, AlterConfigs or IncrementalAlterConfigs that fails
+    /// is answered with a response the client can read: throttle time, then
+    /// an empty results array. The generic answer was a bare 2-byte error
+    /// code, which librdkafka (expecting the 4-byte throttle time first)
+    /// rejected with "Read underflow" (#192).
+    #[test]
+    fn config_api_errors_are_decodable() {
+        let h = ErrorHandler::new();
+        for (api, key, versions) in [
+            (32i16, ApiKey::DescribeConfigs, 0..=4i16),
+            (33, ApiKey::AlterConfigs, 0..=2),
+            (44, ApiKey::IncrementalAlterConfigs, 0..=1),
+        ] {
+            for v in versions {
+                let r = h.build_error_response(ErrorCode::KafkaStorageError, 9, api, v);
+                let flexible = is_flexible_version(key, v);
+                let mut body = &r[8..];
+                if flexible {
+                    assert_eq!(body[0], 0, "api {api} v{v}: header tags");
+                    body = &body[1..];
+                }
+                // throttle_time_ms
+                assert_eq!(&body[..4], &0i32.to_be_bytes(), "api {api} v{v}");
+                body = &body[4..];
+                if flexible {
+                    // empty compact array, then the body's tagged fields
+                    assert_eq!(body, &[1u8, 0][..], "api {api} v{v}");
+                } else {
+                    assert_eq!(body, &0i32.to_be_bytes()[..], "api {api} v{v}");
+                }
+                let size = i32::from_be_bytes([r[0], r[1], r[2], r[3]]) as usize;
+                assert_eq!(size, r.len() - 4, "api {api} v{v}: size prefix");
+            }
+        }
     }
 }
