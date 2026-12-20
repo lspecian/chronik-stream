@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Query text no longer goes into INFO and WARN logs (#194).** `/_sql`,
+  `/_sql/explain`, `/_vector/{topic}/search` and `/_vector/{topic}/hybrid`
+  logged each query's full text at INFO (and `/_sql`'s cluster refusals at
+  WARN). Query text can hold user data, and a node whose own logs are
+  collected into a searchable topic found every search's words in the line
+  the search wrote, so counts grew with each query. The text is now logged at
+  DEBUG only; INFO and WARN carry `query_fp`, a hash of the text and its
+  length (the same on every node), and `/_sql` logs one INFO line per query
+  with its row limit, HTTP status and duration. Test:
+  `tests/cluster/e2e/query_text_not_logged.sh`.
+
 ## [2.23.4] - 2026-12-19
 
 ### Fixed
