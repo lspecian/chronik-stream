@@ -33,6 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time and an empty results array. Test:
   `tests/cluster/e2e/describe_configs_librdkafka.sh` (librdkafka, with
   version negotiation off as chronik-signal runs it, and the Java client).
+- **`/_sql` opens only the Parquet files a `_timestamp` window covers (#191).**
+  A query bounded on `_timestamp` (`>=`, `>`, `<`, `<=`, `=`, `BETWEEN`, with
+  `TIMESTAMP` literals or `to_timestamp_*`) listed every Parquet file of the
+  topic and read each footer before pruning row groups, so on a topic with
+  tens of thousands of small files a one-hour window ran out of file
+  descriptors. Each file's time range is now taken from its catalogue entry
+  (the same values written into `_timestamp`), and the scan is planned over
+  the files that can overlap the window; unbounded queries and files without
+  a recorded range are read as before. Tests:
+  `crates/chronik-columnar/tests/live_table_time_pruning.rs`,
+  `tests/cluster/e2e/sql_time_file_pruning.sh`.
 
 ## [2.23.4] - 2026-12-19
 

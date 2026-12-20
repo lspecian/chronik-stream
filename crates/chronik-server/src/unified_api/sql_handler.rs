@@ -362,6 +362,32 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
             None => paths,
         }
     }
+
+    /// The same files, each with the `_timestamp` range the metadata store
+    /// recorded for it when written (the min and max of the timestamps written
+    /// into its `_timestamp` column), so a time-bounded query scans only the
+    /// files that can match (#191). A file the store has no entry for (found
+    /// on disk before its metadata landed) carries no range and is always
+    /// scanned.
+    async fn parquet_files(&self) -> Vec<chronik_columnar::ParquetFile> {
+        let ranges: std::collections::HashMap<String, (i64, i64)> = self
+            .metadata_store
+            .list_parquet_segments(&self.topic, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.record_count > 0 && s.min_timestamp <= s.max_timestamp)
+            .map(|s| (s.object_store_path, (s.min_timestamp, s.max_timestamp)))
+            .collect();
+        self.parquet_paths()
+            .await
+            .into_iter()
+            .map(|path| {
+                let time_range_ms = ranges.get(&path).copied();
+                chronik_columnar::ParquetFile { path, time_range_ms }
+            })
+            .collect()
+    }
 }
 
 /// The Parquet segments of `topic` this node answers for: exactly what its live

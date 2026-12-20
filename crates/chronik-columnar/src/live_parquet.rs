@@ -50,6 +50,114 @@ pub trait ParquetPathSource: Send + Sync + fmt::Debug {
     /// Current Parquet paths, in a stable order. Returning an empty list means
     /// "no cold data right now" and is not an error.
     async fn parquet_paths(&self) -> Vec<String>;
+
+    /// The same files, each with the `_timestamp` range (milliseconds,
+    /// inclusive) its records hold when that is known. A query bounded on
+    /// `_timestamp` scans only the files whose range overlaps it (#191); a
+    /// file without a known range is always scanned.
+    async fn parquet_files(&self) -> Vec<ParquetFile> {
+        self.parquet_paths()
+            .await
+            .into_iter()
+            .map(|path| ParquetFile { path, time_range_ms: None })
+            .collect()
+    }
+}
+
+/// One Parquet file of a topic and, when known, the `_timestamp` range of its
+/// records (min, max; milliseconds, inclusive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetFile {
+    pub path: String,
+    pub time_range_ms: Option<(i64, i64)>,
+}
+
+impl ParquetFile {
+    /// Whether this file can hold a record in `[lo, hi]` (either end open).
+    fn may_overlap(&self, lo: Option<i64>, hi: Option<i64>) -> bool {
+        match self.time_range_ms {
+            None => true,
+            Some((min, max)) => lo.is_none_or(|lo| max >= lo) && hi.is_none_or(|hi| min <= hi),
+        }
+    }
+}
+
+/// The `_timestamp` range, in whole milliseconds and inclusive at both ends,
+/// that `filters` (ANDed, as DataFusion pushes them to a scan) allow: `(lo,
+/// hi)`, `None` where unbounded. Comparisons of `_timestamp` (or a cast of it)
+/// with a timestamp literal, `BETWEEN` and conjunctions of them count; anything
+/// else bounds nothing. Rounded outwards (strict comparisons are kept
+/// inclusive), so it never excludes a matching record: the filters themselves
+/// still run on what is scanned.
+pub fn timestamp_bounds_ms(filters: &[Expr]) -> (Option<i64>, Option<i64>) {
+    use datafusion::logical_expr::{Between, BinaryExpr, Operator};
+
+    fn is_ts_column(e: &Expr) -> bool {
+        match e {
+            Expr::Column(c) => c.name == "_timestamp",
+            Expr::Cast(c) => is_ts_column(&c.expr),
+            Expr::TryCast(c) => is_ts_column(&c.expr),
+            _ => false,
+        }
+    }
+    /// A timestamp literal in milliseconds: (floor, ceil).
+    fn literal_ms(e: &Expr) -> Option<(i64, i64)> {
+        use datafusion::scalar::ScalarValue::*;
+        let Expr::Literal(v, _) = e else { return None };
+        let (n, per_ms) = match v {
+            TimestampSecond(Some(s), _) => return Some((s.saturating_mul(1000), s.saturating_mul(1000))),
+            TimestampMillisecond(Some(ms), _) => return Some((*ms, *ms)),
+            TimestampMicrosecond(Some(us), _) => (*us, 1_000),
+            TimestampNanosecond(Some(ns), _) => (*ns, 1_000_000),
+            _ => return None,
+        };
+        Some((n.div_euclid(per_ms), n.div_euclid(per_ms) + i64::from(n.rem_euclid(per_ms) != 0)))
+    }
+    fn narrow(lo: &mut Option<i64>, hi: &mut Option<i64>, e: &Expr) {
+        match e {
+            Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {
+                narrow(lo, hi, left);
+                narrow(lo, hi, right);
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                // Normalise to `_timestamp <op> literal`.
+                let (op, lit) = if is_ts_column(left) {
+                    (*op, right.as_ref())
+                } else if is_ts_column(right) {
+                    match op.swap() {
+                        Some(op) => (op, left.as_ref()),
+                        None => return,
+                    }
+                } else {
+                    return;
+                };
+                let Some((floor, ceil)) = literal_ms(lit) else { return };
+                match op {
+                    Operator::Gt | Operator::GtEq => *lo = Some(lo.map_or(floor, |l| l.max(floor))),
+                    Operator::Lt | Operator::LtEq => *hi = Some(hi.map_or(ceil, |h| h.min(ceil))),
+                    Operator::Eq => {
+                        *lo = Some(lo.map_or(floor, |l| l.max(floor)));
+                        *hi = Some(hi.map_or(ceil, |h| h.min(ceil)));
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Between(Between { expr, negated: false, low, high }) if is_ts_column(expr) => {
+                if let Some((floor, _)) = literal_ms(low) {
+                    *lo = Some(lo.map_or(floor, |l| l.max(floor)));
+                }
+                if let Some((_, ceil)) = literal_ms(high) {
+                    *hi = Some(hi.map_or(ceil, |h| h.min(ceil)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut lo, mut hi) = (None, None);
+    for f in filters {
+        narrow(&mut lo, &mut hi, f);
+    }
+    (lo, hi)
 }
 
 /// A fixed list of paths — useful for tests and for callers that manage
@@ -66,7 +174,7 @@ impl ParquetPathSource for StaticParquetPaths {
 
 /// Cached listing state, rebuilt only when the resolved path set changes.
 struct Listing {
-    paths: Vec<String>,
+    files: Vec<ParquetFile>,
     table: Option<Arc<ListingTable>>,
     last_refresh_ms: u64,
 }
@@ -105,7 +213,7 @@ impl LiveParquetTableProvider {
             schema,
             refresh_interval_ms,
             listing: RwLock::new(Listing {
-                paths: Vec::new(),
+                files: Vec::new(),
                 table: None,
                 last_refresh_ms: 0,
             }),
@@ -163,8 +271,8 @@ impl LiveParquetTableProvider {
     }
 
     /// Return the current listing table, re-resolving the path set if the
-    /// refresh interval has elapsed.
-    async fn current_table(&self) -> DFResult<Option<Arc<ListingTable>>> {
+    /// refresh interval has elapsed. Also returns the files it covers.
+    async fn current_table(&self) -> DFResult<(Option<Arc<ListingTable>>, Vec<ParquetFile>)> {
         let now = Self::now_ms();
 
         {
@@ -172,42 +280,63 @@ impl LiveParquetTableProvider {
             if listing.last_refresh_ms != 0
                 && now.saturating_sub(listing.last_refresh_ms) < self.refresh_interval_ms
             {
-                return Ok(listing.table.clone());
+                return Ok((listing.table.clone(), listing.files.clone()));
             }
         }
 
-        let paths = self.source.parquet_paths().await;
+        let files = self.source.parquet_files().await;
 
         let mut listing = self.listing.write().await;
         // Another task may have refreshed while we were resolving.
         if listing.last_refresh_ms != 0
             && Self::now_ms().saturating_sub(listing.last_refresh_ms) < self.refresh_interval_ms
-            && listing.paths == paths
+            && listing.files == files
         {
-            return Ok(listing.table.clone());
+            return Ok((listing.table.clone(), files));
         }
 
-        if listing.table.is_some() && listing.paths == paths {
+        if listing.table.is_some() && listing.files == files {
             listing.last_refresh_ms = now;
-            return Ok(listing.table.clone());
+            return Ok((listing.table.clone(), files));
         }
 
+        let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
         let table = self.build_table(&paths)?;
         debug!(
             "Refreshed live Parquet listing: {} files (was {})",
-            paths.len(),
-            listing.paths.len()
+            files.len(),
+            listing.files.len()
         );
-        listing.paths = paths;
+        listing.files = files.clone();
         listing.table = table.clone();
         listing.last_refresh_ms = now;
 
-        Ok(table)
+        Ok((table, files))
     }
 
     /// Number of files currently backing the table (after the last refresh).
     pub async fn file_count(&self) -> usize {
-        self.listing.read().await.paths.len()
+        self.listing.read().await.files.len()
+    }
+
+    /// The table a scan with `filters` reads: the whole listing, or, when the
+    /// filters bound `_timestamp` and some files hold no record in that range,
+    /// a listing of the others only (#191). Without this every file's footer
+    /// was opened to read its row-group statistics, so a one-hour query over a
+    /// topic with tens of thousands of files ran out of file descriptors.
+    async fn table_for(&self, filters: &[Expr]) -> DFResult<Option<Arc<ListingTable>>> {
+        let (table, files) = self.current_table().await?;
+        let (lo, hi) = timestamp_bounds_ms(filters);
+        if lo.is_none() && hi.is_none() {
+            return Ok(table);
+        }
+        let kept: Vec<String> =
+            files.iter().filter(|f| f.may_overlap(lo, hi)).map(|f| f.path.clone()).collect();
+        if kept.len() == files.len() {
+            return Ok(table);
+        }
+        debug!(lo, hi, kept = kept.len(), of = files.len(), "Parquet files narrowed by _timestamp");
+        self.build_table(&kept)
     }
 }
 
@@ -228,7 +357,7 @@ impl TableProvider for LiveParquetTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        match self.current_table().await? {
+        match self.table_for(filters).await? {
             Some(table) => table.scan(state, projection, filters, limit).await,
             None => MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
                 .map(|e| e as Arc<dyn ExecutionPlan>),

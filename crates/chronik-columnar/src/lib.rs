@@ -67,7 +67,8 @@ pub use vector_index::{
 pub use vector_cache::QueryEmbeddingCache;
 pub use hot_buffer::{HotDataBuffer, HotBufferConfig, WalBatchDecoder, WalBatchRecord, HotBufferStats, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable};
 pub use live_parquet::{
-    LiveParquetTableProvider, ParquetPathSource, StaticParquetPaths, DEFAULT_PARQUET_REFRESH_MS,
+    timestamp_bounds_ms, LiveParquetTableProvider, ParquetFile, ParquetPathSource, StaticParquetPaths,
+    DEFAULT_PARQUET_REFRESH_MS,
 };
 pub use json_schema::InferredJsonSchema;
 
