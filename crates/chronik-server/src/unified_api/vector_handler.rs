@@ -256,10 +256,11 @@ pub async fn search(
     let fan_out_request = request.clone();
     let model_param = request.model.as_deref();
     info!(
-        topic = %topic, query = %request.query, k = request.k,
+        topic = %topic, query_fp = %super::query_fingerprint(&request.query), k = request.k,
         rerank = request.rerank, model = ?model_param,
         "Vector search by text"
     );
+    debug!(topic = %topic, query = %request.query, "Vector search by text: query");
 
     let start = std::time::Instant::now();
 
@@ -833,12 +834,13 @@ pub async fn hybrid_search(
     let fan_out_request = request.clone();
     info!(
         topic = %topic,
-        query = %request.query,
+        query_fp = %super::query_fingerprint(&request.query),
         k = request.k,
         vector_weight = request.vector_weight,
         text_weight = request.text_weight,
         "Hybrid search"
     );
+    debug!(topic = %topic, query = %request.query, "Hybrid search: query");
 
     let start = std::time::Instant::now();
 

@@ -38,6 +38,23 @@ pub mod memory_types;
 #[cfg(feature = "memory")]
 pub mod ontology;
 
+/// What INFO and WARN logs say about a query instead of its text (#194).
+///
+/// Query text can hold user data, and a node whose own logs are collected
+/// into a searchable topic would otherwise find every search's words in the
+/// log line that search wrote. The full text goes to DEBUG only; INFO and WARN
+/// carry this: an FNV-1a hash of the text and its length in bytes, the same
+/// on every node, so a coordinator's line and its peers' lines can be matched
+/// (and matched to the DEBUG line with the text, when that level is on).
+pub(crate) fn query_fingerprint(text: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in text.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{:08x}/{}", h, text.len())
+}
+
 use axum::{
     routing::{delete, get, post},
     Json, Router,
@@ -836,6 +853,17 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt; // for oneshot
+
+    #[test]
+    fn query_fingerprint_hides_the_text_and_is_stable() {
+        let q = "SELECT count(*) FROM logs WHERE _value LIKE '%secret-word%'";
+        let fp = query_fingerprint(q);
+        assert!(!fp.contains("secret"), "{fp}");
+        assert_eq!(fp, query_fingerprint(q), "same text, same fingerprint on every node");
+        assert_ne!(fp, query_fingerprint(&q.replace("secret", "Secret")));
+        assert!(fp.ends_with(&format!("/{}", q.len())), "{fp}");
+        assert_eq!(query_fingerprint(""), "811c9dc5/0", "FNV-1a offset basis for empty text");
+    }
 
     /// Create a mock metadata store for testing
     fn create_mock_metadata_store() -> Arc<dyn MetadataStore> {

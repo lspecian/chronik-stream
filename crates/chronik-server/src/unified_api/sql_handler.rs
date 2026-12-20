@@ -1369,7 +1369,7 @@ async fn fan_out_needed(state: &UnifiedApiState, headers: &HeaderMap, sql: &str)
     // "serve everything" (#41). Answer locally instead.
     if query_topic_leadership_unknown(state, router, sql).await {
         warn!(
-            query = %sql,
+            query_fp = %super::query_fingerprint(sql),
             "Leadership unknown for a queried topic; serving locally to avoid a fan-out over-count (#41)"
         );
         return false;
@@ -1379,13 +1379,35 @@ async fn fan_out_needed(state: &UnifiedApiState, headers: &HeaderMap, sql: &str)
 }
 
 /// Execute SQL query endpoint
+///
+/// The query text is logged at DEBUG only; INFO carries its fingerprint, the
+/// row limit, the answer's status and the time taken (#194).
 pub async fn execute_sql(
     State(state): State<UnifiedApiState>,
     headers: HeaderMap,
     Json(request): Json<SqlRequest>,
+) -> axum::response::Response {
+    let fingerprint = super::query_fingerprint(&request.query);
+    let row_limit = request.effective_limit();
+    debug!(query_fp = %fingerprint, query = %request.query, limit = row_limit, "Executing SQL query");
+    let start = std::time::Instant::now();
+    let response = execute_sql_inner(state, headers, request).await.into_response();
+    info!(
+        query_fp = %fingerprint,
+        limit = row_limit,
+        status = response.status().as_u16(),
+        duration_ms = start.elapsed().as_millis() as u64,
+        "SQL query"
+    );
+    response
+}
+
+async fn execute_sql_inner(
+    state: UnifiedApiState,
+    headers: HeaderMap,
+    request: SqlRequest,
 ) -> impl IntoResponse {
     let row_limit = request.effective_limit();
-    info!(query = %request.query, limit = row_limit, "Executing SQL query");
 
     // Security Phase 4: per-topic authorization.
     //
@@ -1413,7 +1435,7 @@ pub async fn execute_sql(
     let strategy = if distributed {
         match super::query_router::sql_merge_strategy(&request.query) {
             super::query_router::SqlMerge::Unsupported(why) => {
-                warn!(query = %request.query, reason = %why,
+                warn!(query_fp = %super::query_fingerprint(&request.query), reason = %why,
                       "Refusing to merge a distributed SQL result");
                 let error_response = SqlErrorResponse {
                     error: format!("This query cannot be answered across a cluster: {}", why),
@@ -1502,7 +1524,7 @@ pub async fn execute_sql(
                         .collect();
                     if !fan_out.failures.is_empty() && load_bearing.is_empty() {
                         debug!(
-                            query = %request.query,
+                            query_fp = %super::query_fingerprint(&request.query),
                             ignorable = %fan_out.failure_summary(),
                             "Peers did not answer but lead none of this query's partitions"
                         );
@@ -1517,7 +1539,7 @@ pub async fn execute_sql(
                             .join("; ");
                         if !allow_partial(&request) {
                             warn!(
-                                query = %request.query,
+                                query_fp = %super::query_fingerprint(&request.query),
                                 answered = fan_out.responses.len(),
                                 asked = all_peers.len(),
                                 failures = %summary,
@@ -1542,7 +1564,7 @@ pub async fn execute_sql(
                                 .into_response();
                         }
                         warn!(
-                            query = %request.query,
+                            query_fp = %super::query_fingerprint(&request.query),
                             failures = %summary,
                             "Serving a partial SQL answer on request: totals are short by the \
                              nodes that did not reply"
@@ -1586,7 +1608,7 @@ pub async fn execute_sql(
                     };
                     if let Some(shipped) = shipped {
                         if response.truncated || peers.iter().any(|p| p.truncated) {
-                            warn!(query = %request.query, limit = fetch_limit, shipped,
+                            warn!(query_fp = %super::query_fingerprint(&request.query), limit = fetch_limit, shipped,
                                   "value-collecting merge exceeded the row limit on at least one node");
                             let error_response = SqlErrorResponse {
                                 error: format!(
@@ -1633,7 +1655,7 @@ pub async fn execute_sql(
                                             finished
                                         }
                                         Err(why) => {
-                                            error!(query = %request.query, reason = %why,
+                                            error!(query_fp = %super::query_fingerprint(&request.query), reason = %why,
                                                    "Could not finish a distributed query");
                                             let error_response = SqlErrorResponse {
                                                 error: why,
@@ -1683,7 +1705,7 @@ pub async fn execute_sql(
                 (_, _) => response,
             };
 
-            info!(
+            debug!(
                 rows = response.row_count,
                 time_ms = response.execution_time_ms,
                 partial = response.partial,
@@ -1724,7 +1746,9 @@ pub async fn explain_sql(
     State(state): State<UnifiedApiState>,
     Json(request): Json<ExplainRequest>,
 ) -> impl IntoResponse {
-    info!(query = %request.query, "Explaining SQL query");
+    let fingerprint = super::query_fingerprint(&request.query);
+    debug!(query_fp = %fingerprint, query = %request.query, "Explaining SQL query");
+    info!(query_fp = %fingerprint, "Explaining SQL query");
 
     let engine = match &state.query_engine {
         Some(e) => e,
