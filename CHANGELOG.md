@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.5] - 2026-12-21
+
+### Upgrading
+
+- No catalog or metadata WAL conversion: a v2.23.4 data directory is read as
+  it is. After the upgrade each node starts merging the small Parquet files it
+  already holds (`CHRONIK_COLUMNAR_MERGE_DELAY_SECS`, 120 s after boot), so
+  disk and CPU use rise for a while on topics with a long columnar history.
+- The segment index's Parquet copy (`segment_index_parquet.json` beside the
+  segment index) is no longer read or written; it can be deleted.
+
 ### Fixed
 
 - **Query text no longer goes into INFO and WARN logs (#194).** `/_sql`,
