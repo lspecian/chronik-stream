@@ -473,6 +473,16 @@ pub trait MetadataStore: Send + Sync {
     async fn list_parquet_segments(&self, topic: &str, partition: Option<i32>) -> Result<Vec<ParquetSegmentMetadata>>;
     async fn get_parquet_paths(&self, topic: &str) -> Result<Vec<String>>;
     async fn delete_parquet_segment(&self, topic: &str, partition: i32, segment_id: &str) -> Result<()>;
+    /// Replace the segments `removed` (ids, all of `topic`-`partition`) by `added`, in
+    /// one step: a reader sees either the sources or `added`. Nothing changes,
+    /// and `false` is returned, when any of `removed` is no longer registered.
+    async fn replace_parquet_segments(
+        &self,
+        topic: &str,
+        partition: i32,
+        removed: Vec<String>,
+        added: ParquetSegmentMetadata,
+    ) -> Result<bool>;
 
     // Broker operations
     async fn register_broker(&self, metadata: BrokerMetadata) -> Result<()>;

@@ -591,6 +591,7 @@ impl WalIndexer {
         } else {
             Arc::new(SegmentIndex::new())
         };
+        segment_index.attach_parquet_catalog(metadata_store.clone());
 
         // CRITICAL v2.2.10: Create dedicated runtime for WalIndexer background task
         // This prevents indexing from starving the main runtime's accept loop
@@ -839,6 +840,59 @@ impl WalIndexer {
     /// Get reference to segment index
     pub fn segment_index(&self) -> &Arc<SegmentIndex> {
         &self.segment_index
+    }
+
+    /// The node's metadata store (where Parquet segments are registered).
+    pub fn metadata_store(&self) -> &Arc<dyn MetadataStore> {
+        &self.metadata_store
+    }
+
+    /// The columnar settings a topic's Parquet files are written with.
+    pub fn columnar_config_of(topic_config: &chronik_common::metadata::traits::TopicConfig) -> ColumnarConfig {
+        Self::build_columnar_config(topic_config)
+    }
+
+    /// Remove every Parquet file of a deleted topic: its directory under the
+    /// columnar base path and, when Parquet is uploaded, its keys under the
+    /// store prefix. The topic's catalogue entries are gone by then (the
+    /// deletion drops them), so its files are found by place. Returns how
+    /// many store objects went (a local directory counts as one).
+    pub async fn remove_topic_parquet(&self, topic: &str) -> usize {
+        let c = &self.config;
+        let mut removed = 0;
+        let dir = std::path::Path::new(&c.columnar_base_path).join(topic);
+        if dir.is_dir() {
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => removed += 1,
+                Err(e) => warn!("Deleted topic {}: could not remove {}: {}", topic, dir.display(), e),
+            }
+        }
+        if c.columnar_use_object_store {
+            let prefix = format!("{}/{}/", c.columnar_s3_prefix.trim_end_matches('/'), topic);
+            match self.object_store.list(&prefix).await {
+                Ok(objects) => {
+                    for o in objects {
+                        if self.object_store.delete(&o.key).await.is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+                Err(e) => warn!("Deleted topic {}: could not list {}: {}", topic, prefix, e),
+            }
+        }
+        removed
+    }
+
+    /// The local copy of a Parquet file registered by its object-store key
+    /// (`CHRONIK_COLUMNAR_KEEP_LOCAL`), if the indexer keeps one: the same
+    /// path under the columnar base directory instead of the store prefix.
+    pub fn local_parquet_twin(&self, registered: &str) -> Option<String> {
+        let c = &self.config;
+        if !(c.columnar_use_object_store && c.columnar_keep_local) {
+            return None;
+        }
+        let rest = registered.strip_prefix(c.columnar_s3_prefix.as_str())?;
+        Some(format!("{}{}", c.columnar_base_path, rest))
     }
 
     /// Archive `batches` of `topic`/`partition` as one Tantivy segment —
@@ -1977,7 +2031,6 @@ impl WalIndexer {
                     config,
                     object_store,
                     metadata_store,
-                    segment_index,
                     &tp,
                     records,
                 ).await {
@@ -2543,18 +2596,17 @@ impl WalIndexer {
     /// every row counted twice (#41).
     ///
     /// Returns (bytes_written, end of the contiguous run cold now holds).
-    #[instrument(skip(config, object_store, metadata_store, segment_index, canonical_records))]
+    #[instrument(skip(config, object_store, metadata_store, canonical_records))]
     async fn create_parquet_segment(
         config: &WalIndexerConfig,
         object_store: &Arc<dyn ObjectStore>,
         metadata_store: &Arc<dyn MetadataStore>,
-        segment_index: &Arc<SegmentIndex>,
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
     ) -> Result<(u64, i64)> {
         let lock = parquet_flush_lock(tp);
         let _held = lock.lock().await;
-        Self::create_parquet_segment_locked(config, object_store, metadata_store, segment_index, tp, canonical_records)
+        Self::create_parquet_segment_locked(config, object_store, metadata_store, tp, canonical_records)
             .await
     }
 
@@ -2562,7 +2614,6 @@ impl WalIndexer {
         config: &WalIndexerConfig,
         object_store: &Arc<dyn ObjectStore>,
         metadata_store: &Arc<dyn MetadataStore>,
-        segment_index: &Arc<SegmentIndex>,
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
     ) -> Result<(u64, i64)> {
@@ -2813,7 +2864,7 @@ impl WalIndexer {
             "Created Parquet segment for columnar storage"
         );
 
-        // Register Parquet segment with SegmentIndex for SQL query planning
+        // Register the Parquet segment (the metadata store is its one record)
         let time_partition_key = Self::extract_time_partition_key(min_timestamp, &columnar_config);
         let parquet_metadata = ParquetSegmentMetadata {
             segment_id: format!("{}-{}-{}-{}-parquet", tp.topic, tp.partition, min_offset, max_offset),
@@ -2833,28 +2884,6 @@ impl WalIndexer {
             schema_fingerprint: None, // TODO: Add schema fingerprinting for evolution tracking
         };
 
-        segment_index.add_parquet_segment(parquet_metadata.clone()).await
-            .map_err(|e| Error::Internal(format!("Failed to register Parquet segment: {}", e)))?;
-
-        // Persist Parquet segment metadata for SQL handler discovery
-        let common_metadata = chronik_common::metadata::ParquetSegmentMetadata {
-            segment_id: parquet_metadata.segment_id,
-            topic: parquet_metadata.topic,
-            partition: parquet_metadata.partition,
-            min_offset: parquet_metadata.min_offset,
-            max_offset: parquet_metadata.max_offset,
-            record_count: parquet_metadata.record_count,
-            row_group_count: parquet_metadata.row_group_count,
-            min_timestamp: parquet_metadata.min_timestamp,
-            max_timestamp: parquet_metadata.max_timestamp,
-            object_store_path: parquet_metadata.object_store_path,
-            size_bytes: parquet_metadata.size_bytes,
-            created_at: parquet_metadata.created_at,
-            compression: parquet_metadata.compression,
-            time_partition_key: parquet_metadata.time_partition_key,
-            schema_fingerprint: parquet_metadata.schema_fingerprint,
-        };
-
         // Issue #19: this is NOT optional. The SQL cold table is built from
         // `get_parquet_paths`, so a segment whose metadata never lands is
         // invisible to queries — and if we returned Ok here the caller would
@@ -2863,7 +2892,7 @@ impl WalIndexer {
         // tiers. Failing keeps the rows served from hot until a later run
         // succeeds; re-running rewrites the identical Parquet file.
         metadata_store
-            .persist_parquet_segment(common_metadata)
+            .persist_parquet_segment(parquet_metadata)
             .await
             .map_err(|e| {
                 Error::Internal(format!(
@@ -3297,7 +3326,6 @@ impl WalIndexer {
             &self.config,
             &self.object_store,
             &self.metadata_store,
-            &self.segment_index,
             &tp,
             records,
         )
@@ -3864,7 +3892,6 @@ mod tests {
         metadata_store.create_topic("test-columnar-topic", topic_config).await.unwrap();
 
         // 4. Create SegmentIndex
-        let segment_index = Arc::new(SegmentIndex::new());
 
         // 5. Create WalIndexerConfig
         let indexer_config = WalIndexerConfig {
@@ -3930,7 +3957,6 @@ mod tests {
             &indexer_config,
             &object_store,
             &metadata_store,
-            &segment_index,
             &tp,
             records,
         ).await.unwrap();
@@ -3939,8 +3965,8 @@ mod tests {
         assert!(bytes_written > 0, "Expected bytes to be written to Parquet file");
         assert!(max_offset >= 0, "Expected valid max_offset from Parquet segment");
 
-        // 9. Verify Parquet segment was registered in SegmentIndex
-        let parquet_paths = segment_index.get_parquet_paths("test-columnar-topic").await.unwrap();
+        // 9. Verify the Parquet segment was registered
+        let parquet_paths = metadata_store.get_parquet_paths("test-columnar-topic").await.unwrap();
         assert!(!parquet_paths.is_empty(), "Expected at least one Parquet path registered");
 
         // 10. Verify the Parquet file exists on disk
@@ -3992,7 +4018,6 @@ mod tests {
         };
         metadata_store.create_topic("json-test-topic", topic_config).await.unwrap();
 
-        let segment_index = Arc::new(SegmentIndex::new());
         let indexer_config = WalIndexerConfig {
             columnar_base_path: object_store_path.to_string_lossy().to_string(),
             ..Default::default()
@@ -4054,7 +4079,6 @@ mod tests {
             &indexer_config,
             &object_store,
             &metadata_store,
-            &segment_index,
             &tp,
             records,
         ).await.unwrap();
@@ -4146,7 +4170,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let segment_index = Arc::new(SegmentIndex::new());
         let indexer_config = WalIndexerConfig {
             columnar_base_path: base.to_string_lossy().to_string(),
             ..Default::default()
@@ -4190,7 +4213,7 @@ mod tests {
 
         // First flush of [0,3): writes and registers one segment.
         let (b1, m1) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &segment_index, &tp, batch(0, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3),
         ).await.unwrap();
         assert!(b1 > 0, "first flush should write bytes");
         assert_eq!(m1, 2, "highest offset is 2");
@@ -4199,7 +4222,7 @@ mod tests {
         // Re-flush of the SAME [0,3) (restart re-index): no new segment, but it
         // still reports the high offset so the hot buffer can evict.
         let (b2, m2) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &segment_index, &tp, batch(0, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3),
         ).await.unwrap();
         assert_eq!(b2, 0, "re-flush must write nothing");
         assert_eq!(m2, 2, "re-flush still reports the high offset for eviction");
@@ -4208,7 +4231,7 @@ mod tests {
         // A batch that overlaps the tail AND extends past it: only the new
         // offsets [3,5) are written, as one non-overlapping segment.
         let (b3, m3) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &segment_index, &tp, batch(2, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(2, 3),
         ).await.unwrap();
         assert!(b3 > 0, "the new tail should be written");
         assert_eq!(m3, 4, "highest offset is now 4");
@@ -4586,6 +4609,11 @@ fn parquet_flush_lock(tp: &TopicPartition) -> Arc<tokio::sync::Mutex<()>> {
     type Locks = dashmap::DashMap<(String, i32), Arc<tokio::sync::Mutex<()>>>;
     static LOCKS: std::sync::LazyLock<Locks> = std::sync::LazyLock::new(dashmap::DashMap::new);
     LOCKS.entry((tp.topic.clone(), tp.partition)).or_default().clone()
+}
+
+/// [`parquet_flush_lock`] by name, for the Parquet merge.
+pub(crate) fn parquet_flush_lock_for(topic: &str, partition: i32) -> Arc<tokio::sync::Mutex<()>> {
+    parquet_flush_lock(&TopicPartition::new(topic.to_string(), partition))
 }
 
 #[cfg(test)]

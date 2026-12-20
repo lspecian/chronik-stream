@@ -81,8 +81,9 @@ impl ParquetSegmentWriter {
         Ok((buffer, stats))
     }
 
-    /// Build Parquet writer properties from config.
-    fn build_writer_properties(&self) -> Result<WriterProperties> {
+    /// Parquet writer properties from config (compression, row groups, pages,
+    /// statistics, bloom filters): what a file written here is written with.
+    pub fn build_writer_properties(&self) -> Result<WriterProperties> {
         let mut builder = WriterProperties::builder()
             .set_compression(self.map_compression())
             .set_max_row_group_row_count(Some(self.config.row_group_size))

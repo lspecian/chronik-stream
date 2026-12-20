@@ -445,6 +445,16 @@ impl MetadataStore for CatalogMetadataStore {
         self.local.delete_parquet_segment(topic, partition, segment_id).await
     }
 
+    async fn replace_parquet_segments(
+        &self,
+        topic: &str,
+        partition: i32,
+        removed: Vec<String>,
+        added: ParquetSegmentMetadata,
+    ) -> Result<bool> {
+        self.local.replace_parquet_segments(topic, partition, removed, added).await
+    }
+
     async fn create_consumer_group(&self, metadata: ConsumerGroupMetadata) -> Result<()> {
         self.local.create_consumer_group(metadata).await
     }

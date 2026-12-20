@@ -44,6 +44,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a recorded range are read as before. Tests:
   `crates/chronik-columnar/tests/live_table_time_pruning.rs`,
   `tests/cluster/e2e/sql_time_file_pruning.sh`.
+- **A partition's small Parquet files are merged (#190).** Every Parquet flush
+  wrote one file and nothing merged them: ~300 files an hour at 7K records an
+  hour, and after days a `/_sql` query over them failed with "Too many open
+  files". A background pass (`CHRONIK_COLUMNAR_MERGE*`) now rewrites runs of a
+  partition's files, per time partition, into one file of up to 256 MB with
+  the topic's writer settings: an hour that is over becomes one file, the hour
+  being written merges four files at a time without rewriting its merged file
+  for each flush. The merged file replaces its sources in one metadata event,
+  so a query lists either the sources or the merged file, and the sources are
+  deleted a grace period later. Metrics `chronik_columnar_merges_total`,
+  `chronik_columnar_merge_files_total`, `chronik_columnar_merge_bytes_total`.
+- **Parquet written before a restart is reached by retention, truncation and
+  topic deletion again.** Parquet segments were registered twice: in the
+  metadata store, which `/_sql` reads, and in the segment index, which
+  retention, follower truncation and topic deletion read. The segment index
+  rewrote its whole copy to disk on every Parquet flush and never read it back,
+  so after a restart those three saw only Parquet written since, and what they
+  did remove stayed listed for `/_sql` (records deleted with DeleteRecords
+  still counted, a deleted topic's Parquet files kept forever). The metadata
+  store is now the only record, and a deleted topic's Parquet directory is
+  removed. Test: `tests/cluster/e2e/columnar_merge.sh` (on v2.23.4 it fails on
+  each of these).
 
 ## [2.23.4] - 2026-12-19
 

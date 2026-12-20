@@ -35,6 +35,9 @@ pub struct TopicPurge {
     pub wal_manager: Arc<WalManager>,
     pub produce_handler: Arc<ProduceHandler>,
     pub vectors: Option<Arc<chronik_columnar::VectorIndexManager>>,
+    /// Removes the topic's Parquet files (its catalogue entries are gone by
+    /// the time this runs).
+    pub columnar: Option<Arc<chronik_storage::WalIndexer>>,
 }
 
 impl TopicPurge {
@@ -51,6 +54,11 @@ impl TopicPurge {
                 Ok(n) if n > 0 => info!("Deleted topic {}: removed its vector index ({} vectors)", topic, n),
                 Ok(_) => {}
                 Err(e) => warn!("Deleted topic {}: could not remove its vector index: {}", topic, e),
+            }
+        }
+        if let Some(columnar) = &self.columnar {
+            if columnar.remove_topic_parquet(topic).await > 0 {
+                info!("Deleted topic {}: removed its Parquet files", topic);
             }
         }
         let partitions =

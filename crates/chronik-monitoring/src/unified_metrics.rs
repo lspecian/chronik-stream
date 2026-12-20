@@ -178,6 +178,9 @@ pub struct UnifiedMetrics {
     pub archive_builds_wal: AtomicU64,         // ... indexed from the WAL although the hot index held the partition
     pub archive_merge_passes: AtomicU64,       // Archive merge passes completed
     pub archive_merge_last_pass_runs: AtomicU64, // Runs the last merge pass merged, lost, failed or deferred (0 = settled)
+    pub columnar_merges: AtomicU64,            // Parquet merges committed (each replaced 2+ files of a partition by one)
+    pub columnar_merge_files: AtomicU64,       // Parquet files merged away
+    pub columnar_merge_bytes: AtomicU64,       // Bytes written by Parquet merges
     pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
     pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
     pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
@@ -380,6 +383,9 @@ impl UnifiedMetrics {
             archive_builds_wal: AtomicU64::new(0),
             archive_merge_passes: AtomicU64::new(0),
             archive_merge_last_pass_runs: AtomicU64::new(0),
+            columnar_merges: AtomicU64::new(0),
+            columnar_merge_files: AtomicU64::new(0),
+            columnar_merge_bytes: AtomicU64::new(0),
             sql_result_cache_hits: AtomicU64::new(0),
             sql_result_cache_misses: AtomicU64::new(0),
             sql_result_cache_bytes: AtomicU64::new(0),
@@ -917,6 +923,15 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_archive_merge_last_pass_runs Runs the last merge pass merged, lost to a race, failed or deferred; 0 = it found nothing to merge\n");
         output.push_str("# TYPE chronik_archive_merge_last_pass_runs gauge\n");
         output.push_str(&format!("chronik_archive_merge_last_pass_runs {}\n", self.archive_merge_last_pass_runs.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_columnar_merges_total Parquet merges committed (each replaced two or more files of a partition by one)\n");
+        output.push_str("# TYPE chronik_columnar_merges_total counter\n");
+        output.push_str(&format!("chronik_columnar_merges_total {}\n", self.columnar_merges.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_columnar_merge_files_total Parquet files merged away\n");
+        output.push_str("# TYPE chronik_columnar_merge_files_total counter\n");
+        output.push_str(&format!("chronik_columnar_merge_files_total {}\n", self.columnar_merge_files.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_columnar_merge_bytes_total Bytes written by Parquet merges\n");
+        output.push_str("# TYPE chronik_columnar_merge_bytes_total counter\n");
+        output.push_str(&format!("chronik_columnar_merge_bytes_total {}\n", self.columnar_merge_bytes.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_sql_result_cache_hits_total SQL aggregate partials (per Parquet segment or segment set) served from the result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_hits_total counter\n");
         output.push_str(&format!("chronik_sql_result_cache_hits_total {}\n", self.sql_result_cache_hits.load(Ordering::Relaxed)));
@@ -1452,6 +1467,13 @@ impl MetricsRecorder {
         let m = global_metrics();
         m.archive_merge_last_pass_runs.store(runs, Ordering::Relaxed);
         m.archive_merge_passes.fetch_add(1, Ordering::Relaxed);
+    }
+    /// `merges` Parquet merges replaced `files` files by files of `bytes` bytes.
+    pub fn record_columnar_merge(merges: u64, files: u64, bytes: u64) {
+        let m = global_metrics();
+        m.columnar_merges.fetch_add(merges, Ordering::Relaxed);
+        m.columnar_merge_files.fetch_add(files, Ordering::Relaxed);
+        m.columnar_merge_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
     pub fn record_archive_repaired() {
         global_metrics().archives_repaired.fetch_add(1, Ordering::Relaxed);
