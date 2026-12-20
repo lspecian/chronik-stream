@@ -531,8 +531,8 @@ pub async fn archived_partitions(
         if let Ok(segments) = index.get_segments_for_topic(topic).await {
             partitions.extend(segments.iter().map(|s| s.partition));
         }
-        if let Ok(segments) = index.get_all_parquet_segments().await {
-            partitions.extend(segments.iter().filter(|s| s.topic == topic).map(|s| s.partition));
+        if let Ok(segments) = index.get_parquet_segments_for_topic(topic).await {
+            partitions.extend(segments.iter().map(|s| s.partition));
         }
     }
     let mut partitions: Vec<i32> = partitions.into_iter().collect();

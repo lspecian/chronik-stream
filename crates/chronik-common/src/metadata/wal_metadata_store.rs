@@ -60,6 +60,7 @@ fn replicate_to_followers(payload: &MetadataEventPayload) -> bool {
             | MetadataEventPayload::SegmentDeleted { .. }
             | MetadataEventPayload::ParquetSegmentCreated { .. }
             | MetadataEventPayload::ParquetSegmentDeleted { .. }
+            | MetadataEventPayload::ParquetSegmentsReplaced { .. }
     )
 }
 
@@ -504,6 +505,20 @@ impl MetadataState {
                 Ok(())
             }
 
+            MetadataEventPayload::ParquetSegmentsReplaced { topic, partition, removed, added } => {
+                let mut parquet_segments = self.parquet_segments.write().await;
+                let key = |id: &String| (topic.clone(), *partition, id.clone());
+                // All or nothing, decided by the state this event meets: the
+                // same on replay as when it was written.
+                if removed.iter().all(|id| parquet_segments.contains_key(&key(id))) {
+                    for id in removed {
+                        parquet_segments.remove(&key(id));
+                    }
+                    parquet_segments.insert(key(&added.segment_id), added.clone());
+                }
+                Ok(())
+            }
+
             MetadataEventPayload::PartitionAssigned { assignment } => {
                 // Events come only from this store's own WAL, in order, so the
                 // last one is the current assignment.
@@ -904,6 +919,31 @@ impl MetadataStore for WalMetadataStore {
         );
 
         self.write_and_apply(event).await
+    }
+
+    async fn replace_parquet_segments(
+        &self,
+        topic: &str,
+        partition: i32,
+        removed: Vec<String>,
+        added: ParquetSegmentMetadata,
+    ) -> Result<bool> {
+        let added_id = added.segment_id.clone();
+        let check = removed.clone();
+        let event = MetadataEvent::new_with_node(
+            MetadataEventPayload::ParquetSegmentsReplaced {
+                topic: topic.to_string(),
+                partition,
+                removed,
+                added,
+            },
+            self.node_id,
+        );
+        self.write_and_apply(event).await?;
+        let segments = self.state.parquet_segments.read().await;
+        let key = |id: &str| (topic.to_string(), partition, id.to_string());
+        Ok(segments.contains_key(&key(&added_id))
+            && check.iter().all(|id| *id == added_id || !segments.contains_key(&key(id))))
     }
 
     async fn register_broker(&self, broker: BrokerMetadata) -> Result<()> {
@@ -1573,6 +1613,73 @@ mod catalog_healing_tests {
             names
         );
         assert!(names.contains(&"survivor".to_string()));
+    }
+
+    fn parquet(id: &str, lo: i64, hi: i64) -> ParquetSegmentMetadata {
+        ParquetSegmentMetadata {
+            segment_id: id.into(),
+            topic: "t".into(),
+            partition: 0,
+            min_offset: lo,
+            max_offset: hi,
+            record_count: (hi - lo + 1) as usize,
+            row_group_count: 1,
+            min_timestamp: 0,
+            max_timestamp: 0,
+            object_store_path: format!("/c/t/{id}.parquet"),
+            size_bytes: 1,
+            created_at: 0,
+            compression: "zstd".into(),
+            time_partition_key: None,
+            schema_fingerprint: None,
+        }
+    }
+
+    /// A Parquet merge's swap: the merged entry replaces all its sources at
+    /// once, or nothing changes when one is gone (a truncation or retention
+    /// removed it while the merge ran), and a restart replays to the same
+    /// state either way.
+    #[tokio::test]
+    async fn a_parquet_swap_is_all_or_nothing_and_replays_the_same() {
+        let appended: Arc<Mutex<Vec<MetadataEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&appended);
+        let wal_append: WalAppendFn = Arc::new(move |bytes: Vec<u8>| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                if let Ok(event) = MetadataEvent::from_bytes(&bytes) {
+                    sink.lock().unwrap().push(event);
+                }
+                Ok(0i64)
+            })
+        });
+        let store = WalMetadataStore::new(1, wal_append);
+        for (id, lo, hi) in [("a", 0, 9), ("b", 10, 19), ("c", 20, 29), ("d", 30, 39)] {
+            store.persist_parquet_segment(parquet(id, lo, hi)).await.unwrap();
+        }
+        let ids = |s: Vec<ParquetSegmentMetadata>| {
+            let mut v: Vec<String> = s.into_iter().map(|s| s.segment_id).collect();
+            v.sort();
+            v
+        };
+
+        assert!(store
+            .replace_parquet_segments("t", 0, vec!["a".into(), "b".into()], parquet("ab", 0, 19))
+            .await
+            .unwrap());
+        assert_eq!(ids(store.list_parquet_segments("t", Some(0)).await.unwrap()), ["ab", "c", "d"]);
+
+        // "c" is removed first: the swap of c+d must not bring it back.
+        store.delete_parquet_segment("t", 0, "c").await.unwrap();
+        assert!(!store
+            .replace_parquet_segments("t", 0, vec!["c".into(), "d".into()], parquet("cd", 20, 39))
+            .await
+            .unwrap());
+        assert_eq!(ids(store.list_parquet_segments("t", Some(0)).await.unwrap()), ["ab", "d"]);
+
+        let noop: WalAppendFn = Arc::new(|_b| Box::pin(async { Ok(0i64) }));
+        let recovered = WalMetadataStore::new(1, noop);
+        recovered.replay_events(appended.lock().unwrap().clone()).await.unwrap();
+        assert_eq!(ids(recovered.list_parquet_segments("t", Some(0)).await.unwrap()), ["ab", "d"]);
     }
 
     /// The watermark sync passed a log start that a DeleteRecords had just

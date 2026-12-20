@@ -255,6 +255,19 @@ pub enum MetadataEventPayload {
         to_version: String,
         success: bool,
     },
+
+    /// Parquet files of one partition merged into one (columnar compaction):
+    /// `added` replaces every segment in `removed`, in one step, so a reader
+    /// sees either the sources or the merged file, never both or neither.
+    /// Applied only if every source is still registered (a truncation or
+    /// retention that removed one wins); otherwise it changes nothing. Last in
+    /// the enum, so the variant numbers of events already written stay.
+    ParquetSegmentsReplaced {
+        topic: String,
+        partition: i32,
+        removed: Vec<String>,
+        added: ParquetSegmentMetadata,
+    },
 }
 
 /// Configuration scope for config events
@@ -333,6 +346,7 @@ impl EventLog {
                 MetadataEventPayload::SegmentDeleted { topic: t, .. } => t == topic,
                 MetadataEventPayload::ParquetSegmentCreated { metadata } => metadata.topic == topic,
                 MetadataEventPayload::ParquetSegmentDeleted { topic: t, .. } => t == topic,
+                MetadataEventPayload::ParquetSegmentsReplaced { topic: t, .. } => t == topic,
                 MetadataEventPayload::PartitionAssigned { assignment } => assignment.topic == topic,
                 MetadataEventPayload::PartitionReassigned { topic: t, .. } => t == topic,
                 MetadataEventPayload::OffsetCommitted { offset } => offset.topic == topic,

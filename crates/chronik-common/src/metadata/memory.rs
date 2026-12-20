@@ -502,4 +502,23 @@ impl MetadataStore for InMemoryMetadataStore {
         })?;
         Ok(())
     }
+
+    async fn replace_parquet_segments(
+        &self,
+        topic: &str,
+        partition: i32,
+        removed: Vec<String>,
+        added: ParquetSegmentMetadata,
+    ) -> Result<bool> {
+        let mut parquet_segments = self.parquet_segments.write().await;
+        let key = |id: &str| (topic.to_string(), partition, id.to_string());
+        if !removed.iter().all(|id| parquet_segments.contains_key(&key(id))) {
+            return Ok(false);
+        }
+        for id in &removed {
+            parquet_segments.remove(&key(id));
+        }
+        parquet_segments.insert(key(&added.segment_id), added);
+        Ok(true)
+    }
 }

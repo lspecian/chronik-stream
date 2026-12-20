@@ -25,6 +25,7 @@ pub mod tar_directory;
 pub mod hot_handoff;
 pub mod remote_archive;
 pub mod archive_merge;
+pub mod parquet_merge;
 pub mod reindex;
 pub mod archive_health;
 pub mod scratch;
@@ -55,6 +56,6 @@ pub use wal_indexer::{
 };
 pub use segment_index::{
     SegmentIndex, SegmentMetadata as SegmentIndexMetadata, TopicPartition as SegmentIndexTopicPartition, IndexStats,
-    ParquetSegmentMetadata, ParquetIndexStats, CombinedIndexStats,
+    ParquetSegmentMetadata,
 };
 pub use text_analysis::register_analyzer;

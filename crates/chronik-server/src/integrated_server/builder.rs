@@ -1677,6 +1677,11 @@ impl IntegratedKafkaServerBuilder {
         chronik_storage::archive_merge::spawn(wal_indexer.object_store(), wal_indexer.segment_index().clone(), |pass| {
             chronik_monitoring::MetricsRecorder::record_archive_merge_pass(pass.runs() as u64)
         });
+        // Merge each partition's small Parquet files, per time partition
+        // (CHRONIK_COLUMNAR_MERGE=false turns it off).
+        chronik_storage::parquet_merge::spawn(wal_indexer.clone(), |merges, files, bytes| {
+            chronik_monitoring::MetricsRecorder::record_columnar_merge(merges, files, bytes)
+        });
         // Rebuild archives found damaged (checksums), and scrub the local ones.
         chronik_storage::archive_health::spawn(wal_indexer.clone());
 
@@ -1911,6 +1916,7 @@ impl IntegratedKafkaServerBuilder {
             wal_manager,
             produce_handler,
             vectors: self.wal_indexer.as_ref().map(|indexer| indexer.vector_index_manager().clone()),
+            columnar: self.wal_indexer.clone(),
         };
         let runtime = tokio::runtime::Handle::current();
 
