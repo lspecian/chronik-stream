@@ -769,7 +769,11 @@ pub fn supported_api_versions() -> HashMap<ApiKey, VersionRange> {
     
     // Core APIs (fully implemented)
     versions.insert(ApiKey::Produce, VersionRange { min: 0, max: 9 });
-    versions.insert(ApiKey::Fetch, VersionRange { min: 0, max: 13 });
+    // Fetch v13 names topics by id. Topics carry no id on the wire (Metadata
+    // answers all-zero ids), so no client can use it and the request parser
+    // reads names only: v12 is the newest Fetch served. Advertised up to
+    // v2.23.5, where every v13 request failed.
+    versions.insert(ApiKey::Fetch, VersionRange { min: 0, max: 12 });
     versions.insert(ApiKey::ListOffsets, VersionRange { min: 0, max: 7 });
     versions.insert(ApiKey::Metadata, VersionRange { min: 0, max: 12 });
     versions.insert(ApiKey::OffsetCommit, VersionRange { min: 0, max: 8 });
@@ -798,18 +802,16 @@ pub fn supported_api_versions() -> HashMap<ApiKey, VersionRange> {
     versions.insert(ApiKey::DescribeConfigs, VersionRange { min: 0, max: 4 });
     versions.insert(ApiKey::AlterConfigs, VersionRange { min: 0, max: 2 });
     
-    // Broker management APIs (NOT IMPLEMENTED - placeholder for librdkafka compatibility)
-    versions.insert(ApiKey::LeaderAndIsr, VersionRange { min: 0, max: 0 });
-    versions.insert(ApiKey::StopReplica, VersionRange { min: 0, max: 0 });
-    versions.insert(ApiKey::UpdateMetadata, VersionRange { min: 0, max: 0 });
-    versions.insert(ApiKey::ControlledShutdown, VersionRange { min: 0, max: 0 });
-    
+    // Kafka's broker-to-broker APIs (LeaderAndIsr, StopReplica, UpdateMetadata,
+    // ControlledShutdown, WriteTxnMarkers) are not advertised: Chronik does not
+    // serve them, and a KRaft broker does not advertise them either. They were
+    // advertised at v0 and answered with a bare error code no client could read.
+
     // Transaction APIs (IMPLEMENTED - full support for transactional producers)
     versions.insert(ApiKey::InitProducerId, VersionRange { min: 0, max: 4 });  // v0-v4 supported
     versions.insert(ApiKey::AddPartitionsToTxn, VersionRange { min: 0, max: 3 });  // v0-v3 supported
     versions.insert(ApiKey::AddOffsetsToTxn, VersionRange { min: 0, max: 3 });  // v0-v3 supported
     versions.insert(ApiKey::EndTxn, VersionRange { min: 0, max: 3 });  // v0-v3 supported
-    versions.insert(ApiKey::WriteTxnMarkers, VersionRange { min: 0, max: 0 });  // Broker-internal, not client-facing
     versions.insert(ApiKey::TxnOffsetCommit, VersionRange { min: 0, max: 3 });  // v0-v3 supported
     
     // ACL APIs (v0-v3 supported, flexible encoding from v2+)
@@ -1124,7 +1126,7 @@ mod tests {
         // APIs whose advertised max is at or above their flexible cutoff.
         let must_be_flexible_at_max = [
             (ApiKey::Produce, 9),
-            (ApiKey::Fetch, 13),
+            (ApiKey::Fetch, 12),
             (ApiKey::ListOffsets, 7),
             (ApiKey::Metadata, 12),
             (ApiKey::OffsetCommit, 8),

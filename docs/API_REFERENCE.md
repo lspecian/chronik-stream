@@ -682,7 +682,7 @@ Chronik implements the Kafka wire protocol on port 9092. Use any Kafka client.
 | API | Versions | Description |
 |-----|----------|-------------|
 | Produce | 0-9 | Publish messages |
-| Fetch | 0-13 | Consume messages |
+| Fetch | 0-12 | Consume messages |
 | ListOffsets | 0-7 | Get partition offsets |
 | Metadata | 0-12 | Topic/broker metadata |
 | ApiVersions | 0-3 | Supported API versions |

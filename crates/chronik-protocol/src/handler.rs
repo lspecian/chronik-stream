@@ -138,6 +138,18 @@ impl Default for TopicDefaults {
 /// because some tooling validates it rather than treating it as an opaque string.
 pub const CLUSTER_ID: &str = "MkU0OEEwNTlFRkY4QjE2OQ";
 
+/// Carried by the error a request this broker does not serve returns (an API
+/// or version it does not advertise, or an advertised API it does not
+/// implement). The connection's error path answers it with
+/// UNSUPPORTED_VERSION in the API's own response shape, or closes the
+/// connection when the version is not advertised, as Kafka does. Matched by
+/// `chronik-server`'s `ErrorHandler::from_anyhow`.
+pub const UNSUPPORTED_VERSION_MARKER: &str = "unsupported API or version";
+
+fn unsupported_request(api_key: i16, api_version: i16) -> Error {
+    Error::Protocol(format!("{UNSUPPORTED_VERSION_MARKER}: api_key={api_key} version={api_version}"))
+}
+
 impl ProtocolHandler {
     /// Helper to create a Response with proper flexible tracking
     fn make_response(header: &RequestHeader, api_key: ApiKey, body: Bytes) -> Response {
@@ -351,22 +363,24 @@ impl ProtocolHandler {
 
             let actual_length = array_length - 1; // Compact array encoding
 
-            // Read first coordinator key (KSQL typically sends one at a time)
-            let key = decoder.read_compact_string()?
-                .ok_or_else(|| Error::Protocol("Coordinator key cannot be null".into()))?;
-
-            // Skip remaining coordinator keys if present (batched lookup not commonly used)
-            for _ in 1..actual_length {
-                decoder.read_compact_string()?; // skip additional keys
+            // Every key is answered: up to v2.23.5 only the first was, and
+            // a client batching several groups had to ask again for the rest.
+            let mut keys = Vec::with_capacity(actual_length.min(1024));
+            for _ in 0..actual_length {
+                keys.push(decoder.read_compact_string()?
+                    .ok_or_else(|| Error::Protocol("Coordinator key cannot be null".into()))?);
             }
 
             // Read tagged fields (flexible version 3+)
             let _tagged_fields_count = decoder.read_unsigned_varint()?;
 
-            Ok(FindCoordinatorRequest { key, key_type })
+            Ok(FindCoordinatorRequest { keys, key_type })
         } else {
-            // v0-v3: Single coordinator key
-            let key = decoder.read_string()?
+            // v0-v3: a single key. v3 is flexible: a compact key and tagged
+            // fields (it was read as a v0-v2 string, so every v3 lookup failed:
+            // a Java client of Kafka 2.4-2.8 could not find its coordinator).
+            let flexible = header.api_version >= 3;
+            let key = if flexible { decoder.read_compact_string()? } else { decoder.read_string()? }
                 .ok_or_else(|| Error::Protocol("Coordinator key cannot be null".into()))?;
 
             let key_type = if header.api_version >= 1 {
@@ -374,8 +388,11 @@ impl ProtocolHandler {
             } else {
                 0 // GROUP type
             };
+            if flexible {
+                let _tagged_fields_count = decoder.read_unsigned_varint()?;
+            }
 
-            Ok(FindCoordinatorRequest { key, key_type })
+            Ok(FindCoordinatorRequest { keys: vec![key], key_type })
         }
     }
     
@@ -1086,16 +1103,28 @@ impl ProtocolHandler {
 
             encoder.write_unsigned_varint(0); // response-level tagged fields
         } else {
-            // v0-v3: Single coordinator format
+            // v0-v3: single coordinator; v3 is flexible (compact strings, tagged fields)
+            let flexible = version >= 3;
             encoder.write_i16(response.error_code);
 
             if version >= 1 {
-                encoder.write_string(response.error_message.as_deref());
+                if flexible {
+                    encoder.write_compact_string(response.error_message.as_deref());
+                } else {
+                    encoder.write_string(response.error_message.as_deref());
+                }
             }
 
             encoder.write_i32(response.node_id);
-            encoder.write_string(Some(&response.host));
+            if flexible {
+                encoder.write_compact_string(Some(&response.host));
+            } else {
+                encoder.write_string(Some(&response.host));
+            }
             encoder.write_i32(response.port);
+            if flexible {
+                encoder.write_unsigned_varint(0); // tagged fields
+            }
         }
 
         Ok(())
@@ -1642,19 +1671,24 @@ impl ProtocolHandler {
             let correlation_id = i32::from_be_bytes([
                 request_bytes[4], request_bytes[5], request_bytes[6], request_bytes[7],
             ]);
-            let unsupported = match ApiKey::from_i16(api_key_raw) {
-                Some(api_key) => match self.supported_versions.get(&api_key) {
-                    Some(range) => api_version < range.min || api_version > range.max,
-                    None => true, // known enum but not served
-                },
-                None => true, // unknown api key entirely
-            };
-            if unsupported {
-                tracing::warn!(
-                    "Unsupported API/version: api_key={}, version={} — returning UNSUPPORTED_VERSION",
-                    api_key_raw, api_version
-                );
-                return self.error_response(correlation_id, error_codes::UNSUPPORTED_VERSION);
+            if !self.serves(api_key_raw, api_version) {
+                // ApiVersions is answered at v0 with the supported list, so the
+                // client can pick a version it shares (KIP-511); any other
+                // request fails, and the connection is closed.
+                if api_key_raw == ApiKey::ApiVersions as i16 {
+                    tracing::info!(
+                        "ApiVersions v{} not supported: answering v0 with UNSUPPORTED_VERSION and the supported versions",
+                        api_version
+                    );
+                    let header = RequestHeader {
+                        api_key: ApiKey::ApiVersions,
+                        api_version: 0,
+                        correlation_id,
+                        client_id: None,
+                    };
+                    return self.api_versions_answer(&header, error_codes::UNSUPPORTED_VERSION);
+                }
+                return Err(unsupported_request(api_key_raw, api_version));
             }
         }
 
@@ -1667,9 +1701,11 @@ impl ProtocolHandler {
                 h
             },
             Err(Error::ProtocolWithCorrelation { correlation_id, message }) => {
-                // Unknown API key but we have correlation ID
                 tracing::warn!("Unknown API key error: {}, correlation_id: {}", message, correlation_id);
-                return self.error_response(correlation_id, error_codes::UNSUPPORTED_VERSION);
+                return Err(unsupported_request(
+                    i16::from_be_bytes([request_bytes[0], request_bytes[1]]),
+                    i16::from_be_bytes([request_bytes[2], request_bytes[3]]),
+                ));
             }
             Err(e) => {
                 // Other parsing error, no correlation ID available
@@ -1687,18 +1723,12 @@ impl ProtocolHandler {
         );
         
         // Check if we support this API and version
-        if let Some(version_range) = self.supported_versions.get(&header.api_key) {
-            if header.api_version < version_range.min || header.api_version > version_range.max {
-                return self.error_response(
-                    header.correlation_id,
-                    error_codes::UNSUPPORTED_VERSION,
-                );
-            }
-        } else {
-            return self.error_response(
-                header.correlation_id,
-                35, // UNSUPPORTED_VERSION
-            );
+        let served = self
+            .supported_versions
+            .get(&header.api_key)
+            .is_some_and(|r| header.api_version >= r.min && header.api_version <= r.max);
+        if !served {
+            return Err(unsupported_request(header.api_key as i16, header.api_version));
         }
         
         // Route to appropriate handler
@@ -1749,20 +1779,15 @@ impl ProtocolHandler {
             ApiKey::SaslHandshake => self.handle_sasl_handshake(header, &mut buf).await,
             ApiKey::SaslAuthenticate => self.handle_sasl_authenticate(header, &mut buf).await,
 
-            // Broker-to-broker APIs (not client-facing)
+            // Kafka's broker-to-broker APIs: Chronik brokers replicate and
+            // write transaction markers their own way, so these are not
+            // advertised (as a KRaft broker does not) and never reach here past
+            // the version check.
             ApiKey::LeaderAndIsr |
             ApiKey::StopReplica |
             ApiKey::UpdateMetadata |
-            ApiKey::ControlledShutdown => {
-                tracing::warn!("Received broker-to-broker API request: {:?}", header.api_key);
-                self.error_response(header.correlation_id, error_codes::UNSUPPORTED_VERSION)
-            }
-
-            // Transaction APIs
-            ApiKey::WriteTxnMarkers => {
-                tracing::warn!("Received transaction API request: {:?}", header.api_key);
-                self.error_response(header.correlation_id, error_codes::UNSUPPORTED_VERSION)
-            }
+            ApiKey::ControlledShutdown |
+            ApiKey::WriteTxnMarkers => Err(unsupported_request(header.api_key as i16, header.api_version)),
 
             // ACL APIs - implement properly
             ApiKey::DescribeAcls => self.handle_describe_acls(header, &mut buf).await,
@@ -1803,7 +1828,7 @@ impl ProtocolHandler {
             ApiKey::AllocateProducerIds => {
             // ApiKey::ConsumerGroupHeartbeat => {  // API 68 - not in CP Kafka
                 tracing::warn!("Received unsupported API request: {:?}", header.api_key);
-                self.error_response(header.correlation_id, error_codes::UNSUPPORTED_VERSION)
+                Err(unsupported_request(header.api_key as i16, header.api_version))
             }
         }
     }
@@ -1848,148 +1873,69 @@ impl ProtocolHandler {
                 tracing::debug!("Successfully consumed ApiVersions v{} body fields", header.api_version);
             }
         }
-        if self.supported_versions.is_empty() {
-            // Use the directly fetched versions instead of minimal list
-            let test_versions = supported_api_versions();
-            let mut api_versions = Vec::new();
-            for (api_key, version_range) in &test_versions {
-                api_versions.push(ApiVersionInfo {
-                    api_key: *api_key as i16,
-                    min_version: version_range.min,
-                    max_version: version_range.max,
-                });
-            }
-            // CRITICAL: Sort by API key for consistent ordering
-            api_versions.sort_by_key(|a| a.api_key);
-            
-            let response = ApiVersionsResponse {
-                error_code: 0,
-                api_versions,
-                throttle_time_ms: 0,
-            };
-            
-            let mut body_buf = BytesMut::new();
-            self.encode_api_versions_response(&mut body_buf, &response, header.api_version)?;
-            
-            let encoded_bytes = body_buf.freeze();
-            let response = Self::make_response(&header, ApiKey::ApiVersions, encoded_bytes);
-            tracing::debug!("ApiVersions response encoded, body size: {} bytes", response.body.len());
-            return Ok(response);
-        }
-        
-        
-        let mut api_versions = Vec::new();
-        
-        for (api_key, version_range) in &self.supported_versions {
-            api_versions.push(ApiVersionInfo {
+        self.api_versions_answer(&header, error_codes::NONE)
+    }
+
+    /// Whether this broker serves `api_version` of `api_key`: an API and
+    /// version it advertises in ApiVersions.
+    pub fn serves(&self, api_key: i16, api_version: i16) -> bool {
+        ApiKey::from_i16(api_key)
+            .and_then(|k| self.supported_versions.get(&k))
+            .is_some_and(|r| api_version >= r.min && api_version <= r.max)
+    }
+
+    /// The ApiVersions response at `header`'s version: the versions this
+    /// broker serves, sorted by API key, with `error_code`.
+    fn api_versions_answer(&self, header: &RequestHeader, error_code: i16) -> Result<Response> {
+        let mut api_versions: Vec<ApiVersionInfo> = self
+            .supported_versions
+            .iter()
+            .map(|(api_key, range)| ApiVersionInfo {
                 api_key: *api_key as i16,
-                min_version: version_range.min,
-                max_version: version_range.max,
-            });
-        }
-        // CRITICAL: Sort by API key for consistent ordering
+                min_version: range.min,
+                max_version: range.max,
+            })
+            .collect();
         api_versions.sort_by_key(|a| a.api_key);
-        
-        let response = ApiVersionsResponse {
-            error_code: 0,
-            api_versions,
-            throttle_time_ms: 0,
-        };
-        
+        let response = ApiVersionsResponse { error_code, api_versions, throttle_time_ms: 0 };
         let mut body_buf = BytesMut::new();
-        
-        // Encode the response body (without correlation ID)
         self.encode_api_versions_response(&mut body_buf, &response, header.api_version)?;
-        
-        let encoded_bytes = body_buf.freeze();
-        
-        Ok(Self::make_response(&header, ApiKey::ApiVersions, encoded_bytes))
+        Ok(Self::make_response(header, ApiKey::ApiVersions, body_buf.freeze()))
     }
     
-    /// Encode ApiVersions response
+    /// Encode an ApiVersions response body as Kafka's schema lays it out:
+    /// `error_code`, `api_keys`, then `throttle_time_ms` from v1, with compact
+    /// arrays and tagged fields from v3. (v1 and v2 wrote the throttle time
+    /// first, so a client read an empty API list and the 264 bytes after it
+    /// were left over.) min/max stay INT16 at every version, as in the schema.
     fn encode_api_versions_response(
         &self,
         buf: &mut BytesMut,
         response: &ApiVersionsResponse,
         version: i16,
     ) -> Result<()> {
-        tracing::debug!("Encoding ApiVersionsResponse v{} with {} APIs", version, response.api_versions.len());
         let mut encoder = Encoder::new(buf);
-
-        // CRITICAL: For v0 protocol, field order matters!
-        // kafka-python expects error_code FIRST, then api_versions array
-        // This is different from the Kafka protocol spec, but needed for compatibility
-
-        if version == 0 {
-            // v0 field order: kafka-python compatibility requires error_code FIRST
-            tracing::info!("Using kafka-python compatible v0 encoding: error_code first, then api_versions array");
-
-            // Write error_code first (for kafka-python compatibility)
-            encoder.write_i16(response.error_code);
-
-            // Then write array of API versions
-            encoder.write_i32(response.api_versions.len() as i32);
-            for api in &response.api_versions {
-                encoder.write_i16(api.api_key);
-                encoder.write_i16(api.min_version);
-                encoder.write_i16(api.max_version);
-            }
+        let flexible = version >= 3;
+        encoder.write_i16(response.error_code);
+        if flexible {
+            encoder.write_unsigned_varint((response.api_versions.len() + 1) as u32);
         } else {
-            // CRITICAL: Correct field order from Kafka protocol spec
-            // v1-2: throttle_time_ms, error_code, api_versions
-            // v3+: error_code, api_versions, throttle_time_ms, tagged_fields
-            // v4+: error_code, api_versions, throttle_time_ms, tagged_fields
-
-            // Write throttle_time_ms FIRST for v1-2 only
-            if (1..=2).contains(&version) {
-                encoder.write_i32(response.throttle_time_ms);
-            }
-
-            // Then error_code (for ALL v1+ versions)
-            encoder.write_i16(response.error_code);
-            
-            // Write array of API versions
-            if version >= 3 {
-                // Use compact array encoding
-                // Compact arrays use length+1 encoding
-                let array_len = (response.api_versions.len() + 1) as u32;
-                encoder.write_unsigned_varint(array_len);
-
-                for api in response.api_versions.iter() {
-                    // CRITICAL: librdkafka compatibility issue
-                    // Kafka spec says v3+ uses INT8 for min/max, but librdkafka v2.11.1
-                    // seems to expect INT16. Let's try INT16 for compatibility.
-                    encoder.write_i16(api.api_key);
-
-                    // Try INT16 for librdkafka compatibility
-                    encoder.write_i16(api.min_version);
-                    encoder.write_i16(api.max_version);
-
-                    // Write tagged fields (empty for now)
-                    encoder.write_unsigned_varint(0);
-                }
-            } else {
-                encoder.write_i32(response.api_versions.len() as i32);
-
-                for api in &response.api_versions {
-                    encoder.write_i16(api.api_key);
-                    encoder.write_i16(api.min_version);
-                    encoder.write_i16(api.max_version);
-                }
-            }
-
-            // CRITICAL: throttle_time_ms comes AFTER api_versions for v3+
-            if version >= 3 {
-                encoder.write_i32(response.throttle_time_ms);
-            }
-
-            // Tagged fields at the end for v3+
-            if version >= 3 {
+            encoder.write_i32(response.api_versions.len() as i32);
+        }
+        for api in &response.api_versions {
+            encoder.write_i16(api.api_key);
+            encoder.write_i16(api.min_version);
+            encoder.write_i16(api.max_version);
+            if flexible {
                 encoder.write_unsigned_varint(0);
             }
         }
-        
-        tracing::debug!("ApiVersions response encoded, buffer size: {} bytes", encoder.debug_buffer().len());
+        if version >= 1 {
+            encoder.write_i32(response.throttle_time_ms);
+        }
+        if flexible {
+            encoder.write_unsigned_varint(0);
+        }
         Ok(())
     }
     
@@ -2935,22 +2881,6 @@ impl ProtocolHandler {
     }
 
     /// Create an error response
-    fn error_response(&self, correlation_id: i32, error_code: i16) -> Result<Response> {
-        let mut body_buf = BytesMut::new();
-        let mut encoder = Encoder::new(&mut body_buf);
-
-        // Just write error code
-        encoder.write_i16(error_code);
-        
-        Ok(Response {
-            header: ResponseHeader { correlation_id },
-            body: body_buf.freeze(),
-            is_flexible: false,  // Conservative default for error responses
-            api_key: ApiKey::ApiVersions, // Default to ApiVersions for error responses
-            throttle_time_ms: None, // Error responses don't include throttle time
-        })
-    }
-    
     /// Handle CreateTopics request
     /// Handle CreateTopics request using refactored modules (Phase 2.4 Part 2)
     ///
@@ -3380,7 +3310,7 @@ impl ProtocolHandler {
                 "IncrementalAlterConfigs version {} not supported (only v0-v1)",
                 header.api_version
             );
-            return self.error_response(header.correlation_id, error_codes::UNSUPPORTED_VERSION);
+            return Err(unsupported_request(header.api_key as i16, header.api_version));
         }
 
         // Decode request
@@ -4534,19 +4464,19 @@ impl ProtocolHandler {
         };
 
         let request = FindCoordinatorRequest {
-            key,
+            keys: vec![key.clone()],
             key_type,
         };
         
-        tracing::info!("FindCoordinator request for key '{}', type {}", request.key, request.key_type);
+        tracing::info!("FindCoordinator request for key '{}', type {}", key, request.key_type);
 
         // Check if we know about this group
         let group_state = self.consumer_groups.lock().await;
-        let _group_exists = group_state.groups.contains_key(&request.key);
+        let _group_exists = group_state.groups.contains_key(&key);
         drop(group_state);
 
         // Return appropriate response based on group existence
-        let (error_code, error_message) = if request.key.is_empty() {
+        let (error_code, error_message) = if key.is_empty() {
             (error_codes::INVALID_REQUEST, Some("Group key cannot be empty".to_string()))
         } else if request.key_type != coordinator_type::GROUP && request.key_type != coordinator_type::TRANSACTION {
             (error_codes::INVALID_REQUEST, Some(format!("Unsupported coordinator type: {}", request.key_type)))
@@ -4558,7 +4488,7 @@ impl ProtocolHandler {
         // For v4+, need to populate coordinators array
         let coordinators = if header.api_version >= 4 {
             vec![crate::find_coordinator_types::Coordinator {
-                key: request.key.clone(),
+                key: key.clone(),
                 node_id: 1,
                 host: "localhost".to_string(),
                 port: 9092,
@@ -6456,5 +6386,90 @@ mod produce_partitions_tests {
             }
         }
         assert!(produce_request_acks(9, &Bytes::from_static(&[4, b't'])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod find_coordinator_parse_tests {
+    use super::*;
+    use crate::parser::{ApiKey, RequestHeader};
+    use kafka_protocol::protocol::{Encodable, StrBytes};
+
+    /// Requests Kafka's own client encodes parse at every version: one key
+    /// before v4 (v3 is flexible), every key of a batched v4 lookup.
+    #[test]
+    fn every_version_parses_what_kafka_encodes() {
+        let handler = ProtocolHandler::new();
+        for version in 0..=4i16 {
+            let mut request = kafka_protocol::messages::FindCoordinatorRequest::default();
+            if version >= 1 {
+                request = request.with_key_type(0);
+            }
+            let expected: Vec<String> = if version >= 4 {
+                request = request.with_coordinator_keys(
+                    ["ga", "gb", "gc"].iter().map(|k| StrBytes::from_static_str(k)).collect(),
+                );
+                vec!["ga".into(), "gb".into(), "gc".into()]
+            } else {
+                request = request.with_key(StrBytes::from_static_str("ga"));
+                vec!["ga".into()]
+            };
+            let mut wire = BytesMut::new();
+            request.encode(&mut wire, version).unwrap();
+            let mut body = wire.freeze();
+            let header = RequestHeader {
+                api_key: ApiKey::FindCoordinator,
+                api_version: version,
+                correlation_id: 1,
+                client_id: None,
+            };
+            let parsed = handler
+                .parse_find_coordinator_request(&header, &mut body)
+                .unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!(parsed.keys, expected, "v{version}");
+            assert!(body.is_empty(), "v{version}: {} bytes left over", body.len());
+        }
+    }
+
+    /// The answer decodes with Kafka's schema, to the last byte, at every
+    /// version. Up to v2.23.5 v3 was written as v2 (no compact strings, no
+    /// tagged fields) and a Kafka 2.4-2.8 client failed to read it.
+    #[test]
+    fn every_answer_matches_the_kafka_schema() {
+        use crate::find_coordinator_types::{Coordinator, FindCoordinatorResponse};
+        use kafka_protocol::protocol::Decodable;
+        let handler = ProtocolHandler::new();
+        let coordinator = |key: &str| Coordinator {
+            key: key.into(),
+            node_id: 2,
+            host: "broker-2".into(),
+            port: 9093,
+            error_code: 0,
+            error_message: None,
+        };
+        let response = FindCoordinatorResponse {
+            throttle_time_ms: 3,
+            error_code: 0,
+            error_message: None,
+            node_id: 2,
+            host: "broker-2".into(),
+            port: 9093,
+            coordinators: vec![coordinator("ga"), coordinator("gb")],
+        };
+        for version in 0..=4i16 {
+            let mut buf = BytesMut::new();
+            handler.encode_find_coordinator_response(&mut buf, &response, version).unwrap();
+            let mut bytes = buf.freeze();
+            let decoded = kafka_protocol::messages::FindCoordinatorResponse::decode(&mut bytes, version)
+                .unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert!(bytes.is_empty(), "v{version}: {} bytes left over", bytes.len());
+            if version >= 4 {
+                let keys: Vec<_> = decoded.coordinators.iter().map(|c| c.key.as_str()).collect();
+                assert_eq!(keys, vec!["ga", "gb"]);
+                assert_eq!(decoded.coordinators[1].host.as_str(), "broker-2");
+            } else {
+                assert_eq!((decoded.node_id.0, decoded.host.as_str(), decoded.port), (2, "broker-2", 9093), "v{version}");
+            }
+        }
     }
 }

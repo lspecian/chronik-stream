@@ -63,9 +63,9 @@ pub mod scram_credentials_types;
 pub use compression::{CompressionHandler, CompressionType, MessageBatch};
 pub use handler::ProtocolHandler;
 pub use kafka_protocol::{
-    ApiKey as KafkaApiKey, ApiVersion, ErrorCode, ProtocolCodec,
+    ApiKey as KafkaApiKey, ApiVersion, ErrorCode,
     RequestHeader as KafkaRequestHeader, ResponseHeader as KafkaResponseHeader,
-    TopicMetadata, PartitionMetadata, get_supported_apis,
+    TopicMetadata, PartitionMetadata,
 };
 pub use parser::{
     ApiKey, Decoder, Encoder, RequestHeader, ResponseHeader, VersionRange,

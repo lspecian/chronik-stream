@@ -160,23 +160,18 @@ async fn test_broker_to_broker_apis_rejected() {
         request_buf.put_i16(4); // Client ID length
         request_buf.put_slice(b"test");
         
-        let result = handler.handle_request(&request_buf).await;
-        
-        // Should handle the request (not crash)
+        // Not advertised (as on a KRaft broker): the request fails as one this
+        // broker does not serve, and the connection's error path closes the
+        // connection. They were advertised and answered with a bare error code.
+        let error = handler
+            .handle_request(&request_buf)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("broker API {api_name} ({api_key}) was answered"));
         assert!(
-            result.is_ok(),
-            "Broker API {} ({}) should be handled gracefully",
-            api_name,
-            api_key
+            error.to_string().contains(chronik_protocol::handler::UNSUPPORTED_VERSION_MARKER),
+            "broker API {api_name}: {error}"
         );
-        
-        if let Ok(response) = result {
-            assert_eq!(
-                response.header.correlation_id, 777,
-                "Broker API {} should preserve correlation ID",
-                api_name
-            );
-        }
     }
 }
 

@@ -1388,11 +1388,13 @@ dependencies = [
  "anyhow",
  "arrow",
  "axum",
+ "bytes",
  "chrono",
  "clap",
  "csv",
  "hdrhistogram",
  "indicatif",
+ "kafka-protocol 0.15.1",
  "lazy_static",
  "parquet",
  "prometheus",
@@ -1404,6 +1406,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1621,7 +1624,7 @@ dependencies = [
  "clap",
  "futures",
  "k8s-openapi",
- "kafka-protocol",
+ "kafka-protocol 0.18.0",
  "kube",
  "prometheus",
  "rand 0.8.8",
@@ -1672,6 +1675,7 @@ dependencies = [
  "criterion",
  "flate2",
  "hmac 0.12.1",
+ "kafka-protocol 0.15.1",
  "pbkdf2",
  "proptest",
  "rand 0.8.8",
@@ -1682,7 +1686,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
- "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -1818,6 +1821,7 @@ dependencies = [
  "datafusion",
  "futures",
  "hyper-util",
+ "kafka-protocol 0.15.1",
  "mimalloc",
  "openssl",
  "parking_lot 0.12.5",
@@ -4716,6 +4720,21 @@ dependencies = [
 
 [[package]]
 name = "kafka-protocol"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6509e79955e012e08bce83c5f8ef2a40c69ed1c807ec7c4f7670f70a5feb1e5b"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc",
+ "crc32c",
+ "indexmap",
+ "paste",
+ "uuid",
+]
+
+[[package]]
+name = "kafka-protocol"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "099d5c2f1b40cd830cbf18ca4d2a0805f2875b811ca18f0372b2433e68fe2dda"
@@ -5825,6 +5844,12 @@ dependencies = [
  "twox-hash",
  "zstd 0.13.5",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pbkdf2"

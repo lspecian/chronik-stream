@@ -201,7 +201,7 @@ Chronik implements a 3-tier storage system for infinite retention:
 **1. Kafka Protocol Layer** (`chronik-protocol`)
 - Implements Kafka wire protocol (19 APIs fully supported)
 - Frame-based codec with length-prefixed messages
-- Request/response handling for Produce (v0-v9), Fetch (v0-v13), Metadata, Consumer Groups, etc.
+- Request/response handling for Produce (v0-v9), Fetch (v0-v12), Metadata, Consumer Groups, etc.
 - Protocol version negotiation and compatibility
 - Location: `crates/chronik-protocol/src/`
 

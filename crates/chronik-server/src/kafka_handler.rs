@@ -164,11 +164,23 @@ impl KafkaProtocolHandler {
     ) -> Result<Response> {
         debug!("Handling request of {} bytes", request_bytes.len());
 
-        // Log first few bytes to identify request type
+        // A version this broker does not advertise fails before any handler
+        // parses it (Produce v10 was parsed and answered), and the connection's
+        // error path closes the connection, as Kafka does. ApiVersions goes on:
+        // the protocol handler answers an unsupported one at v0 with the
+        // supported list, so a newer client can still pick a version.
         if request_bytes.len() >= 4 {
             let api_key = i16::from_be_bytes([request_bytes[0], request_bytes[1]]);
             let api_version = i16::from_be_bytes([request_bytes[2], request_bytes[3]]);
             tracing::debug!("Request: API key={}, version={}", api_key, api_version);
+            if api_key != chronik_protocol::parser::ApiKey::ApiVersions as i16
+                && !self.protocol_handler.serves(api_key, api_version)
+            {
+                return Err(Error::Protocol(format!(
+                    "{}: api_key={api_key} version={api_version}",
+                    chronik_protocol::handler::UNSUPPORTED_VERSION_MARKER
+                )));
+            }
         }
 
 
@@ -457,7 +469,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 9,  // v9+ uses flexible/compact encoding
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::Produce,
             throttle_time_ms: None,
         })
@@ -1077,12 +1089,9 @@ impl KafkaProtocolHandler {
 
     /// Authorize a consumer-group operation, or fail the request.
     ///
-    /// Reporting through `Err` is safe for the group APIs that use it
-    /// (JoinGroup, SyncGroup, Heartbeat, LeaveGroup): their entries in
-    /// `build_error_response()` do write the error code, so the client receives
-    /// a real `GROUP_AUTHORIZATION_FAILED` rather than an empty success. Do not
-    /// reuse this for Produce/Fetch/Metadata/CreateTopics — see the denial
-    /// builders above for why.
+    /// Reported through `Err`: the connection's error path answers in the
+    /// API's own response (`error_response::build`), so the client receives a
+    /// real `GROUP_AUTHORIZATION_FAILED` on the group.
     async fn authorize_group_access(
         &self,
         ctx: &ConnectionContext,
@@ -1159,7 +1168,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 8,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::OffsetCommit,
             throttle_time_ms: None,
         })
@@ -1234,7 +1243,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 6,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::OffsetFetch,
             throttle_time_ms: None,
         })
@@ -1242,10 +1251,9 @@ impl KafkaProtocolHandler {
 
     /// Build a Fetch response denying the whole request.
     ///
-    /// Same reasoning as the Produce denial: `build_error_response()` drops the
-    /// error code for Fetch and returns an empty topics array, which a consumer
-    /// reads as "no records available" rather than "you are not allowed". An
-    /// unauthorized consumer would poll forever seeing an empty, healthy topic.
+    /// Built from the parsed request, as the Produce denial: a consumer must read
+    /// "you are not allowed", never "no records available" (it would poll
+    /// forever seeing an empty, healthy topic).
     fn fetch_authorization_denied(
         &self,
         header: &chronik_protocol::parser::RequestHeader,
@@ -1302,7 +1310,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 12,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::Fetch,
             throttle_time_ms: None,
         })
@@ -1314,11 +1322,8 @@ impl KafkaProtocolHandler {
     /// `TOPIC_AUTHORIZATION_FAILED`, which is how Kafka reports this and what
     /// clients surface as `TopicAuthorizationException`.
     ///
-    /// The alternative — returning `Err` and letting the connection's error path
-    /// encode it — does NOT work here: `build_error_response()` ignores the error
-    /// code for Produce and emits an empty topics array, i.e. a *success* with no
-    /// results. A denied write would look accepted and the records would vanish
-    /// silently. The response has to be built from the parsed request.
+    /// Built from the parsed request, so each partition says it was refused: a
+    /// denied write must never look accepted.
     fn produce_authorization_denied(
         &self,
         header: &chronik_protocol::parser::RequestHeader,
@@ -1369,7 +1374,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 9,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::Produce,
             throttle_time_ms: None,
         })
@@ -1399,7 +1404,7 @@ impl KafkaProtocolHandler {
         Ok(Response {
             header: ResponseHeader { correlation_id: header.correlation_id },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 3,  // EndTxn v3+ uses a flexible response header
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::EndTxn,
             throttle_time_ms: None,
         })
@@ -1497,7 +1502,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 12, // Fetch uses flexible from v12+ (not v11)
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::Fetch,
             throttle_time_ms: None,
         })
@@ -1528,8 +1533,8 @@ impl KafkaProtocolHandler {
         let mut body_buf = BytesMut::new();
         self.protocol_handler.encode_join_group_response(&mut body_buf, &response, header.api_version)?;
 
-        let is_flexible = header.api_version >= 9;
-        tracing::warn!(
+        let is_flexible = chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version);
+        tracing::debug!(
             "JoinGroup v{} response: is_flexible={}, body_len={}, correlation_id={}",
             header.api_version, is_flexible, body_buf.len(), header.correlation_id
         );
@@ -1539,7 +1544,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible, // JoinGroup v9+ flexible (rdkafka compatibility)
+            is_flexible,
             api_key: ApiKey::JoinGroup,
             throttle_time_ms: None,
         })
@@ -1569,7 +1574,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 4,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::SyncGroup,
             throttle_time_ms: None,
         })
@@ -1599,7 +1604,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 4,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::Heartbeat,
             throttle_time_ms: None,
         })
@@ -1629,7 +1634,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 4,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::LeaveGroup,
             throttle_time_ms: None,
         })
@@ -1651,10 +1656,8 @@ impl KafkaProtocolHandler {
         // Kafka: OffsetCommit requires Read on the group. Without this a consumer
         // denied Read could still advance the group's committed offsets.
         //
-        // The denial is BUILT from the parsed request, not reported through
-        // authorize_group_access(): OffsetCommit's response is topics[] with
-        // per-partition error codes, so the bare error code that
-        // build_error_response() emits for it is not valid on the wire.
+        // The denial is BUILT from the parsed request: OffsetCommit's response
+        // is topics[] with per-partition error codes.
         if self.authorizer.is_enabled()
             && !self
                 .authorizer
@@ -1673,7 +1676,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 8,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::OffsetCommit,
             throttle_time_ms: None,
         })
@@ -1716,7 +1719,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 6,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::OffsetFetch,
             throttle_time_ms: None,
         })
@@ -1732,14 +1735,13 @@ impl KafkaProtocolHandler {
         header: chronik_protocol::parser::RequestHeader,
         mut buf: Bytes,
     ) -> Result<Response> {
-        tracing::info!("Processing FindCoordinator v{} request", header.api_version);
-        tracing::info!("FindCoordinator request buffer: {} bytes: {:?}", buf.len(), &buf[..std::cmp::min(buf.len(), 64)]);
+        tracing::debug!("Processing FindCoordinator v{} request", header.api_version);
 
         let request = self.protocol_handler.parse_find_coordinator_request(&header, &mut buf)?;
-        tracing::info!("FindCoordinator parsed: key='{}', key_type={}", request.key, request.key_type);
+        tracing::debug!("FindCoordinator parsed: keys={:?}, key_type={}", request.keys, request.key_type);
 
         let response = self.group_manager.handle_find_coordinator(request, self.node_id, &self.host, self.port)?;
-        tracing::info!("FindCoordinator response: node_id={}, host={}:{}, coordinators.len()={}",
+        tracing::debug!("FindCoordinator response: node_id={}, host={}:{}, coordinators.len()={}",
             response.node_id, response.host, response.port, response.coordinators.len());
 
         let mut body_buf = BytesMut::new();
@@ -1751,7 +1753,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 3,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::FindCoordinator,
             throttle_time_ms: None,
         })
@@ -1926,7 +1928,7 @@ impl KafkaProtocolHandler {
         Ok(Response {
             header: ResponseHeader { correlation_id: header.correlation_id },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 3, // ListGroups v3+ uses flexible headers
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::ListGroups,
             throttle_time_ms: None,
         })
@@ -2052,7 +2054,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body,
-            is_flexible: header.api_version >= 5,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::DescribeGroups,
             throttle_time_ms: None,
         })
@@ -2552,7 +2554,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body: body_buf.freeze(),
-            is_flexible: header.api_version >= 6,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::ListOffsets,
             throttle_time_ms: None,
         })
@@ -2845,7 +2847,7 @@ impl KafkaProtocolHandler {
                 correlation_id: header.correlation_id,
             },
             body,
-            is_flexible: header.api_version >= 2,
+            is_flexible: chronik_protocol::parser::is_flexible_version(header.api_key, header.api_version),
             api_key: ApiKey::SaslAuthenticate,
             throttle_time_ms: None,
         })

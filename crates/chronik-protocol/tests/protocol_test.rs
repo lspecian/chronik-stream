@@ -4,9 +4,7 @@ use bytes::{Buf, Bytes, BytesMut, BufMut};
 use chronik_protocol::{
     compression::{CompressionHandler, CompressionType, MessageBatch},
     records::{RecordBatch, RecordHeader, RecordAttributes, TimestampType},
-    kafka_protocol::{ApiKey, ErrorCode, ProtocolCodec,
-        RequestHeader, get_supported_apis,
-        TopicMetadata, PartitionMetadata},
+    kafka_protocol::{ApiKey, ErrorCode, RequestHeader},
 };
 
 /// Test message batching without compression
@@ -135,76 +133,6 @@ fn test_record_attributes() {
     assert!(!decoded.is_control_batch);
 }
 
-/// Test API versions response encoding
-#[test]
-fn test_api_versions_response() {
-    let mut buf = BytesMut::new();
-    let apis = get_supported_apis();
-    
-    // Encode with flexible version (v3)
-    ProtocolCodec::encode_api_versions_response(&mut buf, 456, &apis, 3).unwrap();
-    
-    // Verify basic structure
-    assert!(!buf.is_empty());
-    assert!(buf.len() > 4); // At least header
-    
-    // Check correlation ID
-    let correlation_id = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    assert_eq!(correlation_id, 456);
-}
-
-/// Test metadata response encoding
-#[test]
-fn test_metadata_response() {
-    let mut buf = BytesMut::new();
-    
-    let brokers = vec![
-        (1, "broker1.example.com".to_string(), 9092),
-        (2, "broker2.example.com".to_string(), 9092),
-    ];
-    
-    let topics = vec![
-        TopicMetadata {
-            name: "test-topic".to_string(),
-            is_internal: false,
-            partitions: vec![
-                PartitionMetadata {
-                    id: 0,
-                    leader: 1,
-                    replicas: vec![1, 2],
-                    isr: vec![1, 2],
-                    offline_replicas: vec![],
-                },
-                PartitionMetadata {
-                    id: 1,
-                    leader: 2,
-                    replicas: vec![1, 2],
-                    isr: vec![1, 2],
-                    offline_replicas: vec![],
-                },
-            ],
-        },
-    ];
-    
-    // Encode metadata response (v9 - flexible)
-    ProtocolCodec::encode_metadata_response(
-        &mut buf,
-        789,
-        "test-cluster",
-        1,
-        &brokers,
-        &topics,
-        9,
-    ).unwrap();
-    
-    // Verify basic structure
-    assert!(!buf.is_empty());
-    
-    // Check correlation ID
-    let correlation_id = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    assert_eq!(correlation_id, 789);
-}
-
 /// Test request header encoding/decoding
 #[test]
 fn test_request_header() {
@@ -247,61 +175,6 @@ fn test_api_key_mapping() {
     assert_eq!(ApiKey::from_i16(3), Some(ApiKey::Metadata));
     assert_eq!(ApiKey::from_i16(18), Some(ApiKey::ApiVersions));
     assert_eq!(ApiKey::from_i16(999), None); // Invalid
-}
-
-/// Test ApiVersions v0 field ordering (kafka-python compatibility)
-#[test]
-fn test_api_versions_v0_field_ordering() {
-    let mut buf = BytesMut::new();
-    let apis = get_supported_apis();
-
-    // Encode with v0 - for kafka-python compatibility: error_code FIRST, then api_versions array
-    ProtocolCodec::encode_api_versions_response(&mut buf, 123, &apis, 0).unwrap();
-
-    // Skip correlation ID (4 bytes)
-    let data = &buf[4..];
-
-    // First should be error_code (2 bytes) for kafka-python compatibility
-    let error_code = i16::from_be_bytes([data[0], data[1]]);
-    assert_eq!(error_code, 0, "Error code should be 0");
-
-    // Then array length (4 bytes)
-    let array_len = i32::from_be_bytes([data[2], data[3], data[4], data[5]]);
-    assert!(array_len > 0, "API versions array should not be empty");
-
-    // Verify we have the right amount of data
-    // Each API version entry is 6 bytes (api_key: 2, min_version: 2, max_version: 2)
-    let expected_data_len = 2 + 4 + (array_len as usize * 6); // error_code + array_len + entries
-    assert!(data.len() >= expected_data_len, "Response too short");
-}
-
-/// Test ApiVersions v1+ field ordering
-#[test]
-fn test_api_versions_v1_field_ordering() {
-    let mut buf = BytesMut::new();
-    let apis = get_supported_apis();
-
-    // Encode with v1 - field order: throttle_time_ms, error_code, then api_versions array
-    ProtocolCodec::encode_api_versions_response(&mut buf, 456, &apis, 1).unwrap();
-
-    // Skip correlation ID (4 bytes)
-    let data = &buf[4..];
-
-    // First should be throttle_time_ms (4 bytes) for v1+
-    let throttle_time = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-    assert_eq!(throttle_time, 0, "Throttle time should be 0");
-
-    // Then error_code (2 bytes)
-    let error_code = i16::from_be_bytes([data[4], data[5]]);
-    assert_eq!(error_code, 0, "Error code should be 0");
-
-    // Then array length (4 bytes)
-    let array_len = i32::from_be_bytes([data[6], data[7], data[8], data[9]]);
-    assert!(array_len > 0, "API versions array should not be empty");
-
-    // Verify we have enough data for all API entries
-    let expected_data_len = 4 + 2 + 4 + (array_len as usize * 6); // throttle + error + array_len + entries
-    assert!(data.len() >= expected_data_len, "Response too short");
 }
 
 /// Test DescribeConfigs request/response
