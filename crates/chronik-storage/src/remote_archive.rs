@@ -1194,7 +1194,11 @@ mod tests {
             store.put(key, bytes::Bytes::from(std::fs::read(path).unwrap())).await.unwrap();
             assert_ranged_reads_match(store.clone(), key, path).await;
 
-            let files = open(store.clone(), key, Arc::new(RangeCache::new(0))).await.unwrap().unwrap();
+            // A cache that keeps every block, so each is fetched once: with
+            // none, a read waiting on another's fetch of the same block fetches
+            // it again, and how often depends on timing (a loaded CI runner
+            // read 589,824 bytes of a 409,088-byte archive).
+            let files = open(store.clone(), key, Arc::new(RangeCache::new(64 << 20))).await.unwrap().unwrap();
             let (reads_before, bytes_before) = remote_read_stats();
             let (remote, local) = tokio::task::spawn_blocking({
                 let path = path.to_path_buf();
