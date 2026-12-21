@@ -1661,8 +1661,16 @@ impl IntegratedKafkaServerBuilder {
             crate::search_coverage::spawn(crate::search_coverage::Coverage {
                 metadata_store: metadata_store.clone(),
                 wal_indexer: wal_indexer.clone(),
-                produce,
+                produce: produce.clone(),
                 hot: self.hot_text_index.clone(),
+                node_id: self.config.node_id,
+            });
+            // Stored bytes per topic and layer (metrics, /_stats/topics).
+            crate::storage_stats::spawn(crate::storage_stats::Collector {
+                metadata_store: metadata_store.clone(),
+                wal_indexer: wal_indexer.clone(),
+                produce,
+                wal_dir: PathBuf::from(&self.config.data_dir).join("wal"),
                 node_id: self.config.node_id,
             });
         }

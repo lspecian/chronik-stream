@@ -106,7 +106,8 @@ pub struct UnifiedMetrics {
     pub segments_cleaned_total: AtomicU64,
     pub compaction_runs_total: AtomicU64,
     pub compaction_failures: AtomicU64,
-    pub storage_usage_bytes: AtomicU64,
+    pub storage_usage_bytes: AtomicU64, // Bytes this node stores for its topics (WAL, segments, Parquet, index; last storage stats pass)
+    pub topic_stored_bytes: std::sync::Mutex<Vec<(String, &'static str, u64)>>, // Per (topic, layer)
 
     // ========== Error Metrics ==========
     pub total_errors: AtomicU64,
@@ -316,6 +317,7 @@ impl UnifiedMetrics {
             compaction_runs_total: AtomicU64::new(0),
             compaction_failures: AtomicU64::new(0),
             storage_usage_bytes: AtomicU64::new(0),
+            topic_stored_bytes: std::sync::Mutex::new(Vec::new()),
 
             // Errors
             total_errors: AtomicU64::new(0),
@@ -714,10 +716,19 @@ impl UnifiedMetrics {
         output.push_str(&format!("chronik_compaction_runs_total{{result=\"failure\"}} {}\n",
             self.compaction_failures.load(Ordering::Relaxed)));
 
-        output.push_str("# HELP chronik_storage_usage_bytes Storage usage in bytes\n");
+        output.push_str("# HELP chronik_storage_usage_bytes Bytes this node stores for its topics: WAL, raw segments, Parquet and search archives\n");
         output.push_str("# TYPE chronik_storage_usage_bytes gauge\n");
         output.push_str(&format!("chronik_storage_usage_bytes {}\n",
             self.storage_usage_bytes.load(Ordering::Relaxed)));
+        let by_topic = self.topic_stored_bytes.lock().map(|v| v.clone()).unwrap_or_default();
+        if !by_topic.is_empty() {
+            output.push_str("# HELP chronik_topic_stored_bytes Bytes this node stores for a topic, by layer (wal, segments, parquet, index)\n");
+            output.push_str("# TYPE chronik_topic_stored_bytes gauge\n");
+            for (topic, layer, n) in by_topic {
+                let topic = topic.replace('\\', "\\\\").replace('"', "\\\"");
+                output.push_str(&format!("chronik_topic_stored_bytes{{topic=\"{}\",layer=\"{}\"}} {}\n", topic, layer, n));
+            }
+        }
 
         // ========== Error Metrics ==========
         output.push_str("# HELP chronik_errors_total Total errors by type\n");
@@ -1458,6 +1469,15 @@ impl MetricsRecorder {
         let m = global_metrics();
         m.search_unsearchable_offsets.store(offsets, Ordering::Relaxed);
         m.search_unsearchable_partitions.store(partitions, Ordering::Relaxed);
+    }
+    /// The last storage stats pass: the node's total stored bytes and each
+    /// topic's by layer.
+    pub fn set_storage_usage(total: u64, by_topic: Vec<(String, &'static str, u64)>) {
+        let m = global_metrics();
+        m.storage_usage_bytes.store(total, Ordering::Relaxed);
+        if let Ok(mut v) = m.topic_stored_bytes.lock() {
+            *v = by_topic;
+        }
     }
     pub fn set_archives_damaged(n: u64) {
         global_metrics().archives_damaged.store(n, Ordering::Relaxed);

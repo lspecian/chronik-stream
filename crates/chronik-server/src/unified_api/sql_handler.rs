@@ -379,11 +379,20 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
             .filter(|s| s.record_count > 0)
             .map(|s| (s.object_store_path.clone(), s))
             .collect();
+        // Each partition's log start: records below it are deleted, and a
+        // merged file may still hold some (#206).
+        let mut log_starts: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
+        for s in segments.values() {
+            if let std::collections::hash_map::Entry::Vacant(e) = log_starts.entry(s.partition) {
+                e.insert(log_start_of(self.metadata_store.as_ref(), &self.topic, s.partition).await);
+            }
+        }
         self.parquet_paths()
             .await
             .into_iter()
             .map(|path| {
                 let segment = segments.get(&path);
+                let log_start = segment.and_then(|s| log_starts.get(&s.partition)).copied().unwrap_or(0);
                 let time_range_ms = segment
                     .filter(|s| s.min_timestamp <= s.max_timestamp)
                     .map(|s| (s.min_timestamp, s.max_timestamp));
@@ -392,7 +401,7 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
                 let offsets = segment
                     .filter(|s| s.min_offset <= s.max_offset)
                     .map(|s| (s.partition, s.min_offset, s.max_offset));
-                chronik_columnar::ParquetFile { path, time_range_ms, offsets }
+                chronik_columnar::ParquetFile { path, time_range_ms, offsets, log_start }
             })
             .collect()
     }
@@ -430,6 +439,34 @@ pub(super) async fn execute_with_cold(
 
 /// The Parquet segments of `topic` this node answers for, with their time and
 /// offset ranges: exactly what its live cold table scans.
+/// A partition's log start as the metadata store holds it (0: none).
+async fn log_start_of(store: &dyn chronik_common::metadata::traits::MetadataStore, topic: &str, partition: i32) -> i64 {
+    match store.get_partition_offset(topic, partition as u32).await {
+        Ok(Some((_, log_start))) => log_start.max(0),
+        _ => 0,
+    }
+}
+
+/// The hot buffer's [`chronik_columnar::LogStartSource`]: the metadata store,
+/// where DeleteRecords and retention record each partition's log start.
+pub struct MetadataLogStarts(pub std::sync::Arc<dyn chronik_common::metadata::traits::MetadataStore>);
+
+#[async_trait::async_trait]
+impl chronik_columnar::LogStartSource for MetadataLogStarts {
+    async fn log_start(&self, topic: &str, partition: i32) -> i64 {
+        log_start_of(self.0.as_ref(), topic, partition).await
+    }
+}
+
+/// `buffer`, serving no record below a partition's log start in `store`.
+pub fn with_log_starts(
+    buffer: chronik_columnar::HotDataBuffer,
+    store: std::sync::Arc<dyn chronik_common::metadata::traits::MetadataStore>,
+) -> std::sync::Arc<chronik_columnar::HotDataBuffer> {
+    buffer.attach_log_starts(std::sync::Arc::new(MetadataLogStarts(store)));
+    std::sync::Arc::new(buffer)
+}
+
 pub(super) async fn owned_parquet_files(state: &UnifiedApiState, topic: &str) -> Vec<chronik_columnar::ParquetFile> {
     use chronik_columnar::ParquetPathSource;
     TopicParquetSource {

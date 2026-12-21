@@ -71,6 +71,15 @@ pub trait ParquetPathSource: Send + Sync + fmt::Debug {
     }
 }
 
+/// Where a partition's log start comes from (DeleteRecords, retention): the
+/// metadata store, in the server. Records below it are deleted and no SQL
+/// read serves them.
+#[async_trait::async_trait]
+pub trait LogStartSource: Send + Sync {
+    /// The partition's log start (0: nothing deleted).
+    async fn log_start(&self, topic: &str, partition: i32) -> i64;
+}
+
 /// One Parquet file of a topic and, when known, the `_timestamp` range of its
 /// records (min, max; milliseconds, inclusive) and the partition and offset
 /// range (min, max; inclusive) they come from.
@@ -79,6 +88,10 @@ pub struct ParquetFile {
     pub path: String,
     pub time_range_ms: Option<(i64, i64)>,
     pub offsets: Option<(i32, i64, i64)>,
+    /// Its partition's log start (0: nothing deleted). A merged file may hold
+    /// records below it, which are deleted: a file wholly below is not read,
+    /// one straddling it is read from it up (#206).
+    pub log_start: i64,
 }
 
 impl ParquetFile {
@@ -91,20 +104,32 @@ impl ParquetFile {
     }
 }
 
-/// What a query reads of one file, given the hot snapshot's bounds (offset
-/// served by Parquet up to, per partition; -1: nothing).
+/// What a query reads of one file, given its partition's log start and the
+/// hot snapshot's bounds (offset served by Parquet up to, per partition; -1:
+/// nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedRead {
-    /// Every record is at or below its partition's bound (or unbounded).
+    /// Every record is at or below its partition's bound (or unbounded), and
+    /// at or above its log start.
     Whole,
-    /// Every record is above it: the hot side serves them.
+    /// Every record is above the bound (the hot side serves them) or below
+    /// the log start (deleted).
     Skip,
-    /// Some may be either side (a file straddling the bound, or one whose
-    /// partition and offsets are unknown): its rows are filtered.
+    /// Some may be either side of the bound or the log start (a file
+    /// straddling one, or one whose partition and offsets are unknown): its
+    /// rows are filtered.
     Filtered,
 }
 
 pub fn bounded_read(file: &ParquetFile, bounds: &std::collections::HashMap<i32, i64>) -> BoundedRead {
+    // Below the log start first: those records are deleted.
+    if file.log_start > 0 {
+        match file.offsets {
+            Some((_, _, max)) if max < file.log_start => return BoundedRead::Skip,
+            Some((_, min, _)) if min >= file.log_start => {}
+            _ => return BoundedRead::Filtered,
+        }
+    }
     if bounds.is_empty() {
         return BoundedRead::Whole;
     }
@@ -391,10 +416,12 @@ impl LiveParquetTableProvider {
         bounds: &std::collections::HashMap<i32, i64>,
         min_generation: u64,
         generation: impl Fn() -> u64,
-    ) -> DFResult<(Option<Arc<ListingTable>>, bool)> {
+    ) -> DFResult<(Option<Arc<ListingTable>>, bool, std::collections::HashMap<i32, i64>)> {
         let (table, files) = self.current_table(min_generation, generation).await?;
         let (lo, hi) = timestamp_bounds_ms(filters);
         let mut filtered = false;
+        // The log start of each partition a kept file straddles.
+        let mut floors: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
         let kept: Vec<String> = files
             .iter()
             .filter(|f| f.may_overlap(lo, hi))
@@ -403,16 +430,19 @@ impl LiveParquetTableProvider {
                 BoundedRead::Skip => false,
                 BoundedRead::Filtered => {
                     filtered = true;
+                    if let (Some((partition, _, _)), true) = (f.offsets, f.log_start > 0) {
+                        floors.insert(partition, f.log_start);
+                    }
                     true
                 }
             })
             .map(|f| f.path.clone())
             .collect();
         if kept.len() == files.len() {
-            return Ok((table, filtered));
+            return Ok((table, filtered, floors));
         }
-        debug!(lo, hi, kept = kept.len(), of = files.len(), "Parquet files narrowed by _timestamp and hot bounds");
-        Ok((self.build_table(&kept)?, filtered))
+        debug!(lo, hi, kept = kept.len(), of = files.len(), "Parquet files narrowed by _timestamp, log starts and hot bounds");
+        Ok((self.build_table(&kept)?, filtered, floors))
     }
 
     /// `input` (columns `projection` of the table, plus `_partition` and
@@ -424,6 +454,7 @@ impl LiveParquetTableProvider {
         input: Arc<dyn ExecutionPlan>,
         wanted: usize,
         bounds: &std::collections::HashMap<i32, i64>,
+        floors: &std::collections::HashMap<i32, i64>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         use datafusion::common::DFSchema;
         use datafusion::logical_expr::{col, lit};
@@ -440,6 +471,10 @@ impl LiveParquetTableProvider {
             .map(|(&partition, &bound)| {
                 col("_partition").not_eq(lit(partition)).or(col("_offset").lt_eq(lit(bound)))
             })
+            // Rows below their partition's log start are deleted (#206).
+            .chain(floors.iter().map(|(&partition, &floor)| {
+                col("_partition").not_eq(lit(partition)).or(col("_offset").gt_eq(lit(floor)))
+            }))
             .reduce(|a, b| a.and(b))
             .unwrap_or_else(|| lit(true));
         let input_schema = input.schema();
@@ -493,7 +528,7 @@ impl TableProvider for LiveParquetTableProvider {
             _ => 0,
         };
 
-        let (table, filtered) = self.table_for(filters, bounds, min_generation, generation).await?;
+        let (table, filtered, floors) = self.table_for(filters, bounds, min_generation, generation).await?;
         let Some(table) = table else {
             return MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
                 .map(|e| e as Arc<dyn ExecutionPlan>);
@@ -512,7 +547,7 @@ impl TableProvider for LiveParquetTableProvider {
             }
         }
         let input = table.scan(state, Some(&columns), filters, None).await?;
-        let plan = self.bounded(state, input, wanted, bounds)?;
+        let plan = self.bounded(state, input, wanted, bounds, &floors)?;
         Ok(match limit {
             Some(limit) => Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(plan, 0, Some(limit))),
             None => plan,
@@ -673,7 +708,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn file(offsets: Option<(i32, i64, i64)>) -> ParquetFile {
-        ParquetFile { path: "f".into(), time_range_ms: None, offsets }
+        ParquetFile { path: "f".into(), time_range_ms: None, offsets, log_start: 0 }
     }
 
     /// #201: what a query reads of each file against its hot snapshot.
@@ -690,5 +725,20 @@ mod tests {
         // only copy of its records: read whole.
         assert_eq!(bounded_read(&file(None), &HashMap::from([(1, -1)])), BoundedRead::Whole);
         assert_eq!(bounded_read(&file(Some((0, 500, 999))), &HashMap::new()), BoundedRead::Whole, "no snapshot");
+    }
+
+    /// #206: records below their partition's log start are deleted.
+    #[test]
+    fn files_below_the_log_start_are_not_read() {
+        let at = |offsets, log_start| ParquetFile { log_start, ..file(offsets) };
+        let none = HashMap::new();
+        assert_eq!(bounded_read(&at(Some((0, 0, 499)), 500), &none), BoundedRead::Skip, "wholly below");
+        assert_eq!(bounded_read(&at(Some((0, 0, 999)), 500), &none), BoundedRead::Filtered, "straddles it");
+        assert_eq!(bounded_read(&at(Some((0, 500, 999)), 500), &none), BoundedRead::Whole, "starts at it");
+        assert_eq!(bounded_read(&at(Some((0, 0, 999)), 0), &none), BoundedRead::Whole, "nothing deleted");
+        // Above the log start, the snapshot's bounds still decide.
+        let bounds = HashMap::from([(0, 799)]);
+        assert_eq!(bounded_read(&at(Some((0, 500, 999)), 500), &bounds), BoundedRead::Filtered);
+        assert_eq!(bounded_read(&at(Some((0, 800, 999)), 500), &bounds), BoundedRead::Skip);
     }
 }

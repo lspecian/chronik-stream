@@ -412,12 +412,16 @@ pub async fn truncate_archive(
 /// was written: never earlier than its records' own timestamps), or when the
 /// partition's archive would still hold at least `retention_bytes` without
 /// it. The newest segment always stays: it carries the partition's end, which
-/// a restart reads back once the WAL is reclaimed. The start then moves down
-/// to the start of any index archive (a merged Tantivy or Parquet file) that
-/// straddles it, so fetch, search and SQL agree on what is gone.
+/// a restart reads back once the WAL is reclaimed.
+///
+/// Only raw segments decide it. A merged Tantivy archive or Parquet file may
+/// straddle the new start: searches and SQL read it from the start up (as
+/// they do after a DeleteRecords), and it is rewritten without what lies
+/// below once enough of it does. Up to v2.23.5 the start moved down to such a
+/// file's start instead, and merges make files from offset 0: retention never
+/// deleted anything again (#206).
 pub fn retention_start(
     segments: &[ArchivedSegment],
-    index_ranges: &[(i64, i64)],
     retention_ms: Option<i64>,
     retention_bytes: Option<i64>,
     now_ms: u64,
@@ -444,11 +448,7 @@ pub fn retention_start(
         total = total.saturating_sub(s.size_bytes);
         start = Some(start.unwrap_or(0).max(s.last_offset + 1));
     }
-    let start = start?;
-    let mut ranges: Vec<(i64, i64)> = segments.iter().map(|s| (s.base_offset, s.last_offset)).collect();
-    ranges.extend_from_slice(index_ranges);
-    let settled = settle_cut(start, &ranges);
-    (settled > 0).then_some(settled)
+    start.filter(|&s| s > 0)
 }
 
 /// Remove what the archive holds entirely below `start` (the partition's log
@@ -496,19 +496,14 @@ pub async fn trim_archive_below(
     Ok(removed)
 }
 
-/// Index ranges `(min, max)` the catalogue holds for a partition (Tantivy and
-/// Parquet), for [`retention_start`].
-pub async fn index_ranges(segment_index: Option<&Arc<SegmentIndex>>, topic: &str, partition: i32) -> Vec<(i64, i64)> {
-    let mut ranges = Vec::new();
-    if let Some(index) = segment_index {
-        if let Ok(segments) = index.get_segments_for_partition(topic, partition).await {
-            ranges.extend(segments.iter().map(|s| (s.min_offset, s.max_offset)));
-        }
-        if let Ok(segments) = index.get_parquet_segments_for_partition(topic, partition).await {
-            ranges.extend(segments.iter().map(|s| (s.min_offset, s.max_offset)));
-        }
-    }
-    ranges
+/// Whether a file holding offsets `min..=max` (a merged archive or Parquet
+/// file) straddles `log_start` with at least half of its offsets below it,
+/// and is rewritten without them. Less than that is left to the next merge
+/// that takes the file, or to a later log start: reads skip what lies below
+/// in the meantime. Half bounds the rewriting to one more write of the file's
+/// records, as a merge.
+pub fn worth_rewriting_above(min: i64, max: i64, log_start: i64) -> bool {
+    min < log_start && log_start <= max && (log_start - min).saturating_mul(2) >= max - min + 1
 }
 
 /// Every partition of `topic` this node holds anything archived for — raw
@@ -645,6 +640,17 @@ mod tests {
     use super::*;
     use crate::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
 
+    #[test]
+    fn a_file_is_worth_rewriting_once_half_is_below_the_log_start() {
+        // Offsets 100..=199: 100 records.
+        assert!(!worth_rewriting_above(100, 199, 100)); // nothing below
+        assert!(!worth_rewriting_above(100, 199, 149)); // 49 below
+        assert!(worth_rewriting_above(100, 199, 150)); // 50 below
+        assert!(worth_rewriting_above(100, 199, 199)); // one left
+        assert!(!worth_rewriting_above(100, 199, 200)); // wholly below: retention's
+        assert!(!worth_rewriting_above(100, 100, 100));
+    }
+
     fn batches(n: i64) -> Vec<CanonicalRecord> {
         (0..n)
             .map(|b| CanonicalRecord {
@@ -732,26 +738,23 @@ mod tests {
             archived(400, 499, 10, now),
         ];
         let week = Some(7 * DAY as i64);
-        assert_eq!(retention_start(&segs, &[], week, None, now), Some(300));
+        assert_eq!(retention_start(&segs, week, None, now), Some(300));
         // Nothing set (or -1): nothing goes.
-        assert_eq!(retention_start(&segs, &[], None, None, now), None);
-        assert_eq!(retention_start(&segs, &[], Some(-1), Some(-1), now), None);
+        assert_eq!(retention_start(&segs, None, None, now), None);
+        assert_eq!(retention_start(&segs, Some(-1), Some(-1), now), None);
         // Everything expired: the newest still stays.
-        assert_eq!(retention_start(&segs, &[], Some(0), None, now + DAY), Some(400));
+        assert_eq!(retention_start(&segs, Some(0), None, now + DAY), Some(400));
         // The first segment kept stops the scan (Kafka: oldest first).
         let mut gap = segs.clone();
         gap[1].last_modified_ms = now;
-        assert_eq!(retention_start(&gap, &[], week, None, now), Some(100));
+        assert_eq!(retention_start(&gap, week, None, now), Some(100));
         // retention.bytes: keep at least 25 bytes -> drop the oldest two
         // (50 -> 30; dropping a third would leave 20 < 25).
-        assert_eq!(retention_start(&segs, &[], None, Some(25), now), Some(200));
+        assert_eq!(retention_start(&segs, None, Some(25), now), Some(200));
         // Either limit deletes.
-        assert_eq!(retention_start(&segs, &[], week, Some(1_000), now), Some(300));
-        // A merged index archive straddling the cut holds it back to its start.
-        assert_eq!(retention_start(&segs, &[(100, 349)], week, None, now), Some(100));
-        assert_eq!(retention_start(&segs, &[(0, 349)], week, None, now), None);
+        assert_eq!(retention_start(&segs, week, Some(1_000), now), Some(300));
         // A single segment is never deleted.
-        assert_eq!(retention_start(&segs[..1], &[], Some(0), Some(0), now), None);
+        assert_eq!(retention_start(&segs[..1], Some(0), Some(0), now), None);
     }
 
     /// Written chunked and compressed, read back identical.

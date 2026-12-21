@@ -1098,6 +1098,11 @@ impl ProduceHandler {
             }
         }
 
+        // 4) The hot indexes, archives and vectors drop what lies below it now.
+        if new_lso > current_lso {
+            crate::retention::log_start_moved();
+        }
+
         info!("DeleteRecords: {}-{} low watermark advanced to {}", topic, partition, new_lso);
         Ok(new_lso)
     }

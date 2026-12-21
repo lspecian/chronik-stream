@@ -152,6 +152,28 @@ pub fn plan(mut segments: Vec<ParquetSegmentMetadata>, policy: &ParquetMergePoli
     runs
 }
 
+/// The runs to write for a partition whose log start is `log_start`: the
+/// [`plan`] of its files that hold records at or above it (those wholly below
+/// are retention's to delete), and, on its own, each file with at least half
+/// of its offsets below it that no run takes
+/// ([`crate::archive::worth_rewriting_above`]). In offset order.
+pub fn plan_above(
+    segments: Vec<ParquetSegmentMetadata>,
+    log_start: i64,
+    policy: &ParquetMergePolicy,
+) -> Vec<Vec<ParquetSegmentMetadata>> {
+    let segments: Vec<ParquetSegmentMetadata> = segments.into_iter().filter(|s| s.max_offset >= log_start).collect();
+    let mut runs = plan(segments.clone(), policy);
+    for s in segments {
+        let taken = runs.iter().flatten().any(|r| r.segment_id == s.segment_id);
+        if !taken && crate::archive::worth_rewriting_above(s.min_offset, s.max_offset, log_start) {
+            runs.push(vec![s]);
+        }
+    }
+    runs.sort_by_key(|r| r[0].min_offset);
+    runs
+}
+
 /// The merged file's path: the first source's directory,
 /// `<min>-<max>.merged.parquet` (offsets padded as the indexer pads them).
 fn merged_path(first: &str, min: i64, max: i64) -> String {
@@ -192,6 +214,7 @@ async fn merge_run(
     index: &Arc<SegmentIndex>,
     run: &[ParquetSegmentMetadata],
     policy: &ParquetMergePolicy,
+    log_start: i64,
 ) -> Result<Option<(usize, u64)>> {
     let store = indexer.object_store();
     let (first, last) = (run.first().expect("a run"), run.last().expect("a run"));
@@ -217,9 +240,13 @@ async fn merge_run(
         }
         sources.push(src);
     }
-    if sources.len() < 2 {
+    // One file alone is rewritten only to leave out what lies below the log
+    // start (`plan_above`).
+    if sources.len() < 2 && first.min_offset >= log_start {
         return Ok(Some((0, 0)));
     }
+    // What lies below the log start is deleted: the result starts there.
+    let min_offset = first.min_offset.max(log_start);
     let run = &run[..sources.len()];
     let last = run.last().unwrap_or(last);
 
@@ -229,7 +256,7 @@ async fn merge_run(
         Err(e) => return Err(Error::Internal(format!("topic {topic}: {e}"))),
     };
 
-    let key = merged_path(&first.object_store_path, first.min_offset, last.max_offset);
+    let key = merged_path(&first.object_store_path, min_offset, last.max_offset);
     let local = Path::new(&first.object_store_path).is_file();
     // A local merge is written beside its sources and renamed into place; a
     // remote one in the scratch directory, then uploaded.
@@ -241,7 +268,7 @@ async fn merge_run(
     };
     let merged = {
         let (sources, tmp) = (sources, tmp.clone());
-        tokio::task::spawn_blocking(move || merge_parquet(&sources, &tmp, &columnar_config))
+        tokio::task::spawn_blocking(move || merge_parquet(&sources, &tmp, &columnar_config, log_start))
             .await
             .map_err(|e| Error::Internal(format!("merge task: {e}")))?
     };
@@ -259,20 +286,25 @@ async fn merge_run(
     }
 
     let expected: usize = run.iter().map(|s| s.record_count).sum();
-    if merged.rows != expected {
+    if merged.read != expected {
         // The catalogue's counts are what the indexer wrote; a file that
         // disagrees is not swapped in.
         delete_file(&store, &key, None).await;
         return Err(Error::Internal(format!(
-            "{topic}-{partition}: merged {} rows, the sources hold {expected}",
-            merged.rows
+            "{topic}-{partition}: read {} rows, the sources hold {expected}",
+            merged.read
         )));
     }
+    if merged.rows == 0 {
+        // Everything below the log start: retention deletes the sources whole.
+        delete_file(&store, &key, None).await;
+        return Ok(Some((0, 0)));
+    }
     let entry = ParquetSegmentMetadata {
-        segment_id: format!("{}-{}-{}-{}-parquet-merged", topic, partition, first.min_offset, last.max_offset),
+        segment_id: format!("{}-{}-{}-{}-parquet-merged", topic, partition, min_offset, last.max_offset),
         topic: topic.clone(),
         partition,
-        min_offset: first.min_offset,
+        min_offset,
         max_offset: last.max_offset,
         record_count: merged.rows,
         row_group_count: merged.row_groups,
@@ -301,7 +333,7 @@ async fn merge_run(
         topic = %topic,
         partition,
         files = run.len(),
-        min_offset = first.min_offset,
+        min_offset,
         max_offset = last.max_offset,
         rows = merged.rows,
         bytes = merged.bytes,
@@ -388,8 +420,9 @@ pub async fn merge_all(indexer: &WalIndexer, policy: &ParquetMergePolicy) -> Par
         outcome.orphans_removed += sweep_orphans(&segments, policy.orphan_age).await;
         for partition in partitions {
             let of_partition: Vec<_> = segments.iter().filter(|s| s.partition == partition).cloned().collect();
-            for run in plan(of_partition, policy) {
-                match merge_run(indexer, &index, &run, policy).await {
+            let log_start = index.log_start(&topic.name, partition).await;
+            for run in plan_above(of_partition, log_start, policy) {
+                match merge_run(indexer, &index, &run, policy, log_start).await {
                     Ok(Some((0, _))) => {}
                     Ok(Some((files, bytes))) => {
                         outcome.merges += 1;
@@ -506,6 +539,19 @@ mod tests {
         let mut segs = vec![seg(0, 999, 8 * 1024 * KB, "5")];
         segs.extend(hour("5", 1000, 4, 10 * KB));
         assert_eq!(spans(&plan(segs, &p)), vec![(1000, 1039)]);
+    }
+
+    #[test]
+    fn a_merged_file_mostly_below_the_log_start_is_rewritten() {
+        let p = ParquetMergePolicy::default();
+        // The merged 8 MB file of the open hour and three flushes: nothing to
+        // merge until its first half is below the log start; wholly below,
+        // retention takes it.
+        let mut segs = vec![seg(0, 999, 8 * 1024 * KB, "5")];
+        segs.extend(hour("5", 1000, 3, 10 * KB));
+        assert!(plan_above(segs.clone(), 400, &p).is_empty());
+        assert_eq!(spans(&plan_above(segs.clone(), 500, &p)), vec![(0, 999)]);
+        assert!(plan_above(segs, 1000, &p).is_empty());
     }
 
     #[test]

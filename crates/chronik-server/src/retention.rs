@@ -11,7 +11,16 @@
 //!
 //! Each pass also removes what the archive holds below every partition's log
 //! start however it moved there: a DeleteRecords only reclaimed WAL, so the
-//! records it deleted stayed in search, SQL and the vector index.
+//! records it deleted stayed in search, SQL and the vector index. A moved log
+//! start wakes a pass at once ([`log_start_moved`]).
+//!
+//! Only raw segments decide where the log start moves. A merged archive or
+//! Parquet file straddling it is read from it up by searches and SQL, and is
+//! rewritten without what lies below by the next merge pass once at least
+//! half of it does (`archive_merge::plan_above`, `parquet_merge::plan_above`).
+//! Up to v2.23.5 the log start moved down to such a file's start instead, and
+//! merges make files from offset 0: a long-running node never deleted
+//! anything (#206).
 //!
 //! `CHRONIK_RETENTION=false` turns it off.
 
@@ -68,6 +77,22 @@ pub fn limits(
     (ms.is_some() || bytes.is_some()).then_some((ms, bytes))
 }
 
+/// Wakes the retention task early (see [`log_start_moved`]).
+static WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// How long a woken pass waits, so the partitions of one DeleteRecords are
+/// cleaned up by one pass.
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// A partition's log start moved (DeleteRecords, a follower following its
+/// leader's, retention): run a pass now, so the hot indexes, archives and
+/// vectors drop what it deleted at once. They kept it for up to
+/// `CHRONIK_RETENTION_CHECK_INTERVAL_SECS` (#206). Searches and SQL skip
+/// records below the log start in archives and Parquet files meanwhile.
+pub fn log_start_moved() {
+    WAKE.notify_one();
+}
+
 pub fn spawn(metadata_store: Arc<dyn MetadataStore>, wal_indexer: Arc<WalIndexer>, produce: Arc<ProduceHandler>, hot: HotIndexes) {
     if matches!(
         std::env::var("CHRONIK_RETENTION").ok().as_deref().map(str::trim),
@@ -77,11 +102,21 @@ pub fn spawn(metadata_store: Arc<dyn MetadataStore>, wal_indexer: Arc<WalIndexer
         return;
     }
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(env_u64("CHRONIK_RETENTION_DELAY_SECS", 60))).await;
+        let delay = Duration::from_secs(env_u64("CHRONIK_RETENTION_DELAY_SECS", 60));
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = WAKE.notified() => {}
+        }
         let interval = Duration::from_secs(env_u64("CHRONIK_RETENTION_CHECK_INTERVAL_SECS", 300).max(1));
         loop {
             run_pass(metadata_store.as_ref(), &wal_indexer, &produce, &hot).await;
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = WAKE.notified() => {
+                    // The log starts of one request move together.
+                    tokio::time::sleep(WAKE_DEBOUNCE).await;
+                }
+            }
         }
     });
 }
@@ -108,13 +143,18 @@ pub async fn run_pass(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     for topic in topics {
-        let partitions = match archive::archived_partitions(store.as_ref(), Some(index), &topic.name).await {
+        let mut partitions = match archive::archived_partitions(store.as_ref(), Some(index), &topic.name).await {
             Ok(p) => p,
             Err(e) => {
                 debug!(topic = %topic.name, "retention: cannot list archive: {}", e);
                 continue;
             }
         };
+        // And those nothing is archived of yet: a DeleteRecords there leaves
+        // records in the hot indexes only.
+        partitions.extend(0..topic.config.partition_count as i32);
+        partitions.sort_unstable();
+        partitions.dedup();
         let limits = limits(&topic.name, topic.config.retention_ms, &topic.config.config);
         for partition in partitions {
             if let Some((ms, bytes)) = limits {
@@ -125,8 +165,7 @@ pub async fn run_pass(
                         continue;
                     }
                 };
-                let ranges = archive::index_ranges(Some(index), &topic.name, partition).await;
-                if let Some(start) = archive::retention_start(&segments, &ranges, ms, bytes, now_ms) {
+                if let Some(start) = archive::retention_start(&segments, ms, bytes, now_ms) {
                     let current = produce.get_log_start_offset(&topic.name, partition).await;
                     if start > current {
                         match produce.delete_records(&topic.name, partition, start).await {

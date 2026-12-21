@@ -166,6 +166,18 @@ impl SegmentIndex {
         let _ = self.parquet_catalog.set(catalog);
     }
 
+    /// The partition's log start, as DeleteRecords and retention stored it
+    /// in the metadata store (0 when none is, or no store is attached).
+    /// Archives and Parquet files may straddle it (merges make files of many
+    /// segments); what lies below it is deleted and must not be read.
+    pub async fn log_start(&self, topic: &str, partition: i32) -> i64 {
+        let Some(catalog) = self.parquet_catalog.get() else { return 0 };
+        match catalog.get_partition_offset(topic, partition as u32).await {
+            Ok(Some((_, log_start))) => log_start.max(0),
+            _ => 0,
+        }
+    }
+
     /// The Parquet segments of a topic-partition, by offset.
     pub async fn get_parquet_segments_for_partition(
         &self,

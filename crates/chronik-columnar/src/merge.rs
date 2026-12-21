@@ -30,7 +30,12 @@ pub enum MergeSource {
 /// What a merge wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergedParquet {
+    /// Rows written.
     pub rows: usize,
+    /// Rows the sources held, those below the log start included.
+    pub read: usize,
+    /// The lowest `_offset` written (`None`: no row, or no such column).
+    pub min_offset: Option<i64>,
     pub row_groups: usize,
     pub bytes: u64,
 }
@@ -56,13 +61,22 @@ pub fn same_columns(a: &SchemaRef, b: &SchemaRef) -> bool {
 /// settings of `config`. Every source must have the first one's columns. Rows
 /// are streamed one batch at a time: memory is bounded by a row group, not by
 /// the merged file. A source is opened only while it is read.
-pub fn merge_parquet(sources: &[MergeSource], out: &Path, config: &ColumnarConfig) -> Result<MergedParquet> {
+///
+/// Rows whose `_offset` is below `log_start` are deleted records (#206) and
+/// are left out; 0 keeps every row.
+pub fn merge_parquet(sources: &[MergeSource], out: &Path, config: &ColumnarConfig, log_start: i64) -> Result<MergedParquet> {
     let first = sources.first().ok_or_else(|| anyhow!("nothing to merge"))?;
     let schema = parquet_schema(first)?;
+    let offset_column = schema.index_of("_offset").ok();
+    if log_start > 0 && offset_column.is_none() {
+        return Err(anyhow!("no _offset column to leave out what lies below offset {log_start}"));
+    }
     let props = ParquetSegmentWriter::new((*schema).clone(), config.clone()).build_writer_properties()?;
     let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
     let mut rows = 0usize;
+    let mut read = 0usize;
+    let mut min_offset: Option<i64> = None;
     for (i, source) in sources.iter().enumerate() {
         let reader = match source {
             MergeSource::File(path) => {
@@ -72,14 +86,43 @@ pub fn merge_parquet(sources: &[MergeSource], out: &Path, config: &ColumnarConfi
             MergeSource::Bytes(bytes) => checked(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, &schema, i)?,
         };
         for batch in reader {
-            let batch = batch?.with_schema(schema.clone())?;
+            let mut batch = batch?.with_schema(schema.clone())?;
+            read += batch.num_rows();
+            let offsets = offset_column
+                .map(|c| {
+                    batch
+                        .column(c)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .cloned()
+                        .ok_or_else(|| anyhow!("_offset is not a 64-bit integer column"))
+                })
+                .transpose()?;
+            if let (Some(offsets), true) = (&offsets, log_start > 0) {
+                if offsets.values().iter().any(|&o| o < log_start) {
+                    let keep: arrow_array::BooleanArray = offsets.values().iter().map(|&o| Some(o >= log_start)).collect();
+                    batch = arrow::compute::filter_record_batch(&batch, &keep)?;
+                }
+            }
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if let Some(c) = offset_column {
+                if let Some(col) = batch.column(c).as_any().downcast_ref::<arrow_array::Int64Array>() {
+                    let low = col.values().iter().copied().min();
+                    min_offset = match (min_offset, low) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
             rows += batch.num_rows();
             writer.write(&batch)?;
         }
     }
     let metadata = writer.close()?;
     let bytes = std::fs::metadata(out).with_context(|| format!("reading {}", out.display()))?.len();
-    Ok(MergedParquet { rows, row_groups: metadata.row_groups().len(), bytes })
+    Ok(MergedParquet { rows, read, min_offset, row_groups: metadata.row_groups().len(), bytes })
 }
 
 /// The reader of a source, once its columns are checked against the first.
@@ -139,11 +182,23 @@ mod tests {
             &[MergeSource::File(a), MergeSource::File(b), MergeSource::Bytes(c_bytes)],
             &out,
             &ColumnarConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(merged.rows, 157);
         assert_eq!(offsets(&out), (0..157).collect::<Vec<_>>());
         assert_eq!(merged.bytes, std::fs::metadata(&out).unwrap().len());
+    }
+
+    #[test]
+    fn rows_below_the_log_start_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = file(dir.path(), "a.parquet", 0, 100, true);
+        let b = file(dir.path(), "b.parquet", 100, 50, true);
+        let out = dir.path().join("m.parquet");
+        let merged = merge_parquet(&[MergeSource::File(a), MergeSource::File(b)], &out, &ColumnarConfig::default(), 120).unwrap();
+        assert_eq!((merged.read, merged.rows, merged.min_offset), (150, 30, Some(120)));
+        assert_eq!(offsets(&out), (120..150).collect::<Vec<_>>());
     }
 
     #[test]
@@ -157,6 +212,6 @@ mod tests {
         );
         assert!(!same_columns(&sa, &sb));
         let out = dir.path().join("m.parquet");
-        assert!(merge_parquet(&[MergeSource::File(a), MergeSource::File(b)], &out, &ColumnarConfig::default()).is_err());
+        assert!(merge_parquet(&[MergeSource::File(a), MergeSource::File(b)], &out, &ColumnarConfig::default(), 0).is_err());
     }
 }
