@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.6] - 2026-12-21
+
+### Upgrading
+
+- No catalog or metadata WAL conversion: a v2.23.5 data directory is read as
+  it is.
+- Retention catches up at once (#206). On a node whose search archives or
+  Parquet files had merged, retention deleted nothing up to v2.23.5, so its
+  topics may hold far more than `retention.ms` / `retention.bytes` allow.
+  The first pass after the upgrade (`CHRONIK_RETENTION_DELAY_SECS`, 60 s
+  after boot) deletes all of it, and searches and `/_sql` stop returning
+  those records. Check topics' retention before upgrading if that history is
+  wanted (`retention.ms=-1` keeps everything).
+
 ### Fixed
 
 - Distributed `/_sql` answered some queries wrong without an error, because
