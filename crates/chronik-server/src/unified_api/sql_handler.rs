@@ -1745,7 +1745,7 @@ async fn execute_sql_inner(
                                 // ordered — those may name a column that does
                                 // not exist until it has run.
                                 Some(finish_sql) => {
-                                    match super::query_router::run_finish_sql(merged, finish_sql)
+                                    match super::query_router::run_finish_sql(merged, finish_sql, post.node_sql.as_deref())
                                         .await
                                     {
                                         Ok(mut finished) => {
