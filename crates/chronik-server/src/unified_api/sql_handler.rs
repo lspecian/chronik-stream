@@ -865,6 +865,10 @@ pub struct SqlTableRegistry {
     /// How each topic's current view reads it, for the SQL result cache's
     /// per-segment and hot-only runs (`sql_result_cache`).
     shapes: dashmap::DashMap<String, std::sync::Arc<TopicSqlShape>>,
+    /// Per topic still without a stored inferred column list: when its
+    /// provisional list (inferred from its hot rows) was last computed, and
+    /// the list, in the config's `columnar.json_schema` form (#218).
+    provisional: dashmap::DashMap<String, (u64, Option<String>)>,
 }
 
 /// What a topic's registered view is built from: enough to build the same view
@@ -916,6 +920,58 @@ impl SqlTableRegistry {
         self.last_cold_probe_ms.insert(topic.to_string(), now);
         true
     }
+}
+
+/// The config a columnar topic's SQL columns are read from while its own has
+/// no inferred column list yet, or `None` once it has one (or is not such a
+/// topic). In `auto` projection the columns are inferred from the data and
+/// stored in the topic config by the first Parquet write, 30–60 s after the
+/// first records; until then a query named only the envelope columns, and
+/// `SELECT name FROM t` on a new topic failed with "column not found" (#218).
+/// Meanwhile the list is inferred, the same way, from the topic's hot rows on
+/// this node, at most once per `interval_ms`. It is not stored: the first
+/// Parquet write stores its own, and the view is rebuilt when the columns
+/// change (the projection fingerprint).
+async fn provisional_config(
+    state: &UnifiedApiState,
+    topic: &str,
+    config: &std::collections::HashMap<String, String>,
+    interval_ms: u64,
+) -> Option<std::collections::HashMap<String, String>> {
+    use chronik_columnar::projection::{ProjectionMode, INFERRED_KEY};
+    let tables = &state.sql_tables;
+    let columnar = config.get("columnar.enabled").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !columnar
+        || config.contains_key(INFERRED_KEY)
+        || ProjectionMode::of(config).ok() != Some(ProjectionMode::Auto)
+    {
+        tables.provisional.remove(topic);
+        return None;
+    }
+    let hot = state.hot_buffer.as_ref().filter(|h| h.is_enabled())?;
+    let now = SqlTableRegistry::now_ms();
+    // Read the entry in its own statement: a DashMap `Ref` held across the
+    // `insert` below would deadlock.
+    let cached = tables.provisional.get(topic).map(|e| e.value().clone());
+    let schema = match cached {
+        Some((at, schema)) if now.saturating_sub(at) < interval_ms => schema,
+        _ => {
+            let values = match hot.snapshot_topic(topic).await {
+                Ok(snapshot) => snapshot.table.map(|t| t.sample_values(1000)).unwrap_or_default(),
+                Err(e) => {
+                    debug!(topic = %topic, error = %e, "hot rows unreadable for provisional SQL columns");
+                    Vec::new()
+                }
+            };
+            let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+            let schema = chronik_columnar::InferredJsonSchema::infer(&refs, 64).map(|s| s.to_config_string());
+            tables.provisional.insert(topic.to_string(), (now, schema.clone()));
+            schema
+        }
+    };
+    let mut provisional = config.clone();
+    provisional.insert(INFERRED_KEY.to_string(), schema?);
+    Some(provisional)
 }
 
 /// How often to check whether a hot-only topic has gained Parquet segments.
@@ -971,9 +1027,12 @@ impl SqlHandler {
             let cold_table_name = format!("{}_cold", base_table_name);
             let hot_table_name = format!("{}_hot", base_table_name);
 
-            // The typed columns this topic projects (issue #73), from its config.
-            let (projected, _) =
-                chronik_columnar::projection::effective_columns(&topic_meta.config.config);
+            // The typed columns this topic projects (issue #73), from its config,
+            // or provisional ones until its first Parquet file stores them.
+            let provisional = provisional_config(state, topic, &topic_meta.config.config, probe_interval).await;
+            let (projected, _) = chronik_columnar::projection::effective_columns(
+                provisional.as_ref().unwrap_or(&topic_meta.config.config),
+            );
             let projection_fp = chronik_columnar::projection::fingerprint(&projected);
 
             // ============================================================

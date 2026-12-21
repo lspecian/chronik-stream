@@ -2718,10 +2718,10 @@ impl WalIndexer {
             && chronik_columnar::projection::ProjectionMode::of(&topic_cfg).ok()
                 == Some(chronik_columnar::projection::ProjectionMode::Auto)
         {
-            // A sample spread across the batch, not just its head.
-            let step = (kafka_records.len() / 100).max(1);
-            let sample_values: Vec<&[u8]> =
-                kafka_records.iter().step_by(step).take(100).map(|r| r.value.as_slice()).collect();
+            // Every record of the flush: a sample decided a field's type by
+            // which records it happened to hold, and the stored type is
+            // permanent (#218). Inference reads only each value's top level.
+            let sample_values: Vec<&[u8]> = kafka_records.iter().map(|r| r.value.as_slice()).collect();
             let stored = topic_cfg
                 .get(chronik_columnar::projection::INFERRED_KEY)
                 .and_then(|s| InferredJsonSchema::from_config_string(s));
