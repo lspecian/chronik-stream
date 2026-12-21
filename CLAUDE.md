@@ -862,6 +862,8 @@ curl http://localhost:6092/_sql/tables
 curl http://localhost:6092/_sql/describe/orders
 ```
 
+**On a cluster** each node runs a query over the partitions it leads and the coordinator merges (`query_router.rs`, `sql_merge_strategy`): rows, `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/variances, expressions over them, `COUNT(DISTINCT)` and exact quantiles; `approx_distinct`, `approx_median`, `approx_percentile_cont`, `first_value`, `last_value` by merging each node's accumulator state (`__chronik_partial_<f>`, `chronik-columnar/src/partial_agg.rs`; #213). A shape needing rows of several nodes at once (joins, window functions, subqueries used as values, aggregates or LIMIT inside a subquery, several topics) runs whole on a node holding an in-sync copy of every partition it reads (`holders_of_all`; forwarded with `X-Chronik-Scope: replicas`; it reads followed copies too, which can trail by the replication delay), and is refused with `DistributedQueryUnsupported` when none does. Test: `tests/cluster/e2e/sql_distributed_shapes.sh`.
+
 ### Configuration Options
 
 | Config Key | Values | Default | Description |

@@ -69,6 +69,15 @@ pub trait ParquetPathSource: Send + Sync + fmt::Debug {
     fn topic(&self) -> Option<&str> {
         None
     }
+
+    /// Whether what [`Self::parquet_files`] returns now may be kept and served
+    /// to later queries for the provider's refresh interval. A source whose
+    /// files depend on the query asking (a node answering a query alone reads
+    /// every partition it holds, not only those it leads) says no for such a
+    /// query: its listing is then resolved for it and not kept.
+    fn listing_shareable(&self) -> bool {
+        true
+    }
 }
 
 /// Where a partition's log start comes from (DeleteRecords, retention): the
@@ -351,6 +360,11 @@ impl LiveParquetTableProvider {
         min_generation: u64,
         generation: impl Fn() -> u64,
     ) -> DFResult<(Option<Arc<ListingTable>>, Vec<ParquetFile>)> {
+        if !self.source.listing_shareable() {
+            let files = self.source.parquet_files().await;
+            let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+            return Ok((self.build_table(&paths)?, files));
+        }
         let now = Self::now_ms();
         let fresh = |listing: &Listing, now: u64| {
             listing.last_refresh_ms != 0
