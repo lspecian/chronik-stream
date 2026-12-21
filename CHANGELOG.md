@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.7] - 2026-12-22
+
+### Upgrading
+- From v2.23.6: no conversion; no catalog or metadata format change. A topic whose stored column list (`columnar.json_schema`) already has a field as text keeps it: declare the column (`columnar.columns=value:float64`) for numbers.
+
 ### Fixed
 - **Columnar: a JSON field's column type depended on which records the first flush sampled (#218).** In `auto` projection a field's type was inferred from 100 records spread over the first Parquet write and kept for good. A pairwise rule made a number and an object text, so a metrics `value` (a number for gauges, an object for histograms) became `Utf8` when a histogram came first, and `Float64` when numbers did, and `SUM`/`AVG`/arithmetic on it failed to plan. The sample also picked records at a fixed stride, so 400 records with a histogram every fourth one were sampled as histograms only. Types are now decided from every record of the write, from the set of kinds a field held: numbers win over objects and arrays (those values read as NULL), `null` says nothing, any other mix is text. Each value is read at its top level only (about 1 µs per record; 200,000 records in 0.22 s). Topics whose stored list already has a field as text keep it: declare the column (`columnar.columns=value:float64`).
 - **Columnar: a new topic's fields were not queryable until its first Parquet write (#218).** The projected columns came only from the list that write stores, 30–60 s after the first records; until then `SELECT name FROM t` failed with "column not found". Until a topic has that list, `/_sql` infers it the same way from the topic's records in the hot buffer (at most once a second), and the view is rebuilt when the stored list arrives. Test: `tests/cluster/e2e/sql_column_types.sh` (fails 6 checks on v2.23.6).
