@@ -591,8 +591,9 @@ async fn run_part(
     sql: &str,
     source: Source,
     max_rows: usize,
+    view: Option<Arc<chronik_columnar::HotColdView>>,
 ) -> Result<SqlResponse, String> {
-    let ctx = engine.scratch_context();
+    let ctx = engine.scratch_context_with(view);
     let hot_name = format!("{}_hot", shape.base_table);
     let cold_name = format!("{}_cold", shape.base_table);
     let (has_hot, has_cold) = match source {
@@ -777,7 +778,29 @@ pub(super) async fn try_execute(
         return None;
     }
 
-    let paths = super::sql_handler::owned_parquet_paths(state, &shape.topic).await;
+    // The hot buffer's snapshot first, then the segments: those listed then
+    // hold every record at or below the snapshot's bounds, and a segment
+    // whose records are all above them is the hot part's (#201). Listed
+    // first, a flush in between put its records in neither part.
+    let reads_hot = plan.reads == Reads::View && shape.has_hot;
+    let view = reads_hot.then(|| Arc::new(chronik_columnar::HotColdView::new(state.hot_buffer.clone())));
+    let snapshot = match &view {
+        Some(view) => view.topic(&shape.topic).await,
+        None => None,
+    };
+    let mut paths = Vec::new();
+    for file in super::sql_handler::owned_parquet_files(state, &shape.topic).await {
+        let read = snapshot
+            .as_ref()
+            .map_or(chronik_columnar::BoundedRead::Whole, |s| chronik_columnar::bounded_read(&file, &s.bounds));
+        match read {
+            chronik_columnar::BoundedRead::Whole => paths.push(file.path),
+            chronik_columnar::BoundedRead::Skip => {}
+            // A segment straddling the bound would need its rows filtered:
+            // let the engine answer.
+            chronik_columnar::BoundedRead::Filtered => return None,
+        }
+    }
     let ids: Vec<Option<String>> = paths.iter().map(|p| segment_identity(p)).collect();
 
     // Which query each segment runs, and whether its result can be kept.
@@ -833,7 +856,7 @@ pub(super) async fn try_execute(
                 let plan = &plan;
                 let key_sql = &key_sql;
                 async move {
-                    (j, run_part(engine, shape, plan, key_sql, Source::Segment(path), cfg.max_rows).await)
+                    (j, run_part(engine, shape, plan, key_sql, Source::Segment(path), cfg.max_rows, None).await)
                 }
             })
             .buffer_unordered(cfg.concurrency)
@@ -876,7 +899,8 @@ pub(super) async fn try_execute(
         .map(|source| {
             let shape = &shape;
             let plan = &plan;
-            async move { run_part(engine, shape, plan, &plan.full_sql, source, cfg.max_rows).await }
+            let view = view.clone();
+            async move { run_part(engine, shape, plan, &plan.full_sql, source, cfg.max_rows, view).await }
         })
         .buffer_unordered(cfg.concurrency)
         .collect()

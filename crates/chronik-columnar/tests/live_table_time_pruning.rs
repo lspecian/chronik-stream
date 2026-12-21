@@ -58,7 +58,7 @@ async fn write_hour(dir: &std::path::Path, h: i64, n: i64) -> ParquetFile {
         .write_parquet(&path, DataFrameWriteOptions::new().with_single_file_output(true), None)
         .await
         .unwrap();
-    ParquetFile { path, time_range_ms: Some((ts[0], *ts.last().unwrap())) }
+    ParquetFile { path, time_range_ms: Some((ts[0], *ts.last().unwrap())), offsets: None }
 }
 
 /// Hour `h`'s file as the store records it, holding bytes that are not
@@ -71,6 +71,7 @@ fn missing_hour(dir: &std::path::Path, h: i64) -> ParquetFile {
     ParquetFile {
         path: path.to_string_lossy().to_string(),
         time_range_ms: Some((start, start + HOUR - 1)),
+        offsets: None,
     }
 }
 

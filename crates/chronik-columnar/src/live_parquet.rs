@@ -59,17 +59,26 @@ pub trait ParquetPathSource: Send + Sync + fmt::Debug {
         self.parquet_paths()
             .await
             .into_iter()
-            .map(|path| ParquetFile { path, time_range_ms: None })
+            .map(|path| ParquetFile { path, ..Default::default() })
             .collect()
+    }
+
+    /// The topic these files belong to, when the source is one topic's: a
+    /// query then reads them against its snapshot of the topic's hot buffer
+    /// (see [`crate::hot_cold_view`]). `None` reads every file whole.
+    fn topic(&self) -> Option<&str> {
+        None
     }
 }
 
 /// One Parquet file of a topic and, when known, the `_timestamp` range of its
-/// records (min, max; milliseconds, inclusive).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// records (min, max; milliseconds, inclusive) and the partition and offset
+/// range (min, max; inclusive) they come from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParquetFile {
     pub path: String,
     pub time_range_ms: Option<(i64, i64)>,
+    pub offsets: Option<(i32, i64, i64)>,
 }
 
 impl ParquetFile {
@@ -79,6 +88,38 @@ impl ParquetFile {
             None => true,
             Some((min, max)) => lo.is_none_or(|lo| max >= lo) && hi.is_none_or(|hi| min <= hi),
         }
+    }
+}
+
+/// What a query reads of one file, given the hot snapshot's bounds (offset
+/// served by Parquet up to, per partition; -1: nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedRead {
+    /// Every record is at or below its partition's bound (or unbounded).
+    Whole,
+    /// Every record is above it: the hot side serves them.
+    Skip,
+    /// Some may be either side (a file straddling the bound, or one whose
+    /// partition and offsets are unknown): its rows are filtered.
+    Filtered,
+}
+
+pub fn bounded_read(file: &ParquetFile, bounds: &std::collections::HashMap<i32, i64>) -> BoundedRead {
+    if bounds.is_empty() {
+        return BoundedRead::Whole;
+    }
+    match file.offsets {
+        Some((partition, min, max)) => match bounds.get(&partition) {
+            None => BoundedRead::Whole,
+            Some(&bound) if max <= bound => BoundedRead::Whole,
+            Some(&bound) if min > bound => BoundedRead::Skip,
+            Some(_) => BoundedRead::Filtered,
+        },
+        // Found without metadata: filtered by the partitions something was
+        // flushed of. A -1 bound (nothing flushed) does not apply: such a
+        // file may be the only copy of what it holds.
+        None if bounds.values().any(|&b| b >= 0) => BoundedRead::Filtered,
+        None => BoundedRead::Whole,
     }
 }
 
@@ -177,6 +218,9 @@ struct Listing {
     files: Vec<ParquetFile>,
     table: Option<Arc<ListingTable>>,
     last_refresh_ms: u64,
+    /// The topic's flush generation read just before `files` was listed:
+    /// the listing holds every file registered by a flush up to it.
+    generation: u64,
 }
 
 /// See module docs.
@@ -216,6 +260,7 @@ impl LiveParquetTableProvider {
                 files: Vec::new(),
                 table: None,
                 last_refresh_ms: 0,
+                generation: 0,
             }),
             adapter: None,
         }
@@ -270,34 +315,45 @@ impl LiveParquetTableProvider {
         Ok(Some(Arc::new(ListingTable::try_new(config)?)))
     }
 
-    /// Return the current listing table, re-resolving the path set if the
-    /// refresh interval has elapsed. Also returns the files it covers.
-    async fn current_table(&self) -> DFResult<(Option<Arc<ListingTable>>, Vec<ParquetFile>)> {
+    /// Return the current listing table and the files it covers, re-resolving
+    /// the file set once the refresh interval has elapsed, or at once when
+    /// the listing predates flush generation `min_generation`: a query whose
+    /// hot snapshot is at that generation needs every file those flushes
+    /// registered, or their records are in neither side (#201).
+    /// `generation` reads the topic's current generation.
+    async fn current_table(
+        &self,
+        min_generation: u64,
+        generation: impl Fn() -> u64,
+    ) -> DFResult<(Option<Arc<ListingTable>>, Vec<ParquetFile>)> {
         let now = Self::now_ms();
+        let fresh = |listing: &Listing, now: u64| {
+            listing.last_refresh_ms != 0
+                && now.saturating_sub(listing.last_refresh_ms) < self.refresh_interval_ms
+                && listing.generation >= min_generation
+        };
 
         {
             let listing = self.listing.read().await;
-            if listing.last_refresh_ms != 0
-                && now.saturating_sub(listing.last_refresh_ms) < self.refresh_interval_ms
-            {
+            if fresh(&listing, now) {
                 return Ok((listing.table.clone(), listing.files.clone()));
             }
         }
 
+        // Read before listing: the listing then holds every file a flush up
+        // to this generation registered.
+        let listed_generation = generation();
         let files = self.source.parquet_files().await;
 
         let mut listing = self.listing.write().await;
-        // Another task may have refreshed while we were resolving.
-        if listing.last_refresh_ms != 0
-            && Self::now_ms().saturating_sub(listing.last_refresh_ms) < self.refresh_interval_ms
-            && listing.files == files
-        {
+        if listing.last_refresh_ms != 0 && listing.files == files {
+            listing.last_refresh_ms = now;
+            listing.generation = listing.generation.max(listed_generation);
             return Ok((listing.table.clone(), files));
         }
-
-        if listing.table.is_some() && listing.files == files {
-            listing.last_refresh_ms = now;
-            return Ok((listing.table.clone(), files));
+        // Another task listed later while we were resolving: keep its.
+        if listing.generation > listed_generation && fresh(&listing, Self::now_ms()) {
+            return Ok((listing.table.clone(), listing.files.clone()));
         }
 
         let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -310,6 +366,7 @@ impl LiveParquetTableProvider {
         listing.files = files.clone();
         listing.table = table.clone();
         listing.last_refresh_ms = now;
+        listing.generation = listed_generation;
 
         Ok((table, files))
     }
@@ -319,24 +376,87 @@ impl LiveParquetTableProvider {
         self.listing.read().await.files.len()
     }
 
-    /// The table a scan with `filters` reads: the whole listing, or, when the
-    /// filters bound `_timestamp` and some files hold no record in that range,
-    /// a listing of the others only (#191). Without this every file's footer
-    /// was opened to read its row-group statistics, so a one-hour query over a
-    /// topic with tens of thousands of files ran out of file descriptors.
-    async fn table_for(&self, filters: &[Expr]) -> DFResult<Option<Arc<ListingTable>>> {
-        let (table, files) = self.current_table().await?;
+    /// The table a scan with `filters` reads, and whether its rows must be
+    /// filtered to the snapshot's bounds.
+    ///
+    /// Files are left out when the filters bound `_timestamp` and they hold
+    /// no record in that range (#191; without this every file's footer was
+    /// opened to read its row-group statistics, so a one-hour query over a
+    /// topic with tens of thousands of files ran out of file descriptors),
+    /// and when every record they hold is above its partition's `bounds`: the
+    /// hot side serves those (#201).
+    async fn table_for(
+        &self,
+        filters: &[Expr],
+        bounds: &std::collections::HashMap<i32, i64>,
+        min_generation: u64,
+        generation: impl Fn() -> u64,
+    ) -> DFResult<(Option<Arc<ListingTable>>, bool)> {
+        let (table, files) = self.current_table(min_generation, generation).await?;
         let (lo, hi) = timestamp_bounds_ms(filters);
-        if lo.is_none() && hi.is_none() {
-            return Ok(table);
-        }
-        let kept: Vec<String> =
-            files.iter().filter(|f| f.may_overlap(lo, hi)).map(|f| f.path.clone()).collect();
+        let mut filtered = false;
+        let kept: Vec<String> = files
+            .iter()
+            .filter(|f| f.may_overlap(lo, hi))
+            .filter(|f| match bounded_read(f, bounds) {
+                BoundedRead::Whole => true,
+                BoundedRead::Skip => false,
+                BoundedRead::Filtered => {
+                    filtered = true;
+                    true
+                }
+            })
+            .map(|f| f.path.clone())
+            .collect();
         if kept.len() == files.len() {
-            return Ok(table);
+            return Ok((table, filtered));
         }
-        debug!(lo, hi, kept = kept.len(), of = files.len(), "Parquet files narrowed by _timestamp");
-        self.build_table(&kept)
+        debug!(lo, hi, kept = kept.len(), of = files.len(), "Parquet files narrowed by _timestamp and hot bounds");
+        Ok((self.build_table(&kept)?, filtered))
+    }
+
+    /// `input` (columns `projection` of the table, plus `_partition` and
+    /// `_offset` after them where they are not among them) restricted to
+    /// rows at or below their partition's bound, and projected back.
+    fn bounded(
+        &self,
+        state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        wanted: usize,
+        bounds: &std::collections::HashMap<i32, i64>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::{col, lit};
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
+        // Rows of a bounded partition above its bound are the hot side's.
+        // Only partitions something was flushed of: a file filtered here
+        // straddles a bound or has no metadata, and a -1 bound must not hide
+        // a file that may be the only copy of its records.
+        let keep = bounds
+            .iter()
+            .filter(|(_, &bound)| bound >= 0)
+            .map(|(&partition, &bound)| {
+                col("_partition").not_eq(lit(partition)).or(col("_offset").lt_eq(lit(bound)))
+            })
+            .reduce(|a, b| a.and(b))
+            .unwrap_or_else(|| lit(true));
+        let input_schema = input.schema();
+        let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
+        let predicate = state.create_physical_expr(keep, &df_schema)?;
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, input)?);
+        let columns: Vec<ProjectionExpr> = input_schema
+            .fields()
+            .iter()
+            .take(wanted)
+            .enumerate()
+            .map(|(i, field)| ProjectionExpr {
+                expr: Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
+                alias: field.name().clone(),
+            })
+            .collect();
+        Ok(Arc::new(ProjectionExec::try_new(columns, filter)?))
     }
 }
 
@@ -357,11 +477,46 @@ impl TableProvider for LiveParquetTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        match self.table_for(filters).await? {
-            Some(table) => table.scan(state, projection, filters, limit).await,
-            None => MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
-                .map(|e| e as Arc<dyn ExecutionPlan>),
+        // The query's snapshot of the topic's hot buffer: Parquet serves each
+        // partition up to where the hot rows start (#201).
+        let view = crate::hot_cold_view::HotColdView::of(state);
+        let topic = self.source.topic();
+        let snapshot = match (&view, topic) {
+            (Some(view), Some(topic)) => view.topic(topic).await,
+            _ => None,
+        };
+        let no_bounds = std::collections::HashMap::new();
+        let bounds = snapshot.as_ref().map_or(&no_bounds, |s| &s.bounds);
+        let min_generation = snapshot.as_ref().map_or(0, |s| s.generation);
+        let generation = || match (&view, topic) {
+            (Some(view), Some(topic)) => view.flush_generation(topic).unwrap_or(0),
+            _ => 0,
+        };
+
+        let (table, filtered) = self.table_for(filters, bounds, min_generation, generation).await?;
+        let Some(table) = table else {
+            return MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
+                .map(|e| e as Arc<dyn ExecutionPlan>);
+        };
+        if !filtered {
+            return table.scan(state, projection, filters, limit).await;
         }
+        // Read `_partition` and `_offset` too, filter, project them away; no
+        // limit below the filter.
+        let mut columns: Vec<usize> = projection.cloned().unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let wanted = columns.len();
+        for name in ["_partition", "_offset"] {
+            let index = self.schema.index_of(name)?;
+            if !columns.contains(&index) {
+                columns.push(index);
+            }
+        }
+        let input = table.scan(state, Some(&columns), filters, None).await?;
+        let plan = self.bounded(state, input, wanted, bounds)?;
+        Ok(match limit {
+            Some(limit) => Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(plan, 0, Some(limit))),
+            None => plan,
+        })
     }
 
     fn supports_filters_pushdown(
@@ -509,5 +664,31 @@ impl PhysicalExpr for DerivedColumnExpr {
 
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn file(offsets: Option<(i32, i64, i64)>) -> ParquetFile {
+        ParquetFile { path: "f".into(), time_range_ms: None, offsets }
+    }
+
+    /// #201: what a query reads of each file against its hot snapshot.
+    #[test]
+    fn files_are_read_against_the_snapshot_bounds() {
+        let bounds = HashMap::from([(0, 499), (1, -1)]);
+        assert_eq!(bounded_read(&file(Some((0, 0, 499))), &bounds), BoundedRead::Whole);
+        assert_eq!(bounded_read(&file(Some((0, 500, 999))), &bounds), BoundedRead::Skip, "the hot rows");
+        assert_eq!(bounded_read(&file(Some((0, 400, 600))), &bounds), BoundedRead::Filtered);
+        assert_eq!(bounded_read(&file(Some((1, 0, 9))), &bounds), BoundedRead::Skip, "nothing flushed: all hot");
+        assert_eq!(bounded_read(&file(Some((2, 0, 9))), &bounds), BoundedRead::Whole, "partition not bounded");
+        assert_eq!(bounded_read(&file(None), &bounds), BoundedRead::Filtered, "no metadata");
+        // Without metadata and nothing flushed anywhere, the file may be the
+        // only copy of its records: read whole.
+        assert_eq!(bounded_read(&file(None), &HashMap::from([(1, -1)])), BoundedRead::Whole);
+        assert_eq!(bounded_read(&file(Some((0, 500, 999))), &HashMap::new()), BoundedRead::Whole, "no snapshot");
     }
 }

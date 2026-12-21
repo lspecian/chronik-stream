@@ -46,6 +46,7 @@ pub mod vector_index;
 pub mod vector_cache;
 pub mod hot_buffer;
 pub mod live_parquet;
+pub mod hot_cold_view;
 pub mod hot_vector_index;
 pub mod hot_vector_batcher;
 pub mod json_schema;
@@ -66,9 +67,10 @@ pub use vector_index::{
     ScalarQuantizer,
 };
 pub use vector_cache::QueryEmbeddingCache;
-pub use hot_buffer::{HotDataBuffer, HotBufferConfig, WalBatchDecoder, WalBatchRecord, HotBufferStats, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable};
+pub use hot_buffer::{HotDataBuffer, HotBufferConfig, WalBatchDecoder, WalBatchRecord, HotBufferStats, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable, TopicHotSnapshot};
+pub use hot_cold_view::HotColdView;
 pub use live_parquet::{
-    timestamp_bounds_ms, LiveParquetTableProvider, ParquetFile, ParquetPathSource, StaticParquetPaths,
+    bounded_read, timestamp_bounds_ms, BoundedRead, LiveParquetTableProvider, ParquetFile, ParquetPathSource, StaticParquetPaths,
     DEFAULT_PARQUET_REFRESH_MS,
 };
 pub use json_schema::InferredJsonSchema;
