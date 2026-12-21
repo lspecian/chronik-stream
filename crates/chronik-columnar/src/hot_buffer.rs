@@ -38,8 +38,8 @@ use tracing::{debug, trace, warn};
 // Use DataFusion's re-exported arrow types to avoid version conflicts
 // DataFusion 44 uses arrow 53.x, while direct arrow deps are 54.x
 use datafusion::arrow::array::{
-    ArrayRef, BinaryBuilder, Int32Array, Int64Array, Int8Array, RecordBatch, StringBuilder,
-    TimestampMillisecondBuilder,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, Int32Array, Int64Array, Int8Array, RecordBatch,
+    StringBuilder, TimestampMillisecondBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
@@ -215,6 +215,35 @@ impl PartitionedMemTable {
         let mut ids: Vec<i32> = self.partition_batches.keys().copied().collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Up to `max` record values spread evenly over the table's rows
+    /// (partitions in id order). A topic whose columns are inferred from its
+    /// data has none until its first Parquet file; the SQL layer infers a
+    /// provisional list from these meanwhile (#218).
+    pub fn sample_values(&self, max: usize) -> Vec<Vec<u8>> {
+        let total: usize = self.partition_batches.values().map(|b| b.num_rows()).sum();
+        if total == 0 || max == 0 {
+            return Vec::new();
+        }
+        let step = (total / max).max(1);
+        let mut out = Vec::with_capacity(max.min(total));
+        let mut row = 0usize;
+        for p in self.partitions() {
+            let Some(values) = self.partition_batches[&p]
+                .column_by_name("_value")
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+            else {
+                continue;
+            };
+            for i in 0..values.len() {
+                if row % step == 0 && out.len() < max && !values.is_null(i) {
+                    out.push(values.value(i).to_vec());
+                }
+                row += 1;
+            }
+        }
+        out
     }
 }
 
