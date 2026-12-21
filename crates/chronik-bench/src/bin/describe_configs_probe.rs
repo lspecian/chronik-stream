@@ -4,9 +4,12 @@
 //! "Read underflow" for auto-created topics). Used by
 //! `tests/cluster/e2e/describe_configs_librdkafka.sh`.
 //!
+//! With `PROBE_ALTER="name=value;..."` it first sets the topic's configs to
+//! exactly those with librdkafka's AlterConfigs (v2; #204, #205).
+//!
 //! Usage: describe-configs-probe <bootstrap> <topic> [librdkafka KEY=VALUE ...]
 
-use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
+use rdkafka::admin::{AdminClient, AdminOptions, AlterConfig, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use std::time::Duration;
@@ -30,6 +33,39 @@ async fn main() {
             std::process::exit(1)
         });
     let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(15)));
+    // PROBE_ALTER="name=value;name=value": first send librdkafka's
+    // AlterConfigs (v2, #204) with exactly these configs, then describe.
+    if let Ok(spec) = std::env::var("PROBE_ALTER") {
+        let pairs: Vec<(String, String)> = spec
+            .split(';')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => {
+                    eprintln!("PROBE_ALTER entry not name=value: {p}");
+                    std::process::exit(2)
+                }
+            })
+            .collect();
+        let mut alter = AlterConfig::new(ResourceSpecifier::Topic(&topic));
+        for (k, v) in &pairs {
+            alter = alter.set(k, v);
+        }
+        match admin.alter_configs([&alter], &opts).await {
+            Ok(results) => {
+                for r in results {
+                    if let Err((resource, code)) = r {
+                        eprintln!("alter_configs {resource:?} refused: {code:?}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("alter_configs failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let results = match admin.describe_configs([&ResourceSpecifier::Topic(&topic)], &opts).await {
         Ok(r) => r,
         Err(e) => {

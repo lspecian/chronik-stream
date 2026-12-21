@@ -48,7 +48,15 @@ Every advertised request version is now checked against Kafka's own schemas
   rebalances too.
 - A JoinGroup whose protocol metadata is not a consumer subscription
   (Connect, custom clients) failed; Kafka treats it as opaque bytes.
-- AlterConfigs v2 had no flexible encoding, in either direction.
+- AlterConfigs v2 had no flexible encoding, in either direction: librdkafka's
+  `alter_configs` (always v2) changed nothing (#204).
+- AlterConfigs replaces a topic's configs, and one without `retention.ms` left
+  the topic with no retention at all instead of the 7-day default; so did an
+  IncrementalAlterConfigs that deleted `retention.ms` (#205). Both now return
+  it to 7 days (and `segment.bytes` to 1 GB). IncrementalAlterConfigs accepted
+  and ignored a `retention.ms` or `segment.bytes` it could not parse; both
+  APIs refuse such values with `INVALID_CONFIG`, and `validate_only` checks a
+  request instead of skipping it (`tests/cluster/e2e/alter_configs_defaults.sh`).
 - FindCoordinator v4 answered only the first key of a batched lookup.
 - DescribeLogDirs v0–2 lacked a byte per partition (`kafka-log-dirs.sh` died
   with "Buffer underflow"); CreatePartitions v0 lacked `error_message`;
