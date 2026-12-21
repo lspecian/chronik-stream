@@ -21,7 +21,7 @@ impl JoinGroupResponseEncoder {
     pub fn encode(buf: &mut BytesMut, response: &JoinGroupResponse, version: i16) -> Result<()> {
         let flexible = version >= 6;
         let mut encoder = Encoder::new(buf);
-        let mut string = |encoder: &mut Encoder, value: Option<&str>| {
+        let string = |encoder: &mut Encoder, value: Option<&str>| {
             if flexible {
                 encoder.write_compact_string(value);
             } else {

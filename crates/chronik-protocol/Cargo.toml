@@ -15,7 +15,6 @@ chronik-scram = { path = "../chronik-scram" }
 # Core
 bytes = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
