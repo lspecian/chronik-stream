@@ -3138,7 +3138,7 @@ impl ProtocolHandler {
         let mut decoder = Decoder::new(body);
         let request = AlterConfigsRequest::decode(&mut decoder, header.api_version)?;
 
-        tracing::info!("AlterConfigs request: {:?}", request);
+        tracing::info!("AlterConfigs v{} request: {:?}", header.api_version, request);
 
         // Build response
         let mut resources = Vec::new();
@@ -3158,65 +3158,28 @@ impl ProtocolHandler {
                 resource.configs.len()
             );
 
-            // Only apply changes if not validate_only
-            if !request.validate_only {
+            // validate_only checks the request and persists nothing, as in Kafka.
+            {
                 match resource.resource_type {
                     2 => {
                         // Topic configuration - resource_type 2
                         if let Some(metadata_store) = &self.metadata_store {
                             match metadata_store.get_topic(&resource.resource_name).await {
                                 Ok(Some(topic)) => {
-                                    // AlterConfigs REPLACES config, so start with a fresh config
-                                    // but preserve structural fields that shouldn't change via config
-                                    let mut new_config = chronik_common::metadata::TopicConfig {
-                                        partition_count: topic.config.partition_count,
-                                        replication_factor: topic.config.replication_factor,
-                                        retention_ms: None, // Will be set from configs if provided
-                                        segment_bytes: 1024 * 1024 * 1024, // Default 1GB, may be overridden
-                                        config: std::collections::HashMap::new(),
-                                    };
-
-                                    // Apply all provided configs
+                                    // AlterConfigs replaces a topic's configs:
+                                    // what the request leaves out returns to its
+                                    // default (retention.ms to 7 days, #205), the
+                                    // topic's shape stays.
+                                    let mut new_config = topic.config.defaults_for();
                                     for cfg in &resource.configs {
+                                        // A null value leaves the config at its default.
                                         if let Some(value) = &cfg.value {
-                                            match cfg.name.as_str() {
-                                                "retention.ms" => {
-                                                    match value.parse::<i64>() {
-                                                        Ok(ms) if ms >= -1 => {
-                                                            new_config.retention_ms = if ms == -1 { None } else { Some(ms) };
-                                                        }
-                                                        Ok(_) => {
-                                                            error_code = error_codes::INVALID_CONFIG;
-                                                            error_message = Some(format!("Invalid value for retention.ms: {}", value));
-                                                        }
-                                                        Err(_) => {
-                                                            error_code = error_codes::INVALID_CONFIG;
-                                                            error_message = Some(format!("Cannot parse retention.ms: {}", value));
-                                                        }
-                                                    }
-                                                }
-                                                "segment.bytes" => {
-                                                    match value.parse::<i64>() {
-                                                        Ok(bytes) if bytes > 0 => {
-                                                            new_config.segment_bytes = bytes;
-                                                        }
-                                                        Ok(_) => {
-                                                            error_code = error_codes::INVALID_CONFIG;
-                                                            error_message = Some(format!("segment.bytes must be positive: {}", value));
-                                                        }
-                                                        Err(_) => {
-                                                            error_code = error_codes::INVALID_CONFIG;
-                                                            error_message = Some(format!("Cannot parse segment.bytes: {}", value));
-                                                        }
-                                                    }
-                                                }
-                                                _ => {
-                                                    // Store in generic config map
-                                                    new_config.config.insert(cfg.name.clone(), value.clone());
-                                                }
+                                            if let Err(msg) = new_config.set(&cfg.name, value) {
+                                                error_code = error_codes::INVALID_CONFIG;
+                                                error_message = Some(msg);
+                                                break;
                                             }
                                         }
-                                        // If value is None, the config is not set (removed)
                                     }
 
                                     if error_code == error_codes::NONE {
@@ -3227,7 +3190,7 @@ impl ProtocolHandler {
                                     }
                                     // Persist if no validation errors
                                     if error_code == error_codes::NONE {
-                                        match metadata_store.update_topic(&resource.resource_name, new_config).await {
+                                        match if request.validate_only { Ok(()) } else { metadata_store.update_topic(&resource.resource_name, new_config).await.map(|_| ()) } {
                                             Ok(_) => {
                                                 tracing::info!("✅ Successfully updated configuration for topic '{}'", resource.resource_name);
                                             }
@@ -3356,8 +3319,8 @@ impl ProtocolHandler {
             let mut error_code = 0i16;
             let mut error_message = None;
 
-            // Only process if not validate_only
-            if !request.validate_only {
+            // validate_only checks the request and persists nothing, as in Kafka.
+            {
                 match resource.resource_type {
                     resource_type::TOPIC => {
                         // Update topic configuration
@@ -3371,35 +3334,18 @@ impl ProtocolHandler {
                                     for cfg in &resource.configs {
                                         match cfg.config_operation {
                                             config_operation::SET => {
-                                                if let Some(value) = &cfg.value {
-                                                    // Handle special config keys
-                                                    match cfg.name.as_str() {
-                                                        "retention.ms" => {
-                                                            if let Ok(ms) = value.parse::<i64>() {
-                                                                config.retention_ms = Some(ms);
-                                                            }
-                                                        }
-                                                        "segment.bytes" => {
-                                                            if let Ok(bytes) = value.parse::<i64>() {
-                                                                config.segment_bytes = bytes;
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            // Store other configs in the generic HashMap
-                                                            config.config.insert(cfg.name.clone(), value.clone());
-                                                        }
-                                                    }
+                                                let applied = match &cfg.value {
+                                                    Some(value) => config.set(&cfg.name, value),
+                                                    None => Err(format!("Null value for configuration {}", cfg.name)),
+                                                };
+                                                if let Err(msg) = applied {
+                                                    error_code = crate::error_codes::INVALID_CONFIG;
+                                                    error_message = Some(msg);
+                                                    break;
                                                 }
                                             }
-                                            config_operation::DELETE => {
-                                                // Remove configuration
-                                                config.config.remove(&cfg.name);
-
-                                                // Handle special keys
-                                                if cfg.name == "retention.ms" {
-                                                    config.retention_ms = None;
-                                                }
-                                            }
+                                            // Back to the default, not to no limit (#205).
+                                            config_operation::DELETE => config.reset(&cfg.name),
                                             config_operation::APPEND | config_operation::SUBTRACT => {
                                                 // These operations are typically for list-based configs
                                                 // For now, we'll treat them as unsupported
@@ -3423,7 +3369,7 @@ impl ProtocolHandler {
                                     }
                                     // Persist the updated configuration if no errors
                                     if error_code == 0 {
-                                        match metadata_store.update_topic(&resource.resource_name, config).await {
+                                        match if request.validate_only { Ok(()) } else { metadata_store.update_topic(&resource.resource_name, config).await.map(|_| ()) } {
                                             Ok(_) => {
                                                 tracing::info!("Successfully updated configuration for topic '{}'", resource.resource_name);
                                             }

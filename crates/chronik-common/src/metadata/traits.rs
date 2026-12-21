@@ -47,6 +47,51 @@ impl Default for TopicConfig {
 }
 
 impl TopicConfig {
+    /// Sets one topic config, as AlterConfigs and IncrementalAlterConfigs
+    /// receive it. `retention.ms` and `segment.bytes` live in their own
+    /// fields and are checked here; any other name goes in `config`.
+    pub fn set(&mut self, name: &str, value: &str) -> std::result::Result<(), String> {
+        match name {
+            "retention.ms" => match value.trim().parse::<i64>() {
+                Ok(-1) => self.retention_ms = None,
+                Ok(ms) if ms >= 0 => self.retention_ms = Some(ms),
+                _ => return Err(format!("Invalid value {value} for configuration retention.ms: must be -1 or a non-negative number of milliseconds")),
+            },
+            "segment.bytes" => match value.trim().parse::<i64>() {
+                Ok(bytes) if bytes > 0 => self.segment_bytes = bytes,
+                _ => return Err(format!("Invalid value {value} for configuration segment.bytes: must be a positive number of bytes")),
+            },
+            _ => {
+                self.config.insert(name.to_string(), value.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns one topic config to its default, as a config left out of an
+    /// AlterConfigs or deleted by an IncrementalAlterConfigs does in Kafka:
+    /// `retention.ms` to 7 days, not to no limit (#205).
+    pub fn reset(&mut self, name: &str) {
+        let default = TopicConfig::default();
+        match name {
+            "retention.ms" => self.retention_ms = default.retention_ms,
+            "segment.bytes" => self.segment_bytes = default.segment_bytes,
+            _ => {
+                self.config.remove(name);
+            }
+        }
+    }
+
+    /// The config an AlterConfigs leaves a topic with: every config at its
+    /// default except the topic's shape, which AlterConfigs cannot change.
+    pub fn defaults_for(&self) -> TopicConfig {
+        TopicConfig {
+            partition_count: self.partition_count,
+            replication_factor: self.replication_factor,
+            ..TopicConfig::default()
+        }
+    }
+
     /// Check if topic should be indexed for full-text search.
     ///
     /// Precedence (highest to lowest):
@@ -855,5 +900,49 @@ mod scram_record_tests {
         for byte in ["171", "205", "239"] {
             assert!(!printed.contains(byte), "key material leaked: {}", printed);
         }
+    }
+}
+
+#[cfg(test)]
+mod topic_config_tests {
+    use super::TopicConfig;
+
+    const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn a_config_left_out_or_deleted_returns_to_its_default() {
+        let mut c = TopicConfig { partition_count: 6, replication_factor: 3, ..TopicConfig::default() };
+        c.set("retention.ms", "259200000").unwrap();
+        c.set("cleanup.policy", "delete").unwrap();
+        assert_eq!(c.retention_ms, Some(259_200_000));
+
+        // AlterConfigs without retention.ms: 7 days, not unlimited (#205).
+        let mut altered = c.defaults_for();
+        altered.set("cleanup.policy", "delete").unwrap();
+        assert_eq!(altered.retention_ms, Some(SEVEN_DAYS));
+        assert_eq!((altered.partition_count, altered.replication_factor), (6, 3));
+
+        // IncrementalAlterConfigs DELETE retention.ms: also the default.
+        c.reset("retention.ms");
+        assert_eq!(c.retention_ms, Some(SEVEN_DAYS));
+        c.reset("cleanup.policy");
+        assert!(!c.config.contains_key("cleanup.policy"));
+    }
+
+    #[test]
+    fn retention_and_segment_size_are_checked() {
+        let mut c = TopicConfig::default();
+        c.set("retention.ms", "-1").unwrap();
+        assert_eq!(c.retention_ms, None, "-1 is no limit, as in Kafka");
+        c.set("retention.ms", "0").unwrap();
+        assert_eq!(c.retention_ms, Some(0));
+        for bad in ["-2", "abc", ""] {
+            assert!(c.set("retention.ms", bad).is_err(), "retention.ms={bad}");
+        }
+        assert_eq!(c.retention_ms, Some(0), "a refused value changes nothing");
+        assert!(c.set("segment.bytes", "0").is_err());
+        assert!(c.set("segment.bytes", "x").is_err());
+        c.set("segment.bytes", "1048576").unwrap();
+        assert_eq!(c.segment_bytes, 1_048_576);
     }
 }
