@@ -1,8 +1,8 @@
 //! Protocol conformance tests to ensure compatibility with official Kafka clients.
 
-use bytes::{Bytes, BytesMut, BufMut, Buf};
+use bytes::{Bytes, BytesMut, BufMut};
 use chronik_protocol::{
-    kafka_protocol::{ApiKey, RequestHeader, ProtocolCodec, TopicMetadata, PartitionMetadata, get_supported_apis},
+    kafka_protocol::{ApiKey, RequestHeader},
     compression::{CompressionType, MessageBatch},
     records::{RecordBatch, RecordHeader},
 };
@@ -32,47 +32,6 @@ fn test_protocol_parser_api_versions() {
     assert_eq!(header.api_version, 3);
     assert_eq!(header.correlation_id, 123);
     assert_eq!(header.client_id, Some("test-client".to_string()));
-}
-
-/// Test metadata request/response
-#[test]
-fn test_metadata_request_response() {
-    let mut buf = BytesMut::new();
-    
-    // Create topic metadata
-    let topics = vec![
-        TopicMetadata {
-            name: "test-topic".to_string(),
-            is_internal: false,
-            partitions: vec![
-                PartitionMetadata {
-                    id: 0,
-                    leader: 1,
-                    replicas: vec![1, 2, 3],
-                    isr: vec![1, 2, 3],
-                    offline_replicas: vec![],
-                },
-            ],
-        },
-    ];
-    
-    // Encode metadata response
-    ProtocolCodec::encode_metadata_response(
-        &mut buf,
-        456, // correlation_id
-        "test-cluster",
-        1, // controller_id
-        &[(1, "localhost".to_string(), 9092)], // brokers
-        &topics,
-        12, // version
-    ).unwrap();
-    
-    assert!(!buf.is_empty());
-    
-    // The response should have a proper header
-    let mut response = buf.freeze();
-    let correlation_id = response.get_i32();
-    assert_eq!(correlation_id, 456);
 }
 
 /// Test message batching
@@ -157,32 +116,6 @@ fn test_record_batch() {
     assert_eq!(decoded.records[1].headers[0].key, "trace-id");
     
     assert!(decoded.records[2].value.is_none()); // Tombstone
-}
-
-/// Test API version negotiation
-#[test]
-fn test_version_negotiation() {
-    // Get all supported APIs
-    let versions = get_supported_apis();
-    assert!(!versions.is_empty());
-    
-    // Verify key APIs are present
-    let produce = versions.iter().find(|v| v.api_key == ApiKey::Produce as i16);
-    assert!(produce.is_some());
-    let produce = produce.unwrap();
-    assert_eq!(produce.min_version, 0);
-    assert_eq!(produce.max_version, 9);
-    
-    let fetch = versions.iter().find(|v| v.api_key == ApiKey::Fetch as i16);
-    assert!(fetch.is_some());
-    let fetch = fetch.unwrap();
-    assert_eq!(fetch.min_version, 0);
-    assert_eq!(fetch.max_version, 13);
-    
-    // Test encoding an API versions response
-    let mut buf = BytesMut::new();
-    ProtocolCodec::encode_api_versions_response(&mut buf, 789, &versions, 3).unwrap();
-    assert!(!buf.is_empty());
 }
 
 /// Test batch compression

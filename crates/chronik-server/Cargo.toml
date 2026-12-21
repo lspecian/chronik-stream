@@ -18,6 +18,9 @@ chronik-common = { path = "../chronik-common" }
 chronik-protocol = { path = "../chronik-protocol" }
 chronik-storage = { path = "../chronik-storage" }
 chronik-wal = { path = "../chronik-wal" }
+# Error responses in each API's own shape (error_response.rs). 0.15 still has
+# every version Chronik advertises (0.16+ follow Kafka 4.0 and drop v0-2).
+kafka-protocol = { version = "0.15.1", default-features = false, features = ["broker", "client", "messages_enums"] }
 # chronik-ingest removed - code moved directly into chronik-server
 chronik-monitoring = { path = "../chronik-monitoring" }
 chronik-config = { path = "../chronik-config" }  # Required for cluster configuration

@@ -22,11 +22,9 @@
 //!
 //! # Denials must be legible
 //!
-//! A denial cannot be reported through `ErrorHandler::build_error_response()`:
-//! that function ignores the error code for Produce, Fetch, Metadata and
-//! CreateTopics and emits an empty **success** body, so a denied Produce would
-//! reach the client as "accepted, zero results". Handlers therefore build a
-//! per-resource denial from the parsed request, carrying
+//! A denial must never reach the client as "accepted, zero results" (a denied
+//! Produce would look written). Handlers build a per-resource denial from the
+//! parsed request, carrying
 //! `TOPIC_AUTHORIZATION_FAILED` (29) or `GROUP_AUTHORIZATION_FAILED` (30) on
 //! each entry, exactly as Kafka does.
 

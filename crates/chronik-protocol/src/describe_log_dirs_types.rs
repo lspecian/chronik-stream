@@ -3,6 +3,7 @@
 
 use bytes::{BufMut, BytesMut};
 use chronik_common::Result;
+use crate::kafka_protocol::ProtocolUtils;
 use serde::{Deserialize, Serialize};
 
 // DescribeLogDirs Request Types
@@ -47,7 +48,7 @@ pub struct DescribeLogDirsPartitionResult {
     pub partition: i32,
     pub size: i64,
     pub offset_lag: i64,
-    pub is_future_key: bool,  // v1+
+    pub is_future_key: bool,
 }
 
 // Decoder implementations
@@ -112,106 +113,66 @@ impl DescribeLogDirsRequest {
 // Encoder implementations
 
 impl DescribeLogDirsResponse {
+    /// Encodes the response as Kafka's DescribeLogDirsResponse schema lays it
+    /// out: `error_code` from v3, `total_bytes`/`usable_bytes` from v4, compact
+    /// arrays and strings plus tagged fields from v2, and `is_future_key` at
+    /// every version (it was written from v1 only, and the Java client read v0
+    /// answers one byte short: "Buffer underflow", so `kafka-log-dirs.sh` died).
     pub fn encode_to_bytes(&self, version: i16) -> Result<BytesMut> {
+        let flexible = version >= 2;
         let mut buffer = BytesMut::new();
+        let put_len = |buffer: &mut BytesMut, len: usize| {
+            if flexible {
+                ProtocolUtils::write_compact_array_len(buffer, len);
+            } else {
+                buffer.put_i32(len as i32);
+            }
+        };
+        let put_str = |buffer: &mut BytesMut, s: &str| {
+            if flexible {
+                ProtocolUtils::write_compact_string(buffer, Some(s));
+            } else {
+                buffer.put_i16(s.len() as i16);
+                buffer.put_slice(s.as_bytes());
+            }
+        };
 
-        // Throttle time
         buffer.put_i32(self.throttle_time_ms);
-
-        // Error code (v4+)
-        if version >= 4 {
+        if version >= 3 {
             buffer.put_i16(self.error_code);
         }
-
-        // Results array
-        if version >= 2 {
-            // Compact array
-            buffer.put_u8((self.results.len() + 1) as u8);
-        } else {
-            buffer.put_i32(self.results.len() as i32);
-        }
-
+        put_len(&mut buffer, self.results.len());
         for result in &self.results {
-            // Error code
             buffer.put_i16(result.error_code);
-
-            // Log dir
-            if version >= 2 {
-                // Compact string
-                let bytes = result.log_dir.as_bytes();
-                buffer.put_u8((bytes.len() + 1) as u8);
-                buffer.put_slice(bytes);
-            } else {
-                let bytes = result.log_dir.as_bytes();
-                buffer.put_i16(bytes.len() as i16);
-                buffer.put_slice(bytes);
-            }
-
-            // Topics array
-            if version >= 2 {
-                buffer.put_u8((result.topics.len() + 1) as u8);
-            } else {
-                buffer.put_i32(result.topics.len() as i32);
-            }
-
+            put_str(&mut buffer, &result.log_dir);
+            put_len(&mut buffer, result.topics.len());
             for topic in &result.topics {
-                // Topic name
-                if version >= 2 {
-                    let bytes = topic.topic.as_bytes();
-                    buffer.put_u8((bytes.len() + 1) as u8);
-                    buffer.put_slice(bytes);
-                } else {
-                    let bytes = topic.topic.as_bytes();
-                    buffer.put_i16(bytes.len() as i16);
-                    buffer.put_slice(bytes);
-                }
-
-                // Partitions array
-                if version >= 2 {
-                    buffer.put_u8((topic.partitions.len() + 1) as u8);
-                } else {
-                    buffer.put_i32(topic.partitions.len() as i32);
-                }
-
+                put_str(&mut buffer, &topic.topic);
+                put_len(&mut buffer, topic.partitions.len());
                 for partition in &topic.partitions {
                     buffer.put_i32(partition.partition);
                     buffer.put_i64(partition.size);
                     buffer.put_i64(partition.offset_lag);
-
-                    // is_future_key (v1+)
-                    if version >= 1 {
-                        buffer.put_i8(if partition.is_future_key { 1 } else { 0 });
-                    }
-
-                    // Tagged fields in v2+
-                    if version >= 2 {
-                        buffer.put_u8(0);  // No tagged fields
+                    buffer.put_i8(partition.is_future_key as i8);
+                    if flexible {
+                        buffer.put_u8(0); // tagged fields
                     }
                 }
-
-                // Tagged fields in v2+
-                if version >= 2 {
-                    buffer.put_u8(0);  // No tagged fields
+                if flexible {
+                    buffer.put_u8(0);
                 }
             }
-
-            // Total bytes and usable bytes (v4+)
             if version >= 4 {
                 buffer.put_i64(result.total_bytes);
                 buffer.put_i64(result.usable_bytes);
             }
-
-            // Tagged fields in v2+
-            if version >= 2 {
-                buffer.put_u8(0);  // No tagged fields
+            if flexible {
+                buffer.put_u8(0);
             }
         }
-
-        // Tagged fields in v2+
-        if version >= 2 {
-            buffer.put_u8(0);  // No tagged fields
+        if flexible {
+            buffer.put_u8(0);
         }
-
         Ok(buffer)
     }
 }
@@ -224,4 +185,50 @@ pub mod error_codes {
     pub const LOG_DIR_NOT_FOUND: i16 = 57;
     pub const NOT_CONTROLLER: i16 = 41;
     pub const UNKNOWN_SERVER_ERROR: i16 = -1;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kafka_protocol::protocol::Decodable;
+
+    /// Every version decodes with Kafka's own schema, to the last byte.
+    #[test]
+    fn response_matches_the_kafka_schema_at_every_version() {
+        let response = DescribeLogDirsResponse {
+            throttle_time_ms: 3,
+            error_code: 0,
+            results: vec![DescribeLogDirsResult {
+                error_code: 0,
+                log_dir: "/data".into(),
+                topics: (0..200)
+                    .map(|t| DescribeLogDirsTopicResult {
+                        topic: format!("topic-{t}"),
+                        partitions: vec![DescribeLogDirsPartitionResult {
+                            partition: 1,
+                            size: 4096,
+                            offset_lag: 0,
+                            is_future_key: false,
+                        }],
+                    })
+                    .collect(),
+                total_bytes: 1 << 40,
+                usable_bytes: 1 << 39,
+            }],
+        };
+        for version in 0..=4 {
+            let mut bytes = response.encode_to_bytes(version).unwrap().freeze();
+            let decoded = kafka_protocol::messages::DescribeLogDirsResponse::decode(&mut bytes, version)
+                .unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert!(bytes.is_empty(), "v{version}: {} bytes left over", bytes.len());
+            assert_eq!(decoded.throttle_time_ms, 3);
+            let dir = &decoded.results[0];
+            assert_eq!(dir.log_dir.as_str(), "/data", "v{version}");
+            assert_eq!(dir.topics.len(), 200, "v{version}");
+            assert_eq!(dir.topics[199].name.0.as_str(), "topic-199", "v{version}");
+            assert_eq!(dir.topics[0].partitions[0].partition_size, 4096, "v{version}");
+            if version >= 4 {
+                assert_eq!(dir.total_bytes, 1 << 40);
+            }
+        }
+    }
 }

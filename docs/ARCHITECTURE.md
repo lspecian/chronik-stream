@@ -49,7 +49,7 @@ Full Kafka wire protocol implementation with 19+ supported APIs:
 | API | Versions | Status |
 |-----|----------|--------|
 | Produce (0) | v0-v9 | Full support |
-| Fetch (1) | v0-v13 | Full support |
+| Fetch (1) | v0-v12 | Full support |
 | ListOffsets (2) | v0-v5 | Full support |
 | Metadata (3) | v0-v12 | Full support |
 | OffsetCommit (8) | v0-v7 | Full support |

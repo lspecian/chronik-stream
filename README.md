@@ -498,7 +498,7 @@ Chronik implements the Kafka wire protocol. The versions below are what the brok
 | API | Versions | API | Versions |
 |-----|----------|-----|----------|
 | Produce | v0-v9 | ApiVersions | v0-v4 |
-| Fetch | v0-v13 | CreateTopics | v0-v7 |
+| Fetch | v0-v12 | CreateTopics | v0-v7 |
 | ListOffsets | v0-v7 | DeleteTopics | v0-v3 |
 | Metadata | v0-v12 | CreatePartitions | v0-v1 |
 | OffsetCommit | v0-v8 | DeleteRecords | v0-v1 |

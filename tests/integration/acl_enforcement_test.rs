@@ -7,10 +7,8 @@
 //!
 //! These tests drive a real broker with a real client and assert *denials* —
 //! and, just as importantly, that the denial is legible to the client rather
-//! than an empty success. `ErrorHandler::build_error_response()` drops the error
-//! code for Produce and Fetch and emits an empty topics array, so a naive
-//! implementation makes a denied write look accepted; the handlers build their
-//! own per-topic denial to avoid exactly that.
+//! than an empty success: a denied write must never look accepted. The
+//! handlers build their own per-topic denial.
 
 mod common;
 

@@ -18,6 +18,10 @@ path = "src/bin/searchbench_load.rs"
 name = "describe-configs-probe"
 path = "src/bin/describe_configs_probe.rs"
 
+[[bin]]
+name = "wire-probe"
+path = "src/bin/wire_probe.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }
@@ -44,6 +48,11 @@ parquet = { version = "59", features = ["snap", "zstd", "lz4"] }
 prometheus = { version = "0.14", optional = true }
 axum = { workspace = true, optional = true }
 lazy_static = { version = "1.5", optional = true }
+
+# Kafka wire schemas (wire-probe decodes answers with them)
+kafka-protocol = { version = "0.15.1", default-features = false, features = ["broker", "client", "messages_enums"] }
+bytes = "1"
+uuid = "1"
 
 # Utilities
 anyhow = "1.0"

@@ -921,10 +921,11 @@ impl GroupManager {
         }
     }
 
-    /// Check if member is rejoining and create/update member
+    /// Check if member is rejoining and create/update member. Returns whether
+    /// it was already a member, and whether its protocols (names and
+    /// metadata) differ from what it joined with last time.
     ///
     /// Preserves owned partitions for cooperative sticky rebalance.
-    /// Complexity: < 15 (member creation + partition preservation)
     fn check_rejoin_and_create_member(
         group: &mut ConsumerGroup,
         member_id: &str,
@@ -933,16 +934,19 @@ impl GroupManager {
         session_timeout: Duration,
         rebalance_timeout: Duration,
         protocols: &[(String, Vec<u8>)],
-    ) -> Result<bool> {
-        // Check if this is a rejoin
-        let is_rejoin = group.members.contains_key(member_id);
+    ) -> Result<(bool, bool)> {
+        let previous = group.members.get(member_id).map(|m| m.protocols.clone());
+        let is_rejoin = previous.is_some();
+        let protocols_changed = previous.is_some_and(|p| p.as_slice() != protocols);
 
-        // Parse subscription from protocols
-        let subscription = if let Some((_, metadata)) = protocols.first() {
-            parse_subscription_metadata(metadata)?
-        } else {
-            vec![]
-        };
+        // The topics the member subscribes to, if its protocol metadata is a
+        // consumer subscription. Kafka treats this metadata as opaque bytes:
+        // other protocol types (Connect, custom clients) send their own, and
+        // an empty or foreign one must not fail the join.
+        let subscription = protocols
+            .first()
+            .and_then(|(_, metadata)| parse_subscription_metadata(metadata).ok())
+            .unwrap_or_default();
 
         // Create or update member
         let mut member = GroupMember::new(
@@ -963,14 +967,15 @@ impl GroupManager {
         }
 
         group.add_member(member);
-        Ok(is_rejoin)
+        Ok((is_rejoin, protocols_changed))
     }
 
-    /// Trigger rebalance when new member joins stable group
+    /// Trigger a rebalance because a member joined, or rejoined with other
+    /// protocols, a group that had formed (Stable, or waiting on SyncGroup).
     ///
-    /// Notifies existing members with REBALANCE_IN_PROGRESS error,
-    /// then triggers rebalance with forced redistribution.
-    /// Complexity: < 20 (notification loop + rebalance trigger)
+    /// Notifies existing members with REBALANCE_IN_PROGRESS error, in
+    /// JoinGroup and in SyncGroup, then triggers rebalance with forced
+    /// redistribution.
     async fn trigger_rebalance_for_new_member(
         group: &mut ConsumerGroup,
         group_id: &str,
@@ -980,8 +985,15 @@ impl GroupManager {
             group_id = %group_id,
             member_id = %new_member_id,
             member_count = group.members.len(),
-            "New member joining stable group - triggering rebalance and notifying existing members"
+            state = ?group.state,
+            "Member joining a formed group - triggering rebalance and notifying existing members"
         );
+
+        // Members waiting in SyncGroup for this generation's assignment
+        // (CompletingRebalance) rejoin instead, as in Kafka.
+        for (_, tx) in group.pending_sync_futures.lock().await.drain() {
+            let _ = tx.send(SyncGroupResponse { error_code: 27, assignment: Vec::new() }); // REBALANCE_IN_PROGRESS
+        }
 
         // BEFORE triggering rebalance, send REBALANCE_IN_PROGRESS to existing members
         // This ensures they know to rejoin with fresh JoinGroup requests
@@ -1168,7 +1180,7 @@ impl GroupManager {
         };
 
         // Phase 2: Create/update member and check if rejoin
-        let is_rejoin = {
+        let (is_rejoin, protocols_changed) = {
             let mut groups = self.groups.write().await;
             let group = groups.get_mut(&group_id)
                 .ok_or_else(|| Error::Internal("Group not found".into()))?;
@@ -1183,13 +1195,18 @@ impl GroupManager {
             )?
         };
 
-        // Phase 3: Trigger rebalance if new member joins stable group
+        // Phase 3: a new member, or a member with other protocols, joining a
+        // formed group (Stable, or waiting on SyncGroup) starts a new
+        // rebalance, as in Kafka. Up to v2.23.5 only a Stable group did: a
+        // member joining while the group waited on SyncGroup (two consumers
+        // starting together) was refused with an internal error.
         let group_state = {
             let mut groups = self.groups.write().await;
             let group = groups.get_mut(&group_id)
                 .ok_or_else(|| Error::Internal("Group not found".into()))?;
 
-            if group.state == GroupState::Stable && !is_rejoin {
+            let formed = matches!(group.state, GroupState::Stable | GroupState::CompletingRebalance);
+            if formed && (!is_rejoin || protocols_changed) {
                 Self::trigger_rebalance_for_new_member(group, &group_id, &resolved_member_id).await;
             }
 
@@ -1207,8 +1224,8 @@ impl GroupManager {
                     rebalance_timeout,
                 ).await
             }
-            GroupState::Stable => {
-                // Immediate response for rejoining member
+            GroupState::Stable | GroupState::CompletingRebalance => {
+                // A known member rejoining unchanged: this generation's answer.
                 let groups = self.groups.read().await;
                 let group = groups.get(&group_id)
                     .ok_or_else(|| Error::Internal("Group not found".into()))?;
@@ -2119,14 +2136,20 @@ impl GroupManager {
             },
             _ => (0, None, node_id, host.to_string(), port),
         };
-        let coordinator = chronik_protocol::find_coordinator_types::Coordinator {
-            key: request.key,
-            node_id,
-            host: host.clone(),
-            port,
-            error_code,
-            error_message: error_message.clone(),
-        };
+        // One broker coordinates every group and transactional id, so every
+        // key of a batched (v4) lookup gets the same answer.
+        let coordinators = request
+            .keys
+            .into_iter()
+            .map(|key| chronik_protocol::find_coordinator_types::Coordinator {
+                key,
+                node_id,
+                host: host.clone(),
+                port,
+                error_code,
+                error_message: error_message.clone(),
+            })
+            .collect();
 
         Ok(chronik_protocol::find_coordinator_types::FindCoordinatorResponse {
             throttle_time_ms: 0,
@@ -2137,7 +2160,7 @@ impl GroupManager {
             host,
             port,
             // v4+ fields
-            coordinators: vec![coordinator],
+            coordinators,
         })
     }
 }
@@ -2399,7 +2422,21 @@ mod tests {
     }
 
     fn find(key: &str) -> chronik_protocol::find_coordinator_types::FindCoordinatorRequest {
-        chronik_protocol::find_coordinator_types::FindCoordinatorRequest { key: key.into(), key_type: 0 }
+        chronik_protocol::find_coordinator_types::FindCoordinatorRequest { keys: vec![key.into()], key_type: 0 }
+    }
+
+    /// A batched lookup (v4, KIP-699) is answered for every key, each with
+    /// the coordinating broker. Up to v2.23.5 only the first key was answered.
+    #[tokio::test]
+    async fn a_batched_lookup_answers_every_key() {
+        let m = manager_with(Some(false));
+        let request = chronik_protocol::find_coordinator_types::FindCoordinatorRequest {
+            keys: vec!["ga".into(), "gb".into(), "gc".into()],
+            key_type: 0,
+        };
+        let r = m.handle_find_coordinator(request, 1, "broker-1", 9092).unwrap();
+        let answered: Vec<_> = r.coordinators.iter().map(|c| (c.key.as_str(), c.node_id, c.error_code)).collect();
+        assert_eq!(answered, vec![("ga", 2, 0), ("gb", 2, 0), ("gc", 2, 0)]);
     }
 
     /// Another broker coordinates: FindCoordinator names it, and the group APIs
@@ -2523,9 +2560,8 @@ mod tests {
 
     /// Join one member and complete its SyncGroup, leaving the group Stable.
     ///
-    /// The sync is not incidental: JoinGroup rejects `CompletingRebalance`, so a
-    /// second member cannot join until the first has synced — the same order a
-    /// real client follows.
+    /// The sync leaves the group Stable, so the next member's join starts a
+    /// rebalance from a formed group, the order a real client follows.
     async fn join_one(manager: &Arc<GroupManager>, group_id: &str, client: &str) -> String {
         let mut subscription = Vec::new();
         subscription.extend_from_slice(&0i16.to_be_bytes());
@@ -2560,6 +2596,108 @@ mod tests {
             .unwrap();
 
         joined.member_id
+    }
+
+    fn subscription_to(topic: &str) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend_from_slice(&0i16.to_be_bytes());
+        s.extend_from_slice(&1i32.to_be_bytes());
+        s.extend_from_slice(&(topic.len() as i16).to_be_bytes());
+        s.extend_from_slice(topic.as_bytes());
+        s.extend_from_slice(&(-1i32).to_be_bytes()); // no user data
+        s
+    }
+
+    async fn join(manager: &Arc<GroupManager>, member: Option<String>, client: &str, metadata: Vec<u8>) -> Result<JoinGroupResponse> {
+        manager
+            .join_group(
+                "g".to_string(),
+                member,
+                client.to_string(),
+                "localhost".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                "consumer".to_string(),
+                vec![("range".to_string(), metadata)],
+                None,
+            )
+            .await
+    }
+
+    /// A member joining while the group waits on SyncGroup (two consumers
+    /// starting together) starts a new rebalance, as in Kafka: the waiting
+    /// member is told to rejoin and both end up in one generation. Up to
+    /// v2.23.5 the join was refused with an internal error (`Invalid group
+    /// state: CompletingRebalance`) and the refused member stayed in the group.
+    #[tokio::test]
+    async fn a_join_while_the_group_awaits_sync_starts_a_new_rebalance() {
+        let manager = Arc::new(GroupManager::new(Arc::new(InMemoryMetadataStore::new())));
+        manager.get_or_create_group("g".to_string(), "consumer".to_string()).await.unwrap();
+
+        let first = join(&manager, None, "c1", subscription_to("t")).await.unwrap();
+        assert_eq!(first.error_code, 0);
+
+        // c2 joins before c1 has synced; its join waits for the rebalance.
+        let m = manager.clone();
+        let second = tokio::spawn(async move { join(&m, None, "c2", subscription_to("t")).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // c1's sync for the old generation is refused, so it rejoins.
+        let sync = manager
+            .sync_group("g".to_string(), first.generation_id, first.member_id.clone(), 0, Some(vec![]))
+            .await
+            .unwrap();
+        assert!(
+            sync.error_code == 27 || sync.error_code == 22,
+            "old-generation sync must be told to rejoin, got {}",
+            sync.error_code
+        );
+        let rejoined = tokio::time::timeout(Duration::from_secs(20), join(&manager, Some(first.member_id.clone()), "c1", subscription_to("t")))
+            .await
+            .expect("c1's rejoin completes")
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(20), second)
+            .await
+            .expect("c2's join completes")
+            .unwrap()
+            .expect("c2's join is not refused");
+        assert_eq!(rejoined.error_code, 0);
+        assert_eq!(second.error_code, 0);
+        assert_eq!(rejoined.generation_id, second.generation_id, "both in one generation");
+        assert!(rejoined.generation_id > first.generation_id);
+        let groups = manager.groups.read().await;
+        assert_eq!(groups["g"].members.len(), 2);
+    }
+
+    /// A member that rejoins a formed group with other protocol metadata (a
+    /// changed subscription) starts a rebalance; unchanged, it gets this
+    /// generation's answer at once.
+    #[tokio::test]
+    async fn a_rejoin_starts_a_rebalance_only_when_the_subscription_changed() {
+        let manager = Arc::new(GroupManager::new(Arc::new(InMemoryMetadataStore::new())));
+        manager.get_or_create_group("g".to_string(), "consumer".to_string()).await.unwrap();
+        let first = join(&manager, None, "c1", subscription_to("t")).await.unwrap();
+
+        let same = join(&manager, Some(first.member_id.clone()), "c1", subscription_to("t")).await.unwrap();
+        assert_eq!((same.error_code, same.generation_id), (0, first.generation_id));
+
+        let changed = tokio::time::timeout(Duration::from_secs(20), join(&manager, Some(first.member_id.clone()), "c1", subscription_to("u")))
+            .await
+            .expect("the changed rejoin completes")
+            .unwrap();
+        assert_eq!(changed.error_code, 0);
+        assert!(changed.generation_id > first.generation_id, "a changed subscription rebalances");
+    }
+
+    /// A member whose protocol metadata is not a consumer subscription
+    /// (Connect, custom clients) joins: Kafka treats it as opaque bytes. Up to
+    /// v2.23.5 the join failed ("Failed to read subscription version").
+    #[tokio::test]
+    async fn a_join_with_foreign_protocol_metadata_is_accepted() {
+        let manager = Arc::new(GroupManager::new(Arc::new(InMemoryMetadataStore::new())));
+        manager.get_or_create_group("g".to_string(), "connect".to_string()).await.unwrap();
+        let joined = join(&manager, None, "c1", Vec::new()).await.unwrap();
+        assert_eq!(joined.error_code, 0);
     }
 
     /// RP-13: a member that leaves is gone from the group immediately.

@@ -62,7 +62,7 @@ async fn test_version_downgrade_handling() {
     // Test cases: (API, high_version, low_version)
     let downgrade_tests = vec![
         (ApiKey::Produce, 9, 0),
-        (ApiKey::Fetch, 13, 0),
+        (ApiKey::Fetch, 12, 0),
         (ApiKey::Metadata, 12, 0),
         (ApiKey::ApiVersions, 3, 0),
     ];
@@ -108,12 +108,7 @@ async fn test_unsupported_version_handling() {
             request.put_i16(4);
             request.put_slice(b"test");
             
-            let result = handler.handle_request(&request).await;
-            assert!(
-                result.is_ok(), // Should return error response, not fail
-                "Should handle too-low version for {}",
-                api_key as i16
-            );
+            check_unsupported(api_key, handler.handle_request(&request).await);
         }
         
         // Test version too high
@@ -124,11 +119,24 @@ async fn test_unsupported_version_handling() {
         request.put_i16(4);
         request.put_slice(b"test");
         
-        let result = handler.handle_request(&request).await;
+        check_unsupported(api_key, handler.handle_request(&request).await);
+    }
+}
+
+/// An unsupported version: ApiVersions answers v0 with UNSUPPORTED_VERSION
+/// (and the list); any other API fails with the marker, and the connection
+/// is closed, as Kafka does.
+fn check_unsupported(api_key: ApiKey, result: chronik_common::Result<chronik_protocol::handler::Response>) {
+    use bytes::Buf;
+    if api_key == ApiKey::ApiVersions {
+        let response = result.expect("ApiVersions is answered");
+        let mut body = response.body.clone();
+        assert_eq!(body.get_i16(), 35, "UNSUPPORTED_VERSION");
+    } else {
+        let error = result.err().unwrap_or_else(|| panic!("{api_key:?}: answered"));
         assert!(
-            result.is_ok(), // Should return error response, not fail
-            "Should handle too-high version for {}",
-            api_key as i16
+            error.to_string().contains(chronik_protocol::handler::UNSUPPORTED_VERSION_MARKER),
+            "{api_key:?}: {error}"
         );
     }
 }
@@ -328,8 +336,8 @@ fn verify_api_versions_response_format(body: &[u8], version: i16) {
     use bytes::Buf;
     let mut buf = body;
 
-    // correlation_id lives in the wire header, NOT the body. Field orders below match
-    // chronik's ApiVersions encoder.
+    // correlation_id lives in the wire header, NOT the body. Field orders below are
+    // Kafka's ApiVersionsResponse schema.
     match version {
         0 => {
             // v0: error_code, then the versions array (i32 length + 6-byte entries).
@@ -339,12 +347,14 @@ fn verify_api_versions_response_format(body: &[u8], version: i16) {
             assert!(array_len > 0, "Should have API versions");
         }
         1..=2 => {
-            // v1-2: throttle_time_ms, error_code, versions array.
-            let _throttle = buf.get_i32();
+            // v1-2: error_code, versions array, then throttle_time_ms.
             let error_code = buf.get_i16();
             assert_eq!(error_code, 0, "Error code should be 0");
             let array_len = buf.get_i32();
             assert!(array_len > 0, "Should have API versions");
+            buf.advance(array_len as usize * 6);
+            let _throttle = buf.get_i32();
+            assert!(buf.is_empty(), "nothing after throttle_time_ms");
         }
         3 => {
             // v3 (flexible): error_code, then a compact array (varint length + 1).
