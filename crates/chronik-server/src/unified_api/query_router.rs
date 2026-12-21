@@ -33,6 +33,20 @@ pub use chronik_search::api::{HitsInfo, SearchResponse, ShardInfo, TotalHits};
 /// Receiving nodes with depth >= 1 execute locally only (no further fan-out).
 pub const DEPTH_HEADER: &str = "X-Chronik-Depth";
 
+/// Asks a node to answer a forwarded `/_sql` query alone, from every partition
+/// it holds a copy of, not only those it leads. Sent to a node holding an
+/// in-sync copy of everything the query reads, for a query whose per-node
+/// results cannot be combined (`SqlMerge::Unsupported`).
+pub const SCOPE_HEADER: &str = "X-Chronik-Scope";
+/// The [`SCOPE_HEADER`] value: every partition this node holds.
+pub const SCOPE_REPLICAS: &str = "replicas";
+
+/// Whether a forwarded request asks this node to answer from all its copies.
+pub fn is_replica_scope(headers: &HeaderMap) -> bool {
+    is_forwarded_request(headers)
+        && headers.get(SCOPE_HEADER).and_then(|v| v.to_str().ok()) == Some(SCOPE_REPLICAS)
+}
+
 /// Check if this request was forwarded from another node (should not fan out further).
 pub fn is_forwarded_request(headers: &HeaderMap) -> bool {
     headers
@@ -88,6 +102,9 @@ pub struct PartitionMap {
     pub leaders: HashMap<String, HashMap<u32, u64>>,
     /// topic -> partition -> all replica node IDs
     pub replicas: HashMap<String, HashMap<u32, Vec<u64>>>,
+    /// topic -> partition -> the replicas holding its committed records: the
+    /// published in-sync set, or the leader alone while none is published.
+    pub in_sync: HashMap<String, HashMap<u32, Vec<u64>>>,
 }
 
 /// Configuration for query routing behavior.
@@ -267,12 +284,20 @@ impl QueryRouter {
                 // Build new leader/replica maps, then insert (avoids double mutable borrow)
                 let mut new_leaders = HashMap::new();
                 let mut new_replicas = HashMap::new();
+                let mut new_in_sync = HashMap::new();
                 for assignment in &assignments {
                     new_leaders.insert(assignment.partition, assignment.leader_id);
                     new_replicas.insert(assignment.partition, assignment.replicas.clone());
+                    let in_sync = if assignment.isr.is_empty() {
+                        vec![assignment.leader_id]
+                    } else {
+                        assignment.isr.clone()
+                    };
+                    new_in_sync.insert(assignment.partition, in_sync);
                 }
                 map.leaders.insert(topic.to_string(), new_leaders);
                 map.replicas.insert(topic.to_string(), new_replicas);
+                map.in_sync.insert(topic.to_string(), new_in_sync);
                 debug!(
                     topic = topic,
                     partitions = assignments.len(),
@@ -341,6 +366,109 @@ impl QueryRouter {
                 .map(|(partition, _)| *partition as i32)
                 .collect(),
         )
+    }
+
+    /// Partitions of `topic` this node holds a copy of, led or followed.
+    ///
+    /// What a node reads when it answers a whole query alone
+    /// ([`Self::holders_of_all`]). `None` when the topic is not mapped.
+    pub async fn replica_partitions(&self, topic: &str) -> Option<HashSet<i32>> {
+        let map = self.partition_map.read().await;
+        let replicas = map.replicas.get(topic)?;
+        Some(
+            replicas
+                .iter()
+                .filter(|(_, nodes)| nodes.contains(&self.self_node_id))
+                .map(|(partition, _)| *partition as i32)
+                .collect(),
+        )
+    }
+
+    /// Nodes holding an in-sync copy of every partition of every topic in
+    /// `topics`, this node first, then by id.
+    ///
+    /// Such a node can answer a query alone, from its own copies, instead of
+    /// each node answering for the partitions it leads: the way to run what
+    /// per-node results cannot be combined into (a join, a window, a distinct
+    /// count). In sync means in the partition's published in-sync set, or its
+    /// leader while none is published. Empty when a topic is not mapped or no
+    /// node holds everything.
+    pub async fn holders_of_all(&self, topics: &HashSet<String>) -> Vec<u64> {
+        let map = self.partition_map.read().await;
+        let mut candidates: Option<HashSet<u64>> = None;
+        for topic in topics {
+            let Some(partitions) = map.in_sync.get(topic) else {
+                return Vec::new();
+            };
+            for in_sync in partitions.values() {
+                let here: HashSet<u64> = in_sync.iter().copied().collect();
+                candidates = Some(match candidates {
+                    None => here,
+                    Some(c) => c.intersection(&here).copied().collect(),
+                });
+            }
+        }
+        let mut holders: Vec<u64> = candidates.unwrap_or_default().into_iter().collect();
+        holders.sort_by_key(|node| (*node != self.self_node_id, *node));
+        holders
+    }
+
+    /// This node's id.
+    pub fn self_node_id(&self) -> u64 {
+        self.self_node_id
+    }
+
+    /// The peer with this node id, if it is a known peer.
+    pub fn peer(&self, node_id: u64) -> Option<PeerNode> {
+        self.peers().iter().find(|p| p.node_id == node_id).cloned()
+    }
+
+    /// POST `request_body` to one peer's `path`, marked as forwarded, with
+    /// `headers` added. A peer that answered with an error status hands back
+    /// that status and body ([`PeerAnswer::Status`]), so the caller can tell a
+    /// refusal it should pass on from a node that could not answer at all.
+    pub async fn post_peer<Req, Resp>(
+        &self,
+        path: &str,
+        request_body: &Req,
+        peer: &PeerNode,
+        headers: &[(&str, &str)],
+    ) -> Result<Resp, PeerAnswer>
+    where
+        Req: serde::Serialize + Send + Sync,
+        Resp: serde::de::DeserializeOwned + Send + 'static,
+    {
+        let body = serde_json::to_vec(request_body)
+            .map_err(|e| PeerAnswer::Failed(format!("request body could not be serialized: {e}")))?;
+        let url = format!("{}{}", peer.url, path);
+        let mut request = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header(DEPTH_HEADER, "1");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        match request.body(body).send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<Resp>()
+                .await
+                .map_err(|e| PeerAnswer::Failed(format!("response could not be parsed: {e}"))),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                warn!(peer_id = peer.node_id, url = %url, status, "Peer returned error");
+                Err(PeerAnswer::Status { status, body })
+            }
+            Err(e) => {
+                warn!(peer_id = peer.node_id, url = %url, error = %e, "Peer request failed");
+                Err(PeerAnswer::Failed(if e.is_timeout() {
+                    format!("peer did not answer within the query timeout: {e}")
+                } else {
+                    format!("request failed: {e}")
+                }))
+            }
+        }
     }
 
     /// Node ids that lead at least one partition of any topic in `topics`.
@@ -444,47 +572,8 @@ impl QueryRouter {
             let body = body.clone();
             let peer_id = peer.node_id;
 
-            let handle = tokio::spawn(async move {
-                let start = Instant::now();
-                let result = client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header(DEPTH_HEADER, "1")
-                    .body(body)
-                    .send()
-                    .await;
-
-                match result {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Resp>().await {
-                        Ok(parsed) => {
-                            debug!(
-                                peer_id = peer_id,
-                                url = %url,
-                                latency_ms = start.elapsed().as_millis(),
-                                "Peer response received"
-                            );
-                            Ok(parsed)
-                        }
-                        Err(e) => {
-                            warn!(peer_id = peer_id, url = %url, error = %e, "Failed to parse peer response");
-                            Err(format!("response could not be parsed: {e}"))
-                        }
-                    },
-                    Ok(resp) => {
-                        let status = resp.status();
-                        warn!(peer_id = peer_id, url = %url, status = %status, "Peer returned error");
-                        Err(format!("peer returned HTTP {status}"))
-                    }
-                    Err(e) => {
-                        warn!(peer_id = peer_id, url = %url, error = %e, "Peer request failed");
-                        Err(if e.is_timeout() {
-                            format!("peer did not answer within the query timeout: {e}")
-                        } else {
-                            format!("request failed: {e}")
-                        })
-                    }
-                }
-            });
+            let handle =
+                tokio::spawn(async move { post_json::<Resp>(&client, url, body, peer_id, &[]).await });
 
             handles.push((peer.node_id, handle));
         }
@@ -512,6 +601,67 @@ impl QueryRouter {
 
         out
     }
+}
+
+/// POST a JSON body to a peer, marked as forwarded (so it answers alone), and
+/// parse its JSON answer; any failure as the reason it gives.
+async fn post_json<Resp>(
+    client: &Client,
+    url: String,
+    body: Vec<u8>,
+    peer_id: u64,
+    headers: &[(&str, &str)],
+) -> Result<Resp, String>
+where
+    Resp: serde::de::DeserializeOwned,
+{
+    let start = Instant::now();
+    let mut request = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header(DEPTH_HEADER, "1");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    match request.body(body).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Resp>().await {
+            Ok(parsed) => {
+                debug!(
+                    peer_id = peer_id,
+                    url = %url,
+                    latency_ms = start.elapsed().as_millis(),
+                    "Peer response received"
+                );
+                Ok(parsed)
+            }
+            Err(e) => {
+                warn!(peer_id = peer_id, url = %url, error = %e, "Failed to parse peer response");
+                Err(format!("response could not be parsed: {e}"))
+            }
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            warn!(peer_id = peer_id, url = %url, status = %status, "Peer returned error");
+            Err(format!("peer returned HTTP {status}"))
+        }
+        Err(e) => {
+            warn!(peer_id = peer_id, url = %url, error = %e, "Peer request failed");
+            Err(if e.is_timeout() {
+                format!("peer did not answer within the query timeout: {e}")
+            } else {
+                format!("request failed: {e}")
+            })
+        }
+    }
+}
+
+/// Why [`QueryRouter::post_peer`] has no answer.
+#[derive(Debug)]
+pub enum PeerAnswer {
+    /// The peer answered with this error status and body.
+    Status { status: u16, body: Vec<u8> },
+    /// The peer could not be reached, or its answer read.
+    Failed(String),
 }
 
 /// A peer that was asked and did not answer usefully.
@@ -859,6 +1009,9 @@ pub enum AggMerge {
     Sum,
     Min,
     Max,
+    /// An aggregate's accumulator state (`__chronik_partial_<f>`): the states
+    /// are merged by the aggregate's own accumulator (#213).
+    State,
 }
 
 /// Every aggregate the query engine can evaluate, lower-cased, aliases included.
@@ -910,6 +1063,12 @@ enum ColumnMerge {
     /// `median(x)` or `percentile_cont(x, q)`. Rebuilt from how often each
     /// value occurs. Carries the argument and the fraction.
     Quantile(String, f64),
+    /// An aggregate computed in two phases (`approx_distinct`,
+    /// `approx_percentile_cont`, `approx_median`, `first_value`,
+    /// `last_value`): the nodes return its accumulator's state, the
+    /// coordinator merges the states and evaluates them once (#213). Carries
+    /// the call the nodes run instead.
+    State(String),
     /// Anything else, with the reason to hand back to the caller.
     Refuse(String),
 }
@@ -965,6 +1124,16 @@ fn classify_projection(expr: &SqlExprRef<'_>) -> ColumnMerge {
                      only its own partitions, so a value held by two nodes is counted twice."
                 ));
             }
+            // Sketches and orderings: the nodes return the accumulator's state
+            // and the coordinator finishes it, as DataFusion does across the
+            // partitions of one query (#213).
+            if let Some(partial) = chronik_columnar::partial_agg::partial_name(&name) {
+                let mut call = f.clone();
+                call.name = chronik_columnar::datafusion::sql::sqlparser::ast::ObjectName::from(vec![
+                    chronik_columnar::datafusion::sql::sqlparser::ast::Ident::new(partial),
+                ]);
+                return ColumnMerge::State(SqlExpr::Function(call).to_string());
+            }
             match name.as_str() {
                 "count" | "sum" => ColumnMerge::Mergeable(AggMerge::Sum),
                 "min" => ColumnMerge::Mergeable(AggMerge::Min),
@@ -983,13 +1152,13 @@ fn classify_projection(expr: &SqlExprRef<'_>) -> ColumnMerge {
                 // A quantile is not derivable from per-node quantiles, but it is
                 // derivable from how often each value occurs — and that is just
                 // counts, which do merge.
-                "median" | "approx_median" => match single_argument(f) {
+                "median" => match single_argument(f) {
                     Some(arg) => ColumnMerge::Quantile(arg, 0.5),
                     None => ColumnMerge::Refuse(
                         "median needs a single argument to count across nodes.".to_string(),
                     ),
                 },
-                "percentile_cont" | "approx_percentile_cont" => match quantile_arguments(f) {
+                "percentile_cont" => match quantile_arguments(f) {
                     Some((arg, q)) => ColumnMerge::Quantile(arg, q),
                     None => ColumnMerge::Refuse(format!(
                         "{name} can be merged across nodes only as {name}(column, <literal \
@@ -1092,6 +1261,29 @@ fn emit_derived_helpers(
     });
     Ok(())
 }
+/// Project an aggregate's state in place of its value (#213): the nodes run
+/// `call` (a `__chronik_partial_<f>`), the merge combines the states and the
+/// finish evaluates them under `output`.
+fn emit_state_helper(
+    projection: &mut Vec<chronik_columnar::datafusion::sql::sqlparser::ast::SelectItem>,
+    how: &mut Vec<Option<AggMerge>>,
+    derived: &mut Vec<DerivedColumn>,
+    output: &str,
+    call: &str,
+) -> Result<(), String> {
+    let helper = format!("__chronik_state_{}", derived.len());
+    projection.push(parse_projection_item(call, &helper)?);
+    how.push(Some(AggMerge::State));
+    derived.push(DerivedColumn {
+        output: output.to_string(),
+        kind: Derived::State,
+        sum: helper,
+        count: String::new(),
+        sum_sq: None,
+    });
+    Ok(())
+}
+
 /// The SQL sent to each node, how to merge each column, the derived columns,
 /// and the SQL the coordinator runs over the merged rows.
 type RewrittenAggregate = (String, Vec<Option<AggMerge>>, Vec<DerivedColumn>, String);
@@ -1151,6 +1343,9 @@ fn plan_computed(
                         arg,
                     )?;
                 }
+                ColumnMerge::State(call) => {
+                    emit_state_helper(&mut projection, &mut how, &mut derived, &name, call)?;
+                }
                 // These rewrite the query into something of a different shape —
                 // a frequency table, or de-duplicated values — which cannot be
                 // the same query as one carrying a computed column.
@@ -1191,6 +1386,9 @@ fn plan_computed(
                     kind,
                     &arg,
                 )?,
+                ColumnMerge::State(call) => {
+                    emit_state_helper(&mut projection, &mut how, &mut derived, &helper, &call)?
+                }
                 ColumnMerge::Refuse(why) => return Err(why),
                 _ => {
                     return Err(format!(
@@ -1258,7 +1456,7 @@ fn plan_quantile(
     }
     if columns
         .iter()
-        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..)))
+        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..) | ColumnMerge::State(_)))
     {
         return Err(
             "a quantile cannot be merged across nodes alongside another aggregate: the \
@@ -1395,7 +1593,7 @@ fn plan_distinct_count(
     // de-duplicated values rather than the rows.
     if columns
         .iter()
-        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..)))
+        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..) | ColumnMerge::State(_)))
     {
         return Err(
             "COUNT(DISTINCT ...) cannot be merged across nodes alongside another \
@@ -1490,6 +1688,19 @@ fn rewrite_projection_for_derived(
     let mut derived = Vec::new();
 
     for (idx, (item, class)) in select.projection.iter().zip(columns).enumerate() {
+        if let ColumnMerge::State(call) = class {
+            // Named by `alias_bare_projection` before this runs, as a derived
+            // column is.
+            let SelectItem::ExprWithAlias { alias, .. } = item else {
+                return Err(
+                    "this aggregate has to be given a name to be merged across nodes, because \
+                     the nodes are asked for its state instead. Write approx_distinct(x) AS n."
+                        .to_string(),
+                );
+            };
+            emit_state_helper(&mut projection, &mut how, &mut derived, &alias.value, call)?;
+            continue;
+        }
         let ColumnMerge::Derived(kind, arg) = class else {
             projection.push(item.clone());
             how.push(match class {
@@ -1909,11 +2120,14 @@ pub enum Derived {
     /// Population variance and its root: the `n` denominator.
     VarPopulation,
     StddevPopulation,
+    /// An aggregate's merged accumulator state, evaluated (#213). Its helper
+    /// is `sum`; `count` is unused.
+    State,
 }
 
 impl Derived {
     fn needs_squares(self) -> bool {
-        !matches!(self, Derived::Average)
+        !matches!(self, Derived::Average | Derived::State)
     }
 
     /// Rebuild the value from the combined totals.
@@ -1922,6 +2136,7 @@ impl Derived {
             return None;
         }
         match self {
+            Derived::State => None,
             Derived::Average => Some(sum / count),
             Derived::VarPopulation | Derived::StddevPopulation => {
                 // Clamped at zero: with floating point, a column of identical
@@ -1970,6 +2185,14 @@ fn finish_derived_rows(
 
     for row in rows.iter_mut() {
         for column in derived {
+            if column.kind == Derived::State {
+                let value = match row.remove(&column.sum) {
+                    Some(serde_json::Value::String(state)) => state_value(&state),
+                    _ => serde_json::Value::Null,
+                };
+                row.insert(column.output.clone(), value);
+                continue;
+            }
             let sum = row.get(&column.sum).and_then(serde_json::Value::as_f64);
             let count = row.get(&column.count).and_then(serde_json::Value::as_f64);
             let sum_sq = column
@@ -2016,6 +2239,23 @@ fn finish_derived_rows(
     }
     *columns = rebuilt;
 }
+/// An aggregate's value from its merged state, as the response carries it.
+fn state_value(state: &str) -> serde_json::Value {
+    match chronik_columnar::partial_agg::evaluate_state([state]) {
+        Ok(value) => match value.to_array() {
+            Ok(array) => super::sql_handler::arrow_value_to_json(&array, 0),
+            Err(e) => {
+                warn!(error = %e, "could not read an aggregate's value");
+                serde_json::Value::Null
+            }
+        },
+        Err(e) => {
+            warn!(error = %e, "could not evaluate a merged aggregate state");
+            serde_json::Value::Null
+        }
+    }
+}
+
 /// An aggregate or window call found inside an expression.
 enum AggCall {
     Aggregate,
@@ -2229,6 +2469,7 @@ pub fn sql_merge_strategy(sql: &str) -> SqlMerge {
                     | ColumnMerge::Quantile(..)
                     | ColumnMerge::DistinctCount(_)
                     | ColumnMerge::Derived(..)
+                    | ColumnMerge::State(_)
             )
         });
     let base: &chronik_columnar::datafusion::sql::sqlparser::ast::Query = query;
@@ -2374,7 +2615,7 @@ pub fn sql_merge_strategy(sql: &str) -> SqlMerge {
     // directly. Leaving it out sent `SELECT AVG(x) AS a` down the row-wise path.
     let any_agg = columns
         .iter()
-        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..)));
+        .any(|c| matches!(c, ColumnMerge::Mergeable(_) | ColumnMerge::Derived(..) | ColumnMerge::State(_)));
 
     if grouped || select.distinct.is_some() {
         let Some(order_by) = resolve_order_by(query, select) else {
@@ -3694,6 +3935,18 @@ fn combine_numbers(
     b: &serde_json::Value,
     op: AggMerge,
 ) -> serde_json::Value {
+    if op == AggMerge::State {
+        return match (a.as_str(), b.as_str()) {
+            (Some(x), Some(y)) => match chronik_columnar::partial_agg::merge_states([x, y]) {
+                Ok(merged) => serde_json::Value::String(merged),
+                Err(e) => {
+                    warn!(error = %e, "could not merge two nodes' aggregate states");
+                    serde_json::Value::Null
+                }
+            },
+            _ => serde_json::Value::Null,
+        };
+    }
     // Integers stay integers: a summed COUNT rendered as 60.0 is a worse answer
     // than 60, and JSON has no separate integer type to fall back on.
     if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
@@ -3701,6 +3954,7 @@ fn combine_numbers(
             AggMerge::Sum => x.saturating_add(y),
             AggMerge::Min => x.min(y),
             AggMerge::Max => x.max(y),
+            AggMerge::State => x, // handled above
         };
         return serde_json::Value::from(out);
     }
@@ -3710,6 +3964,7 @@ fn combine_numbers(
             AggMerge::Sum => x + y,
             AggMerge::Min => x.min(y),
             AggMerge::Max => x.max(y),
+            AggMerge::State => x, // handled above
         };
         return serde_json::Number::from_f64(out)
             .map(serde_json::Value::Number)
@@ -3734,7 +3989,7 @@ fn combine_numbers(
         }
         // A SUM of values that are not numbers is not a query the engine
         // accepts, so there is nothing better to hand back than what came in.
-        AggMerge::Sum => a.clone(),
+        AggMerge::Sum | AggMerge::State => a.clone(),
     }
 }
 
@@ -4308,6 +4563,62 @@ mod partition_ownership_tests {
                 node
             );
         }
+    }
+
+    /// A router whose partitions have these in-sync sets.
+    fn router_in_sync(self_node_id: u64, topics: &[(&str, &[(u32, &[u64])])]) -> QueryRouter {
+        let router = router_with(self_node_id, &[]);
+        {
+            let mut map = router.partition_map.try_write().unwrap();
+            for (topic, partitions) in topics {
+                let in_sync: HashMap<u32, Vec<u64>> =
+                    partitions.iter().map(|(p, isr)| (*p, isr.to_vec())).collect();
+                let leaders: HashMap<u32, u64> =
+                    partitions.iter().map(|(p, isr)| (*p, isr[0])).collect();
+                map.replicas.insert(topic.to_string(), in_sync.clone());
+                map.leaders.insert(topic.to_string(), leaders);
+                map.in_sync.insert(topic.to_string(), in_sync);
+            }
+        }
+        router
+    }
+
+    fn topics(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// A node answers a whole query alone only if it holds an in-sync copy of
+    /// every partition of every topic the query reads; this node comes first.
+    #[tokio::test]
+    async fn holders_of_all_are_the_nodes_in_sync_everywhere() {
+        let all: &[u64] = &[1, 2, 3];
+        let router = router_in_sync(2, &[("m", &[(0, all), (1, all)]), ("tr", &[(0, all)])]);
+        assert_eq!(router.holders_of_all(&topics(&["m", "tr"])).await, vec![2, 1, 3]);
+
+        // Node 3 fell out of one partition's in-sync set, node 2 out of another's.
+        let router = router_in_sync(
+            2,
+            &[("m", &[(0, &[1, 2, 3]), (1, &[1, 3])]), ("tr", &[(0, &[3, 1])])],
+        );
+        assert_eq!(router.holders_of_all(&topics(&["m", "tr"])).await, vec![1, 3]);
+        assert_eq!(router.holders_of_all(&topics(&["tr"])).await, vec![1, 3]);
+
+        // Replication factor below the node count: nobody holds everything.
+        let router = router_in_sync(1, &[("m", &[(0, &[1, 2]), (1, &[2, 3]), (2, &[3, 1])])]);
+        assert!(router.holders_of_all(&topics(&["m"])).await.is_empty());
+
+        // A topic the map does not know: no one can be shown to hold it.
+        assert!(router.holders_of_all(&topics(&["m", "unknown"])).await.is_empty());
+    }
+
+    /// What a node answering alone reads: every partition it holds a copy of.
+    #[tokio::test]
+    async fn replica_partitions_are_led_and_followed_ones() {
+        let router = router_in_sync(2, &[("m", &[(0, &[1, 2]), (1, &[2, 3]), (2, &[3, 1])])]);
+        let held = router.replica_partitions("m").await.unwrap();
+        assert_eq!(held, [0, 1].into_iter().collect::<HashSet<i32>>());
+        assert_eq!(router.led_partitions("m").await.unwrap(), [1].into_iter().collect());
+        assert!(router.replica_partitions("unknown").await.is_none());
     }
 
     /// The three nodes' led sets must partition the topic: every partition
@@ -5138,10 +5449,8 @@ mod sql_merge_tests {
     #[test]
     fn aggregates_that_cannot_be_combined_are_refused() {
         for sql in [
-            "SELECT approx_distinct(x) AS d FROM t",
             "SELECT array_agg(x) AS a FROM t",
             "SELECT corr(x, y) AS c FROM t",
-            "SELECT first_value(x) AS f FROM t",
         ] {
             let _ = refusal(sql);
         }
@@ -5612,9 +5921,12 @@ mod sql_merge_tests {
     /// [`planner_name_tests`](super::planner_name_tests).
     #[test]
     fn a_quantile_needs_a_literal_fraction() {
-        assert!(
-            refusal("SELECT approx_percentile_cont(x, y) AS p FROM t").contains("literal fraction")
-        );
+        // The approximate one merges its sketch (#213); a fraction that is not
+        // a literal is refused by the engine itself, on one node as on three.
+        assert!(matches!(
+            sql_merge_strategy("SELECT approx_percentile_cont(x, y) AS p FROM t"),
+            SqlMerge::ScalarAggregate { .. } | SqlMerge::GroupedAggregate { .. }
+        ));
 
         let SqlMerge::GroupedAggregate { post, .. } = sql_merge_strategy("SELECT median(x) FROM t")
         else {
@@ -6764,5 +7076,211 @@ mod staging_type_tests {
     fn an_all_null_column_is_nullable() {
         let (_, nullable) = kind(&[serde_json::Value::Null, serde_json::Value::Null]);
         assert!(nullable);
+    }
+}
+
+/// Aggregates answered in two phases (#213): each node returns its
+/// accumulator's state, the coordinator merges the states and evaluates them.
+///
+/// Run end to end in process: three "nodes" each execute the planner's node
+/// query over their share of the rows (with the engine's UDFs registered, as a
+/// node has them), the answers are merged as the handler merges them, and the
+/// result is compared with one engine running the caller's query over every row.
+#[cfg(test)]
+mod state_merge_tests {
+    use super::*;
+    use chronik_columnar::datafusion::arrow::array::{Int64Array, StringArray};
+    use chronik_columnar::datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use chronik_columnar::datafusion::arrow::record_batch::RecordBatch;
+    use chronik_columnar::datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    /// `(k, v, ts)` rows: k cycles over four keys, v and ts follow the row.
+    fn rows(range: std::ops::Range<i64>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let k: Vec<String> = range.clone().map(|i| format!("k{}", i % 4)).collect();
+        let v: Vec<i64> = range.clone().map(|i| (i * 7919) % 1000).collect();
+        let ts: Vec<i64> = range.collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(k)),
+                Arc::new(Int64Array::from(v)),
+                Arc::new(Int64Array::from(ts)),
+            ],
+        )
+        .unwrap()
+    }
+
+    async fn run(batch: RecordBatch, sql: &str) -> SqlResponse {
+        let ctx = SessionContext::new();
+        chronik_columnar::udfs::register_udfs(&ctx).unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        let df = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let columns: Vec<String> =
+            df.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let batches = df.collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut out = Vec::new();
+        for b in &batches {
+            for r in 0..b.num_rows() {
+                let mut row = HashMap::new();
+                for (i, c) in columns.iter().enumerate() {
+                    row.insert(
+                        c.clone(),
+                        super::super::sql_handler::arrow_value_to_json(b.column(i), r),
+                    );
+                }
+                out.push(row);
+            }
+        }
+        SqlResponse {
+            columns,
+            row_count: out.len(),
+            rows: out,
+            execution_time_ms: 0,
+            truncated: false,
+            partial: false,
+            incomplete_nodes: Vec::new(),
+        }
+    }
+
+    /// The caller's query answered by three nodes holding 0..400, 400..700 and
+    /// 700..1200, merged as `execute_sql_inner` merges them.
+    async fn distributed(sql: &str) -> SqlResponse {
+        let strategy = sql_merge_strategy(sql);
+        let (node_sql, post) = match &strategy {
+            SqlMerge::ScalarAggregate { post, .. } | SqlMerge::GroupedAggregate { post, .. } => {
+                (post.node_sql.clone().unwrap_or_else(|| sql.to_string()), post.clone())
+            }
+            other => panic!("{sql} should merge, got {other:?}"),
+        };
+        let mut answers = Vec::new();
+        for range in [0..400, 400..700, 700..1200] {
+            answers.push(run(rows(range), &node_sql).await);
+        }
+        let first = answers.remove(0);
+        match strategy {
+            SqlMerge::ScalarAggregate { how, post } => {
+                let mut merged = merge_scalar_aggregate(first, answers, &how);
+                finish_derived(&mut merged, &post.derived);
+                apply_finish(&mut merged.rows, &post);
+                merged
+            }
+            SqlMerge::GroupedAggregate { how, .. } => {
+                let merged = merge_grouped_aggregate(first, answers, &how, &post, usize::MAX);
+                match post.finish_sql.as_deref() {
+                    None => merged,
+                    Some(finish_sql) => {
+                        let mut finished =
+                            run_finish_sql(merged, finish_sql, post.node_sql.as_deref())
+                                .await
+                                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                        apply_finish(&mut finished.rows, &post);
+                        finished
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn single(sql: &str) -> SqlResponse {
+        run(rows(0..1200), sql).await
+    }
+
+    fn num(row: &HashMap<String, serde_json::Value>, c: &str) -> f64 {
+        row.get(c)
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| panic!("{c} is not a number in {row:?}"))
+    }
+
+    #[test]
+    fn approximate_aggregates_are_planned_as_states() {
+        for sql in [
+            "SELECT approx_distinct(v) AS d FROM t",
+            "SELECT approx_median(v) AS m FROM t",
+            "SELECT approx_percentile_cont(v, 0.95) AS p FROM t",
+            "SELECT approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY v) AS p FROM t",
+            "SELECT last_value(v ORDER BY ts) AS l FROM t",
+            "SELECT k, first_value(v ORDER BY ts) AS f FROM t GROUP BY k",
+        ] {
+            let (how, post) = match sql_merge_strategy(sql) {
+                SqlMerge::ScalarAggregate { how, post } => {
+                    (how.into_iter().map(Some).collect::<Vec<_>>(), post)
+                }
+                SqlMerge::GroupedAggregate { how, post } => (how, post),
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert!(how.contains(&Some(AggMerge::State)), "{sql}: {how:?}");
+            let node_sql = post.node_sql.as_deref().unwrap_or_default();
+            assert!(node_sql.contains("__chronik_partial_"), "{sql}: {node_sql}");
+        }
+    }
+
+    /// The exact quantiles keep their exact path.
+    #[test]
+    fn exact_quantiles_are_not_states() {
+        let SqlMerge::GroupedAggregate { post, .. } =
+            sql_merge_strategy("SELECT median(v) AS m FROM t")
+        else {
+            panic!("median is answered");
+        };
+        assert!(post.quantile.is_some());
+    }
+
+    #[tokio::test]
+    async fn approx_distinct_matches_one_node() {
+        let sql = "SELECT k, approx_distinct(v) AS d, COUNT(*) AS n FROM t GROUP BY k ORDER BY k";
+        let (got, want) = (distributed(sql).await, single(sql).await);
+        assert_eq!(got.rows.len(), 4);
+        for (g, w) in got.rows.iter().zip(&want.rows) {
+            assert_eq!(g["k"], w["k"]);
+            assert_eq!(num(g, "n"), num(w, "n"));
+            // HyperLogLog registers merge exactly: the same sketch either way.
+            assert_eq!(num(g, "d"), num(w, "d"), "{g:?} vs {w:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn approx_percentiles_are_close_to_one_node() {
+        let sql = "SELECT approx_median(v) AS m, approx_percentile_cont(v, 0.9) AS p, \
+                   approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY v) AS q FROM t";
+        let (got, want) = (distributed(sql).await, single(sql).await);
+        for c in ["m", "p", "q"] {
+            let (g, w) = (num(&got.rows[0], c), num(&want.rows[0], c));
+            assert!((g - w).abs() <= 10.0, "{c}: {g} vs {w}");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_and_first_value_follow_their_ordering_across_nodes() {
+        // The last row by ts is on the third node, the first on the first.
+        let sql = "SELECT k, last_value(v ORDER BY ts) AS l, first_value(v ORDER BY ts) AS f \
+                   FROM t GROUP BY k ORDER BY k";
+        let (got, want) = (distributed(sql).await, single(sql).await);
+        assert_eq!(got.rows, want.rows);
+    }
+
+    #[tokio::test]
+    async fn a_state_inside_an_expression_is_finished() {
+        let sql = "SELECT k, ROUND(approx_percentile_cont(v, 0.5)) AS p, COUNT(*) AS n \
+                   FROM t GROUP BY k HAVING COUNT(*) > 0 ORDER BY p DESC LIMIT 2";
+        let (got, want) = (distributed(sql).await, single(sql).await);
+        assert_eq!(got.rows.len(), 2, "{:?}", got.rows);
+        for (g, w) in got.rows.iter().zip(&want.rows) {
+            assert!((num(g, "p") - num(w, "p")).abs() <= 10.0, "{g:?} vs {w:?}");
+            assert_eq!(num(g, "n"), num(w, "n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_matching_rows_answers_as_one_node_does() {
+        let sql = "SELECT approx_distinct(v) AS d, last_value(v ORDER BY ts) AS l FROM t WHERE v < 0";
+        let (got, want) = (distributed(sql).await, single(sql).await);
+        assert_eq!(got.rows, want.rows);
     }
 }

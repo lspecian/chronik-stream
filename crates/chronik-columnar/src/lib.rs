@@ -52,6 +52,7 @@ pub mod hot_vector_batcher;
 pub mod json_schema;
 pub mod projection;
 pub mod merge;
+pub mod partial_agg;
 
 // Re-exports
 pub use config::{ColumnarConfig, CompressionCodec, PartitioningStrategy};

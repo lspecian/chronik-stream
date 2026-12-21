@@ -13,12 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each node computed them over the partitions it leads (#209, #210). A window
   function inside a subquery restarted every window once per node: a `LAG`
   over 3,007 series found 9,543 first points. A topic joined to itself paired
-  only rows on the same node: 5,800 of 6,463 span pairs. These are now refused
-  with `DistributedQueryUnsupported`, as queries over two topics already were,
-  together with the other shapes that need rows of several nodes at once: any
-  join, a window function anywhere, a subquery used as a value (`IN`,
-  `EXISTS`, scalar), and an aggregate, `LIMIT` or `OFFSET` inside a subquery.
-  A node that leads every partition a query reads still answers it alone.
+  only rows on the same node: 5,800 of 6,463 span pairs. Such a query, and
+  every other shape that needs rows of several nodes at once (any join, a
+  window function anywhere, a subquery used as a value (`IN`, `EXISTS`,
+  scalar), an aggregate, `LIMIT` or `OFFSET` inside a subquery, more than one
+  topic), is now answered whole by one node that holds an in-sync copy of
+  every partition it reads: this node if it does, else one it forwards to.
+  It reads every copy it holds, led or followed, so a follower copy can trail
+  its leader by the replication delay; with replication factor = node count
+  every node qualifies. With no such node the query is refused with
+  `DistributedQueryUnsupported`, naming why. Two fixes on the way: tables in
+  a subquery used as a value (`(SELECT COUNT(*) FROM a) + (SELECT ... FROM
+  b)`) were not seen as read, and the live Parquet listing, cached per topic
+  for a second, was shared between queries over led partitions and over every
+  copy, so one could read the other's files.
+- Distributed `/_sql` refused `approx_distinct`, `approx_median`,
+  `approx_percentile_cont` (and its `WITHIN GROUP` form),
+  `approx_percentile_cont_with_weight`, `first_value` and `last_value`
+  (#213). Each node now returns its accumulator's state and the coordinator
+  merges the states with the engine's own accumulator, then evaluates once,
+  so the answer is what one node holding every row computes (percentiles as
+  approximate as there). They combine with `GROUP BY`, `HAVING`, `ORDER BY`,
+  other aggregates and expressions around them (`ROUND(approx_median(v))`).
 - Distributed `/_sql`: a computed column of two or more aggregates that was not
   the first projected failed with "No field named __chronik_inner_1_1_0"
   (#211; renaming its first aggregate's placeholder made the name the second
@@ -26,7 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed with "the merged result has no columns to finish over" (#212); it now
   answers as a single node does: one row (`COUNT` 0, the rest NULL) without
   `GROUP BY`, none with it. Test: `tests/cluster/e2e/sql_distributed_shapes.sh`
-  (v2.23.5: the window and join queries answered, the second-column query
+  (v2.23.5: the window and join queries answered wrong, the two-topic query
+  and the approximate aggregates were refused, the second-column query
   failed to plan).
 
 - Retention deleted nothing on a node whose search archives or Parquet files

@@ -10,22 +10,29 @@
 #        failed to plan: "No field named __chronik_inner_1_1_0";
 #   #212 a computed aggregate over no matching rows failed: "the merged result
 #        has no columns to finish over".
-# Now #209 and #210 are refused (DistributedQueryUnsupported) rather than
-# answered wrong, #211 and #212 answer as a single node does.
+# #211 and #212 now answer as a single node does. A query whose per-node
+# results cannot be combined (#209, #210, a query over two topics) is answered
+# by one node holding an in-sync copy of every partition it reads: this one,
+# or a peer the query is forwarded to; refused only when no node holds them
+# all. Up to v2.23.5 after #215 such queries were all refused.
 #
-# 3-node cluster, two 3-partition topics:
+# 3-node cluster:
 #   m:  30 series s00..s29 of 6 points (v = 0..5), point j of series i on
 #       partition (i + j) % 3, so every series has points on every partition;
-#   tr: 30 traces, the root span on partition i % 3, its child on (i + 1) % 3.
+#   tr: 30 traces, the root span on partition i % 3, its child on (i + 1) % 3;
+#   f:  one partition on nodes 2 and 3 only (queried through node 1, which
+#       holds none of it, so the query is forwarded);
+#   r:  3 partitions at replication factor 2, so no node holds them all.
 #
 # Usage: sql_distributed_shapes.sh <binary> <label>
-# Needs: kcat, jq.
+# Needs: kcat, jq, KAFKA_HOME (kafka-topics.sh).
 set -u
 BIN=${1:?binary under test}; LABEL=${2:?label}
+KAFKA_HOME=${KAFKA_HOME:?set KAFKA_HOME}
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
 B=localhost:9092,localhost:9093,localhost:9094
-M=shp_m_$$; TR=shp_tr_$$
+M=shp_m_$$; TR=shp_tr_$$; FW=shp_f_$$; R=shp_r_$$
 fail=0
 expect() {
   if [ "$2" = "$3" ]; then echo "  ok   $1: $2"
@@ -52,24 +59,52 @@ for p in 0 1 2; do
     [ $(((i + 1) % 3)) = $p ] && printf '{"trace_id":"t%02d","span_id":"c%02d","parent_span_id":"r%02d","name":"child"}\n' $i $i $i
   done | timeout 60 kcat -P -b $B -t $TR -p $p -X acks=all 2>/dev/null
 done
+KT="$KAFKA_HOME/bin/kafka-topics.sh --bootstrap-server localhost:9092"
+$KT --create --topic $FW --replica-assignment 2:3 >/dev/null 2>&1
+$KT --create --topic $R --partitions 3 --replication-factor 2 >/dev/null 2>&1
+sleep 3
+for i in $(seq 0 9); do printf '{"name":"f","v":%d,"ts":%d}\n' $i $((1000 + i)); done \
+  | timeout 60 kcat -P -b $B -t $FW -p 0 -X acks=all 2>/dev/null
+for p in 0 1 2; do printf '{"name":"r","v":%d,"ts":1000}\n' $p | timeout 60 kcat -P -b $B -t $R -p $p -X acks=all 2>/dev/null; done
 leaders=$(kcat -L -b $B -t $M 2>/dev/null | grep -o 'leader [0-9]*' | sort -u | wc -l)
 expect "$M partitions lead on three nodes" "$leaders" "3"
+expect "$FW lives on nodes 2 and 3" "$(kcat -L -b $B -t $FW 2>/dev/null | grep -o 'replicas: [0-9,]*' | tr -d ' ' | sed 's/,$//')" "replicas:2,3"
 # Wait until every record is queryable.
 for _ in $(seq 60); do
   [ "$(sql 1 "SELECT COUNT(*) AS c FROM $M WHERE name IS NOT NULL" | first)" = 180 ] \
-    && [ "$(sql 1 "SELECT COUNT(*) AS c FROM $TR WHERE span_id IS NOT NULL" | first)" = 60 ] && break
+    && [ "$(sql 1 "SELECT COUNT(*) AS c FROM $TR WHERE span_id IS NOT NULL" | first)" = 60 ] \
+    && [ "$(sql 1 "SELECT COUNT(*) AS c FROM $FW WHERE name IS NOT NULL" | first)" = 10 ] && break
   sleep 2
 done
+# Followers read their copies of the newest records a refresh later.
+sleep 3
 expect "all records queryable" "$(sql 1 "SELECT COUNT(*) AS c FROM $M WHERE name IS NOT NULL" | first)/$(sql 1 "SELECT COUNT(*) AS c FROM $TR WHERE span_id IS NOT NULL" | first)" "180/60"
 
 for n in 1 2 3; do
   echo "--- through node $n"
-  # #209: 30 first points, or a refusal; never a per-node count.
+  # #209: one first point per series, never one per node.
   r=$(sql $n "SELECT COUNT(*) AS first_points FROM (SELECT LAG(v) OVER (PARTITION BY name ORDER BY ts) AS prev FROM $M WHERE name IS NOT NULL) t WHERE prev IS NULL")
-  expect "#209 LAG in a subquery" "$(echo "$r" | kind)" "DistributedQueryUnsupported"
-  # #210: 30 pairs, or a refusal.
+  expect "#209 LAG in a subquery" "$(echo "$r" | first)" "30"
+  r=$(sql $n "SELECT name, SUM(v - prev) AS rise FROM (SELECT name, v, LAG(v) OVER (PARTITION BY name ORDER BY ts) AS prev FROM $M WHERE name IS NOT NULL) t GROUP BY name ORDER BY name LIMIT 1")
+  expect "#209 rate per series: s00 rises 5" "$(echo "$r" | jq -r '.rows[0].rise // .error' 2>/dev/null)" "5"
+  # #210: every child paired with its root.
   r=$(sql $n "SELECT COUNT(*) AS pairs FROM $TR c JOIN $TR p ON c.trace_id = p.trace_id AND c.parent_span_id = p.span_id")
-  expect "#210 self-join" "$(echo "$r" | kind)" "DistributedQueryUnsupported"
+  expect "#210 self-join" "$(echo "$r" | first)" "30"
+  # Two topics in one query.
+  r=$(sql $n "SELECT (SELECT COUNT(*) FROM $M WHERE name IS NOT NULL) + (SELECT COUNT(*) FROM $TR WHERE span_id IS NOT NULL) AS total")
+  expect "two topics" "$(echo "$r" | first)" "240"
+  # A window over a topic only nodes 2 and 3 hold: node 1 forwards it.
+  r=$(sql $n "SELECT COUNT(*) AS c FROM (SELECT LAG(v) OVER (ORDER BY ts) AS prev FROM $FW WHERE name IS NOT NULL) t WHERE prev IS NOT NULL")
+  expect "window over a topic on nodes 2 and 3" "$(echo "$r" | first)" "9"
+  # The holder's own refusal reaches the caller, not "no node answered".
+  r=$(sql $n "SELECT COUNT(*) AS c FROM (SELECT LAG(no_such_column) OVER (ORDER BY ts) AS prev FROM $FW) t")
+  expect "a forwarded query's error is the holder's" "$(echo "$r" | kind)" "QueryError"
+  # No node holds every partition: refused, not answered from part of them.
+  r=$(sql $n "SELECT COUNT(*) AS c FROM (SELECT LAG(v) OVER (ORDER BY ts) AS prev FROM $R WHERE name IS NOT NULL) t")
+  expect "no node holds every partition" "$(echo "$r" | kind)" "DistributedQueryUnsupported"
+  # ...but what merges is still answered there, from every partition's leader.
+  r=$(sql $n "SELECT approx_distinct(v) AS d, last_value(v ORDER BY v) AS l FROM $R WHERE name IS NOT NULL")
+  expect "#213 approx_distinct where no node holds everything" "$(echo "$r" | jq -c 'if .rows then [.rows[0].d, .rows[0].l] else .error end' 2>/dev/null)" "[3,2]"
   # #211: the mean of 0..5 by integer division, per series.
   r=$(sql $n "SELECT name, SUM(v) / COUNT(v) AS a FROM $M WHERE name IS NOT NULL GROUP BY name ORDER BY name")
   expect "#211 computed column second: rows" "$(echo "$r" | jq -r 'if .rows then (.rows | length) else .error end' 2>/dev/null)" "30"
@@ -84,6 +119,13 @@ for n in 1 2 3; do
   # What still merges: a mergeable aggregate over a plain subquery.
   r=$(sql $n "SELECT COUNT(*) AS c FROM (SELECT v FROM $M WHERE v >= 3) s")
   expect "plain subquery merges" "$(echo "$r" | first)" "90"
+  # #213: approximate aggregates and first/last values merge their states.
+  r=$(sql $n "SELECT approx_distinct(name) AS d FROM $M WHERE name IS NOT NULL")
+  expect "#213 approx_distinct" "$(echo "$r" | first)" "30"
+  r=$(sql $n "SELECT approx_median(v) AS m, approx_percentile_cont(0.9) WITHIN GROUP (ORDER BY v) AS p FROM $M WHERE name IS NOT NULL")
+  expect "#213 approx median and p90 in range" "$(echo "$r" | jq -r 'if .rows then ((.rows[0].m >= 2 and .rows[0].m <= 3) and (.rows[0].p >= 4 and .rows[0].p <= 5)) else .error end' 2>/dev/null)" "true"
+  r=$(sql $n "SELECT name, last_value(v ORDER BY ts) AS l, first_value(v ORDER BY ts) AS f, COUNT(*) AS c FROM $M WHERE name IS NOT NULL GROUP BY name ORDER BY name")
+  expect "#213 last/first value per series" "$(echo "$r" | jq -c 'if .rows then [(.rows | length), .rows[0].l, .rows[0].f, .rows[0].c] else .error end' 2>/dev/null)" "[30,5,0,6]"
 done
 
 panics=$(cat tests/cluster/logs/node*.log | grep -c panicked)

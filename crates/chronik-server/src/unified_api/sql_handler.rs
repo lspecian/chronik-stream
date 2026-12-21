@@ -130,52 +130,21 @@ fn sql_statement_limit(sql: &str) -> Option<usize> {
     }
 }
 
-/// Base table names referenced by a query's FROM/JOIN clauses (including one
-/// level of derived subqueries and set operations), lowercased with the
-/// internal `_hot`/`_cold` suffixes stripped so each maps back to a topic's
-/// sanitized name.
+/// Base table names a query reads, anywhere in it (FROM and JOIN clauses,
+/// derived tables, set operations, and subqueries used as values: scalar,
+/// `IN`, `EXISTS`), each once, lowercased with the internal `_hot`/`_cold`
+/// suffixes stripped so each maps back to a topic's sanitized name. A CTE's
+/// name may be among them; it matches no topic.
+///
+/// Up to v2.23.5 only FROM clauses were walked, so a topic read only inside a
+/// subquery used as a value was not counted.
 ///
 /// Returns `None` when the SQL cannot be parsed — the caller then keeps the
 /// existing behaviour rather than guessing at which topics are involved.
 fn referenced_base_tables(sql: &str) -> Option<Vec<String>> {
     use chronik_columnar::datafusion::sql::parser::{DFParser, Statement};
-    use chronik_columnar::datafusion::sql::sqlparser::ast::{
-        Query, Select, SetExpr, Statement as AstStatement, TableFactor,
-    };
-
-    fn walk_query(query: &Query, out: &mut Vec<String>) {
-        walk_setexpr(query.body.as_ref(), out);
-    }
-    fn walk_setexpr(body: &SetExpr, out: &mut Vec<String>) {
-        match body {
-            SetExpr::Select(select) => walk_select(select, out),
-            SetExpr::Query(q) => walk_query(q, out),
-            SetExpr::SetOperation { left, right, .. } => {
-                walk_setexpr(left, out);
-                walk_setexpr(right, out);
-            }
-            _ => {}
-        }
-    }
-    fn walk_select(select: &Select, out: &mut Vec<String>) {
-        for twj in &select.from {
-            walk_table_factor(&twj.relation, out);
-            for join in &twj.joins {
-                walk_table_factor(&join.relation, out);
-            }
-        }
-    }
-    fn walk_table_factor(tf: &TableFactor, out: &mut Vec<String>) {
-        match tf {
-            TableFactor::Table { name, .. } => {
-                if let Some(ident) = name.0.last().and_then(|p| p.as_ident()) {
-                    out.push(ident.value.clone());
-                }
-            }
-            TableFactor::Derived { subquery, .. } => walk_query(subquery, out),
-            _ => {}
-        }
-    }
+    use chronik_columnar::datafusion::sql::sqlparser::ast::{visit_relations, Statement as AstStatement};
+    use std::ops::ControlFlow;
 
     let statements = DFParser::parse_sql(sql).ok()?;
     let statement = statements.front()?;
@@ -186,21 +155,22 @@ fn referenced_base_tables(sql: &str) -> Option<Vec<String>> {
         return None;
     };
 
-    let mut raw = Vec::new();
-    walk_query(query, &mut raw);
-
-    Some(
-        raw.into_iter()
-            .map(|t| {
-                let lower = t.to_lowercase();
-                lower
-                    .strip_suffix("_hot")
-                    .or_else(|| lower.strip_suffix("_cold"))
-                    .unwrap_or(&lower)
-                    .to_string()
-            })
-            .collect(),
-    )
+    let mut out: Vec<String> = Vec::new();
+    let _: ControlFlow<()> = visit_relations(query.as_ref(), |name| {
+        if let Some(ident) = name.0.last().and_then(|p| p.as_ident()) {
+            let lower = ident.value.to_lowercase();
+            let base = lower
+                .strip_suffix("_hot")
+                .or_else(|| lower.strip_suffix("_cold"))
+                .unwrap_or(&lower)
+                .to_string();
+            if !out.contains(&base) {
+                out.push(base);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    Some(out)
 }
 
 fn default_timeout() -> u64 {
@@ -253,6 +223,13 @@ struct TopicParquetSource {
     ownership: Option<std::sync::Arc<dyn chronik_columnar::PartitionOwnership>>,
 }
 
+tokio::task_local! {
+    /// Set while this node answers a whole query alone ([`answer_on_one_node`]):
+    /// the providers then read every partition it holds a copy of instead of
+    /// only those it leads.
+    static REPLICA_SCOPE: ();
+}
+
 /// Answers "which partitions of this topic does this node lead?" for the query
 /// layer, from the router's partition map.
 ///
@@ -281,6 +258,16 @@ impl std::fmt::Debug for LeadPartitions {
 #[async_trait::async_trait]
 impl chronik_columnar::PartitionOwnership for LeadPartitions {
     async fn owned_partitions(&self, topic: &str) -> Option<HashSet<i32>> {
+        // A query this node answers alone reads every partition it holds.
+        if REPLICA_SCOPE.try_with(|_| ()).is_ok() {
+            if let Some(held) = self.router.replica_partitions(topic).await {
+                return Some(held);
+            }
+            self.router
+                .refresh_partition_map(self.metadata_store.as_ref(), topic)
+                .await;
+            return self.router.replica_partitions(topic).await;
+        }
         if let Some(led) = self.router.led_partitions(topic).await {
             return Some(led);
         }
@@ -408,6 +395,13 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
 
     fn topic(&self) -> Option<&str> {
         Some(&self.topic)
+    }
+
+    /// Not while this node answers a query alone: it then lists every
+    /// partition it holds, and another query must not be served that listing,
+    /// nor this one the led-only listing kept for others.
+    fn listing_shareable(&self) -> bool {
+        REPLICA_SCOPE.try_with(|_| ()).is_err()
     }
 }
 
@@ -1380,6 +1374,12 @@ async fn peers_this_query_needs(
     router: &super::query_router::QueryRouter,
     sql: &str,
 ) -> Option<HashSet<u64>> {
+    let matched = query_topics(state, sql).await?;
+    Some(router.peers_leading_any(&matched).await)
+}
+
+/// The topics `sql` reads. `None` when they cannot be told.
+async fn query_topics(state: &UnifiedApiState, sql: &str) -> Option<HashSet<String>> {
     let referenced: HashSet<String> = referenced_base_tables(sql)?.into_iter().collect();
     if referenced.is_empty() {
         return None;
@@ -1393,7 +1393,118 @@ async fn peers_this_query_needs(
     if matched.is_empty() {
         return None;
     }
-    Some(router.peers_leading_any(&matched).await)
+    Some(matched)
+}
+
+/// Answer a query whose per-node results cannot be combined (`why`) on one
+/// node holding an in-sync copy of every partition it reads: this node if it
+/// is one, else the first such peer that answers.
+///
+/// Every node answering for the partitions it leads splits a join's pairs, a
+/// window's rows and a distinct count's values between nodes (#209, #210); a
+/// node holding them all computes the query as a single node would. Its
+/// copies of partitions it follows can lag their leaders by the replication
+/// delay, so the newest records may be missing. Refused when no node holds
+/// everything (a replication factor below the node count).
+async fn answer_on_one_node(
+    state: &UnifiedApiState,
+    request: &SqlRequest,
+    row_limit: usize,
+    why: &str,
+) -> axum::response::Response {
+    let fp = super::query_fingerprint(&request.query);
+    let refuse = |extra: &str| {
+        warn!(query_fp = %fp, reason = %why, "Refusing a distributed SQL query: {}", extra);
+        let error_response = SqlErrorResponse {
+            error: format!("This query cannot be answered across a cluster: {why} {extra}"),
+            error_type: "DistributedQueryUnsupported".to_string(),
+        };
+        (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
+    };
+    let Some(router) = state.query_router.as_ref() else {
+        return refuse("");
+    };
+    let Some(topics) = query_topics(state, &request.query).await else {
+        return refuse("Its topics could not be told, so no node could be chosen to answer it alone.");
+    };
+    let holders = router.holders_of_all(&topics).await;
+    if holders.is_empty() {
+        return refuse(
+            "It is answered by one node holding an in-sync copy of every partition it reads, \
+             and no node does (with a replication factor equal to the node count, every node does).",
+        );
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    for node in holders {
+        if node == router.self_node_id() {
+            debug!(query_fp = %fp, "Answering a whole query from this node's copies");
+            return run_with_replica_scope(state, &request.query, row_limit).await;
+        }
+        let Some(peer) = router.peer(node) else {
+            failures.push(format!("node {node}: not a known peer"));
+            continue;
+        };
+        let forwarded = SqlRequest { limit: Some(row_limit), ..request.clone() };
+        match router
+            .post_peer::<_, SqlResponse>(
+                "/_sql",
+                &forwarded,
+                &peer,
+                &[(super::query_router::SCOPE_HEADER, super::query_router::SCOPE_REPLICAS)],
+            )
+            .await
+        {
+            Ok(response) => {
+                debug!(query_fp = %fp, node, "A peer answered a whole query from its copies");
+                return (StatusCode::OK, Json(response)).into_response();
+            }
+            // No longer a holder (its copy fell out of sync since the map was
+            // read), or it failed: the next holder may still answer.
+            Err(super::query_router::PeerAnswer::Status { status, .. })
+                if status == StatusCode::CONFLICT.as_u16() || status >= 500 =>
+            {
+                failures.push(format!("node {node}: HTTP {status}"))
+            }
+            // The query itself was refused (a column that does not exist, a
+            // query the engine cannot plan): every holder would say the same,
+            // so the caller gets the holder's own answer.
+            Err(super::query_router::PeerAnswer::Status { status, body }) => {
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body)
+                    .into_response();
+            }
+            Err(super::query_router::PeerAnswer::Failed(reason)) => {
+                failures.push(format!("node {node}: {reason}"))
+            }
+        }
+    }
+    let summary = failures.join("; ");
+    warn!(query_fp = %fp, failures = %summary, "No node holding every partition answered a whole query");
+    let error_response = SqlErrorResponse {
+        error: format!(
+            "This query is answered by one node holding an in-sync copy of every partition it \
+             reads ({why}), and none of those nodes answered: {summary}"
+        ),
+        error_type: "IncompleteClusterResult".to_string(),
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(error_response)).into_response()
+}
+
+/// Run `sql` on this node over every partition it holds a copy of.
+async fn run_with_replica_scope(
+    state: &UnifiedApiState,
+    sql: &str,
+    row_limit: usize,
+) -> axum::response::Response {
+    match REPLICA_SCOPE.scope((), SqlHandler::execute(state, sql, row_limit)).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(e) => {
+            error!(error = %e, "SQL query failed");
+            let error_response = SqlErrorResponse { error: e, error_type: "QueryError".to_string() };
+            (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
+        }
+    }
 }
 
 async fn query_topic_leadership_unknown(
@@ -1531,6 +1642,29 @@ async fn execute_sql_inner(
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error_response)).into_response();
     }
 
+    // Another node chose this one to answer a whole query alone, because it
+    // holds an in-sync copy of every partition the query reads. Check that it
+    // still does; if not, the coordinator tries the next node.
+    if super::query_router::is_replica_scope(&headers) {
+        if let (Some(router), Some(topics)) =
+            (state.query_router.as_ref(), query_topics(&state, &request.query).await)
+        {
+            for topic in &topics {
+                router.refresh_partition_map(state.metadata_store.as_ref(), topic).await;
+            }
+            if !router.holders_of_all(&topics).await.contains(&router.self_node_id()) {
+                let error_response = SqlErrorResponse {
+                    error: "This node no longer holds an in-sync copy of every partition the \
+                            query reads."
+                        .to_string(),
+                    error_type: "NotAHolder".to_string(),
+                };
+                return (StatusCode::CONFLICT, Json(error_response)).into_response();
+            }
+        }
+        return run_with_replica_scope(&state, &request.query, row_limit).await;
+    }
+
     // How the results combine depends on the query, and getting it wrong is
     // silent. Decide before paying for the fan-out — or for the local execution —
     // so an unmergeable query fails fast instead of returning a plausible wrong
@@ -1539,13 +1673,7 @@ async fn execute_sql_inner(
     let strategy = if distributed {
         match super::query_router::sql_merge_strategy(&request.query) {
             super::query_router::SqlMerge::Unsupported(why) => {
-                warn!(query_fp = %super::query_fingerprint(&request.query), reason = %why,
-                      "Refusing to merge a distributed SQL result");
-                let error_response = SqlErrorResponse {
-                    error: format!("This query cannot be answered across a cluster: {}", why),
-                    error_type: "DistributedQueryUnsupported".to_string(),
-                };
-                return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
+                return answer_on_one_node(&state, &request, row_limit, &why).await;
             }
             strategy => Some(strategy),
         }
@@ -2290,6 +2418,25 @@ mod fanout_leadership_guard_tests {
             refs("SELECT n FROM (SELECT COUNT(*) AS n FROM events) t"),
             vec!["events"]
         );
+    }
+
+    /// Up to v2.23.5 a topic read only in a subquery used as a value was not
+    /// counted, so a query over two topics that way could not be routed.
+    #[test]
+    fn subqueries_used_as_values_are_walked() {
+        assert_eq!(
+            refs("SELECT (SELECT COUNT(*) FROM a) + (SELECT COUNT(*) FROM b_hot) AS n"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            refs("SELECT x FROM a WHERE x IN (SELECT x FROM b) OR EXISTS (SELECT 1 FROM c)"),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_table_named_twice_is_listed_once() {
+        assert_eq!(refs("SELECT * FROM a x JOIN a y ON x.id = y.id"), vec!["a"]);
     }
 
     #[test]

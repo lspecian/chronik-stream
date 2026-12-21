@@ -117,11 +117,17 @@ projects:
   the nodes return the aggregates, the coordinator applies the expression
   over the combined values (a merge of no rows answers as one node would:
   an ungrouped query one row, `COUNT` 0 and the rest NULL);
-- `COUNT(DISTINCT)` and exact quantiles: from per-node value tables, refused
-  above the row limit.
+- `COUNT(DISTINCT)` and exact quantiles (`median`, `percentile_cont`): from
+  per-node value tables, refused above the row limit;
+- `approx_distinct`, `approx_median`, `approx_percentile_cont` (also
+  `WITHIN GROUP`), `approx_percentile_cont_with_weight`, `first_value` and
+  `last_value` (#213): each node returns its accumulator's state
+  (`__chronik_partial_<f>`, an Arrow IPC row, `chronik-columnar`
+  `partial_agg.rs`), the coordinator merges the states with the engine's own
+  accumulator and evaluates once. HyperLogLog and first/last merge exactly;
+  t-digest percentiles are as approximate as on one node.
 
-Refused with `DistributedQueryUnsupported` (HTTP 400) rather than answered
-wrong, because each node would compute them over its own share only:
+These need rows of several nodes at once:
 
 - a query over more than one topic;
 - a join, a topic joined to itself included (#210);
@@ -131,6 +137,17 @@ wrong, because each node would compute them over its own share only:
   subquery;
 - `UNION`/`INTERSECT`/`EXCEPT` without `ALL`, and set operations over
   aggregates.
+
+Such a query is answered whole on one node: one in the in-sync set of every
+partition of every topic it reads (`QueryRouter::holders_of_all`), this node
+if it is one, else forwarded to one (`X-Chronik-Scope: replicas`; the
+receiver checks it is still a holder, else 409 and the next is tried). It
+runs over every copy it holds, led or followed (`REPLICA_SCOPE` in
+`sql_handler.rs`), so a follower's copy can trail its leader by the
+replication delay. With replication factor = node count every node holds
+all. When no node holds every partition the query is refused with
+`DistributedQueryUnsupported` (HTTP 400), naming why; when every holder
+fails, `IncompleteClusterResult` (503).
 
 A query a node can answer alone (it leads every partition the query reads)
 is not fanned out and has none of these limits.
@@ -258,7 +275,7 @@ Latency overhead = max(peer_RTT), not sum, since peers are queried in parallel.
 
 ## Known Limitations
 
-1. **SQL shapes refused on a cluster**: joins, window functions, subqueries used as values, and per-node work inside subqueries (see [SQL Query](#sql-query-_sql)). They need rows of several nodes at once, which the fan-out does not move.
+1. **SQL shapes answered on one node**: joins, window functions, subqueries used as values, and per-node work inside subqueries need rows of several nodes at once, which the fan-out does not move; they run on a node holding every partition they read, and are refused when there is none (see [SQL Query](#sql-query-_sql)).
 2. **Partition map staleness**: Refreshed before each fan-out from metadata store (DashMap, lock-free). After topology changes (node add/remove), queries may briefly route to old leaders. Graceful degradation: peer returns error, coordinator uses available results.
 3. **No query cancellation**: If coordinator times out waiting for a peer, the peer's query continues to completion (wasted work). Future: add cancellation tokens.
 4. **SQL fan-out is global**: SQL queries fan out to all peers regardless of which topics they reference. Parsing SQL to extract table names for partition-aware routing is future work.

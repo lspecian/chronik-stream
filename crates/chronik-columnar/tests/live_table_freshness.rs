@@ -172,3 +172,59 @@ async fn registering_a_table_name_twice_replaces_it() {
         .expect("re-registering an existing name must replace it, not error");
     assert_eq!(count(&engine, "SELECT COUNT(*) FROM t").await, 2);
 }
+
+/// A source whose files depend on who asks: `wide` reads two files and is
+/// not shareable (a node answering a query alone, from every partition it
+/// holds), otherwise one.
+#[derive(Debug)]
+struct ScopedPaths {
+    narrow: Vec<String>,
+    wide: Vec<String>,
+    is_wide: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ParquetPathSource for ScopedPaths {
+    async fn parquet_paths(&self) -> Vec<String> {
+        if self.is_wide.load(std::sync::atomic::Ordering::SeqCst) {
+            self.wide.clone()
+        } else {
+            self.narrow.clone()
+        }
+    }
+
+    fn listing_shareable(&self) -> bool {
+        !self.is_wide.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A listing a query may not share is neither kept for later queries nor
+/// served one kept for others, however long the refresh interval. Up to
+/// v2.23.5 the provider served its cached listing to every query, so a node
+/// that answered a query from all its copies served those files to the next
+/// merged query (counted again by their leaders) and vice versa.
+#[tokio::test]
+async fn an_unshareable_listing_is_never_shared() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ColumnarQueryEngine::new();
+    let a = write_parquet(dir.path(), "a.parquet", vec![1, 2, 3]).await;
+    let b = write_parquet(dir.path(), "b.parquet", vec![4, 5]).await;
+    let source = Arc::new(ScopedPaths {
+        narrow: vec![a.clone()],
+        wide: vec![a.clone(), b],
+        is_wide: false.into(),
+    });
+    engine
+        .register_live_parquet_table("t", source.clone(), &a, 60_000, &[])
+        .await
+        .unwrap();
+
+    assert_eq!(count(&engine, "SELECT COUNT(*) FROM t").await, 3);
+    source.is_wide.store(true, Ordering::SeqCst);
+    assert_eq!(count(&engine, "SELECT COUNT(*) FROM t").await, 5, "not served the shared listing");
+    source.is_wide.store(false, Ordering::SeqCst);
+    assert_eq!(count(&engine, "SELECT COUNT(*) FROM t").await, 3, "the wide listing was not kept");
+    source.is_wide.store(true, Ordering::SeqCst);
+    assert_eq!(count(&engine, "SELECT COUNT(*) FROM t").await, 5);
+}

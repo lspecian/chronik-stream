@@ -47,6 +47,7 @@ pub fn register_udfs(ctx: &SessionContext) -> Result<()> {
     ctx.register_udf(ScalarUDF::from(DecodeUtf8Udf::new()));
     ctx.register_udf(ScalarUDF::from(DecodeBase64Udf::new()));
     ctx.register_udf(ScalarUDF::from(VectorDistanceUdf::new()));
+    crate::partial_agg::register_partial_aggregates(ctx);
     for udf in json_project_udfs() {
         ctx.register_udf(ScalarUDF::from(udf));
     }
