@@ -48,6 +48,9 @@ impl Default for QueryEngineConfig {
 pub struct ColumnarQueryEngine {
     ctx: SessionContext,
     config: QueryEngineConfig,
+    /// The SQL hot buffer, so each query reads its hot and Parquet sides
+    /// against one snapshot (see [`crate::hot_cold_view`]).
+    hot_buffer: std::sync::RwLock<Option<Arc<crate::HotDataBuffer>>>,
 }
 
 impl ColumnarQueryEngine {
@@ -77,7 +80,7 @@ impl ColumnarQueryEngine {
             tracing::warn!("Failed to register custom UDFs: {}", e);
         }
 
-        Self { ctx, config }
+        Self { ctx, config, hot_buffer: std::sync::RwLock::new(None) }
     }
 
     /// Register a single Parquet file as a table.
@@ -342,11 +345,39 @@ impl ColumnarQueryEngine {
         Ok(())
     }
 
+    /// Read the SQL hot buffer's topics against one snapshot per query
+    /// (#201). Without it, each scan of a hot table reads the buffer on its
+    /// own and Parquet is listed on its own: a flush between the two put its
+    /// records in neither.
+    pub fn set_hot_buffer(&self, buffer: Arc<crate::HotDataBuffer>) {
+        *self.hot_buffer.write().unwrap_or_else(|e| e.into_inner()) = Some(buffer);
+    }
+
+    /// A context for one query: the shared catalog, plus a fresh
+    /// [`crate::HotColdView`] its scans take their snapshots from.
+    pub fn query_context(&self) -> SessionContext {
+        let buffer = self.hot_buffer.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut state = self.ctx.state();
+        state.config_mut().set_extension(Arc::new(crate::HotColdView::new(buffer)));
+        SessionContext::new_with_state(state)
+    }
+
     /// Execute a SQL query and return results as RecordBatches.
     pub async fn execute_sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
+        Ok(self.execute_sql_with_view(sql).await?.0)
+    }
+
+    /// [`Self::execute_sql`], and the view its scans read the hot buffer
+    /// through (to ask which topics they found flushed).
+    pub async fn execute_sql_with_view(&self, sql: &str) -> Result<(Vec<RecordBatch>, Arc<crate::HotColdView>)> {
+        let ctx = self.query_context();
+        let view = ctx
+            .state()
+            .config()
+            .get_extension::<crate::HotColdView>()
+            .ok_or_else(|| anyhow!("query context without its hot/cold view"))?;
         // Parse and validate query
-        let df = self
-            .ctx
+        let df = ctx
             .sql(sql)
             .await
             .map_err(|e| anyhow!("SQL parse error: {}", e))?;
@@ -360,7 +391,7 @@ impl ColumnarQueryEngine {
             .await
             .map_err(|e| anyhow!("Query execution error: {}", e))?;
 
-        Ok(batches)
+        Ok((batches, view))
     }
 
     /// Execute a SQL query and return results as a stream.
@@ -387,7 +418,7 @@ impl ColumnarQueryEngine {
     /// ```
     pub async fn execute_sql_stream(&self, sql: &str) -> Result<SendableRecordBatchStream> {
         let df = self
-            .ctx
+            .query_context()
             .sql(sql)
             .await
             .map_err(|e| anyhow!("SQL parse error: {}", e))?;
@@ -528,7 +559,7 @@ impl ColumnarQueryEngine {
     /// Get the logical plan for a query (for debugging/explain).
     pub async fn explain(&self, sql: &str) -> Result<String> {
         let df = self
-            .ctx
+            .query_context()
             .sql(sql)
             .await
             .map_err(|e| anyhow!("SQL parse error: {}", e))?;
@@ -601,7 +632,18 @@ impl ColumnarQueryEngine {
     /// table names the main catalog uses. Registering there never touches the
     /// main catalog, so concurrent queries cannot see each other's tables.
     pub fn scratch_context(&self) -> SessionContext {
-        let ctx = SessionContext::new_with_config_rt(self.ctx.copied_config(), self.ctx.runtime_env());
+        self.scratch_context_with(None)
+    }
+
+    /// [`Self::scratch_context`] whose hot tables read `view`'s snapshots,
+    /// so parts of one query computed in separate contexts read the hot
+    /// buffer at one moment (#201).
+    pub fn scratch_context_with(&self, view: Option<Arc<crate::HotColdView>>) -> SessionContext {
+        let mut config = self.ctx.copied_config();
+        if let Some(view) = view {
+            config = config.with_extension(view);
+        }
+        let ctx = SessionContext::new_with_config_rt(config, self.ctx.runtime_env());
         if let Err(e) = crate::udfs::register_udfs(&ctx) {
             tracing::warn!("Failed to register custom UDFs on a scratch context: {}", e);
         }

@@ -136,6 +136,34 @@ pub struct CachedBatch {
     pub record_count: usize,
     /// Last refresh timestamp (Unix millis)
     pub last_refresh_ms: u64,
+    /// The flushed offset the batch was read above: it holds the
+    /// partition's records after this offset (all of them, up to the
+    /// buffer's cap), and Parquet holds the ones up to it. `None`: read from
+    /// the start, nothing had been flushed.
+    pub bound: Option<i64>,
+}
+
+/// What the hot buffer serves for one topic at one moment, and where Parquet
+/// takes over: for each partition with a bound, the hot table holds its
+/// records above the bound and Parquet the ones up to it.
+///
+/// A query reads both sides against one such snapshot. Read separately, a
+/// flush between the two reads put its records in neither: the hot side had
+/// already dropped them and the cold side had not yet listed their file (#201).
+#[derive(Debug, Clone)]
+pub struct TopicHotSnapshot {
+    /// The hot rows, every partition the buffer holds (ownership is applied
+    /// by the reader). `None` when the buffer holds nothing for the topic.
+    pub table: Option<PartitionedMemTable>,
+    /// Per partition, the offset Parquet serves up to; -1 when nothing has
+    /// been flushed (Parquet serves none of it). A partition without an
+    /// entry (its WAL could not be read) is not bounded: Parquet serves all
+    /// of it.
+    pub bounds: HashMap<i32, i64>,
+    /// The topic's flush generation when the snapshot was taken (see
+    /// [`HotDataBuffer::flush_generation`]): a Parquet listing taken at or
+    /// after it holds every file at or below the bounds.
+    pub generation: u64,
 }
 
 /// Simple record representation for conversion to Arrow
@@ -161,7 +189,7 @@ struct HotRecord {
 ///
 /// At 43.9M records across 24 partitions (~1.8M per partition), this reduces
 /// scan size by ~24x for single-partition queries.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PartitionedMemTable {
     schema: SchemaRef,
     partition_batches: HashMap<i32, RecordBatch>,
@@ -347,7 +375,19 @@ impl TableProvider for LiveHotTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        match self.buffer.get_topic_mem_table(&self.topic).await {
+        // The query's snapshot of the topic, so the Parquet side reads up to
+        // exactly where these rows start (#201); without a per-query view,
+        // a snapshot of its own.
+        let view = crate::hot_cold_view::HotColdView::of(state);
+        let snapshot = match &view {
+            Some(view) => view.topic(&self.topic).await.map(Ok),
+            None => None,
+        };
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => self.buffer.snapshot_topic(&self.topic).await.map(Arc::new),
+        };
+        match snapshot.map(|s| s.table.clone()) {
             Ok(Some(table)) => {
                 // Restrict to the partitions this node answers for, resolved now
                 // rather than at registration so a leadership change takes effect
@@ -464,6 +504,9 @@ pub struct HotDataBuffer {
     /// (inclusive). Updated by the WalIndexer when Parquet files are created.
     /// Absent means nothing has been flushed yet — hot starts at offset 0.
     flushed_offsets: DashMap<TopicPartition, i64>,
+    /// Per topic, bumped before every flushed-offset change (see
+    /// [`Self::flush_generation`]).
+    flush_generations: DashMap<String, u64>,
     /// Decodes WAL batch payloads (see [`WalBatchDecoder`]).
     decoder: WalBatchDecoder,
 }
@@ -477,7 +520,17 @@ impl HotDataBuffer {
             cache: DashMap::new(),
             config,
             flushed_offsets: DashMap::new(),
+            flush_generations: DashMap::new(),
         }
+    }
+
+    /// The topic's flush generation. It moves before any of the topic's
+    /// flushed offsets does, and a flushed offset moves only after its
+    /// Parquet file is registered: so a file listing taken after reading
+    /// generation `g` holds every file behind a flushed offset observed when
+    /// the generation was `g` or less.
+    pub fn flush_generation(&self, topic: &str) -> u64 {
+        self.flush_generations.get(topic).map(|g| *g).unwrap_or(0)
     }
 
     /// Check if hot buffer is enabled
@@ -556,6 +609,7 @@ impl HotDataBuffer {
             max_offset: hot_records.last().map(|r| r.offset).unwrap_or(0),
             record_count: hot_records.len(),
             last_refresh_ms: now_ms,
+            bound: flushed_offset,
         };
         debug!(
             "Cache refresh for {}-{}: {} records, offsets {}..{}",
@@ -574,20 +628,24 @@ impl HotDataBuffer {
     /// Returns a combined MemTable containing data from all partitions.
     /// Uses cached RecordBatch per partition when available and fresh.
     pub async fn get_topic_mem_table(&self, topic: &str) -> Result<Option<PartitionedMemTable>> {
+        Ok(self.snapshot_topic(topic).await?.table)
+    }
+
+    /// The topic's hot rows and, per partition, the flushed offset they were
+    /// read above (see [`TopicHotSnapshot`]).
+    pub async fn snapshot_topic(&self, topic: &str) -> Result<TopicHotSnapshot> {
+        let mut snapshot = TopicHotSnapshot { table: None, bounds: HashMap::new(), generation: 0 };
         if !self.config.enabled {
-            return Ok(None);
+            return Ok(snapshot);
         }
 
-        let all_partitions = self.wal_manager.get_partitions();
-        let partitions: Vec<i32> = all_partitions
+        let partitions: Vec<i32> = self
+            .wal_manager
+            .get_partitions()
             .into_iter()
             .filter(|tp| tp.topic == topic)
             .map(|tp| tp.partition)
             .collect();
-
-        if partitions.is_empty() {
-            return Ok(None);
-        }
 
         let now_ms = Self::current_time_ms();
         let mut partition_batches: HashMap<i32, RecordBatch> = HashMap::new();
@@ -601,6 +659,9 @@ impl HotDataBuffer {
             if let Some(cached) = self.cache.get(&tp) {
                 if now_ms.saturating_sub(cached.last_refresh_ms) < self.config.refresh_interval_ms {
                     partition_batches.insert(partition, cached.batch.clone());
+                    // -1: nothing flushed, the hot rows start at the
+                    // beginning and Parquet serves none of the partition.
+                    snapshot.bounds.insert(partition, cached.bound.unwrap_or(-1));
                     cache_hits += 1;
                     continue;
                 }
@@ -613,8 +674,9 @@ impl HotDataBuffer {
                 Ok(records) => records,
                 Err(e) => {
                     // A partition whose WAL was fully truncated after indexing
-                    // has no hot data — its rows live in the cold table. That
-                    // must not fail the whole topic's scan.
+                    // has no hot data — its rows live in the cold table, all
+                    // of them (no bound). That must not fail the whole
+                    // topic's scan.
                     debug!(
                         "No WAL data for {}-{}: {} (serving remaining partitions)",
                         topic, partition, e
@@ -622,6 +684,11 @@ impl HotDataBuffer {
                     continue;
                 }
             };
+            // Bounded even when nothing is hot: everything up to the bound is
+            // then in Parquet, and a listing from before the flush that moved
+            // it does not hold it yet. -1: nothing flushed; a file a flush
+            // registers after this snapshot holds records the hot rows have.
+            snapshot.bounds.insert(partition, flushed_offset.unwrap_or(-1));
 
             if hot_records.is_empty() {
                 continue;
@@ -636,25 +703,25 @@ impl HotDataBuffer {
                 max_offset: hot_records.last().map(|r| r.offset).unwrap_or(0),
                 record_count: hot_records.len(),
                 last_refresh_ms: now_ms,
+                bound: flushed_offset,
             };
             self.cache.insert(tp, cached);
 
             partition_batches.insert(partition, batch);
         }
-
-        if partition_batches.is_empty() {
-            return Ok(None);
-        }
+        // Read after every bound: it covers the flushes that moved them.
+        snapshot.generation = self.flush_generation(topic);
 
         debug!(
             "Topic {} hot buffer: {} cache hits, {} misses, {} total partitions",
             topic, cache_hits, cache_misses, partition_batches.len()
         );
 
-        let schema = Arc::new(Self::hot_buffer_schema());
-        let table = PartitionedMemTable::new(schema, partition_batches);
-
-        Ok(Some(table))
+        if !partition_batches.is_empty() {
+            let schema = Arc::new(Self::hot_buffer_schema());
+            snapshot.table = Some(PartitionedMemTable::new(schema, partition_batches));
+        }
+        Ok(snapshot)
     }
 
     /// Set the flushed offset for a topic-partition
@@ -664,6 +731,9 @@ impl HotDataBuffer {
     /// Invalidates the cached RecordBatch so the next query re-reads with the new offset range.
     pub fn set_flushed_offset(&self, topic: &str, partition: i32, offset: i64) {
         let tp = TopicPartition::new(topic, partition);
+        // The generation moves first: whoever sees the new offset sees the
+        // new generation too (see `flush_generation`).
+        *self.flush_generations.entry(topic.to_string()).or_insert(0) += 1;
         self.flushed_offsets.insert(tp.clone(), offset);
         // Invalidate cache — flushed offset changed, cached batch covers wrong range
         self.cache.remove(&tp);
@@ -1131,6 +1201,144 @@ mod tests {
         let reopened = Arc::new(WalManager::recover(&config).await.unwrap());
         assert_eq!(reopened.durable_end_offset("t", 0), None, "the case under test");
         assert_eq!(hot_offsets(&buffer(reopened, 10_000)).await, (90_000..100_000).collect::<Vec<_>>());
+    }
+
+    /// A Parquet path source the test grows, as the indexer registers files.
+    #[derive(Debug, Default)]
+    struct FlushedFiles(std::sync::Mutex<Vec<crate::ParquetFile>>);
+
+    #[async_trait::async_trait]
+    impl crate::ParquetPathSource for FlushedFiles {
+        async fn parquet_paths(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().map(|f| f.path.clone()).collect()
+        }
+        async fn parquet_files(&self) -> Vec<crate::ParquetFile> {
+            self.0.lock().unwrap().clone()
+        }
+        fn topic(&self) -> Option<&str> {
+            Some("t")
+        }
+    }
+
+    /// t-0 offsets `range` as a Parquet file of `_partition`, `_offset`.
+    async fn flushed_file(dir: &std::path::Path, range: std::ops::RangeInclusive<i64>) -> crate::ParquetFile {
+        use datafusion::arrow::array::{Int32Array, Int64Array};
+        use datafusion::dataframe::DataFrameWriteOptions;
+        let offsets: Vec<i64> = range.clone().collect();
+        let batch = RecordBatch::try_new(
+            cold_schema(),
+            vec![Arc::new(Int32Array::from(vec![0; offsets.len()])), Arc::new(Int64Array::from(offsets))],
+        )
+        .unwrap();
+        let path = dir.join(format!("p0-{}-{}.parquet", range.start(), range.end())).to_string_lossy().to_string();
+        datafusion::prelude::SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(&path, DataFrameWriteOptions::new().with_single_file_output(true), None)
+            .await
+            .unwrap();
+        crate::ParquetFile { path, time_range_ms: None, offsets: Some((0, *range.start(), *range.end())) }
+    }
+
+    fn cold_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("_partition", DataType::Int32, false),
+            Field::new("_offset", DataType::Int64, false),
+        ]))
+    }
+
+    async fn topic_count(engine: &crate::ColumnarQueryEngine) -> i64 {
+        let batches = engine
+            .execute_sql("SELECT COUNT(*) FROM (SELECT _offset FROM t_hot UNION ALL SELECT _offset FROM t_cold) u")
+            .await
+            .unwrap();
+        batches[0].column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0)
+    }
+    /// A file straddling its partition's bound is read up to the bound only:
+    /// the rest are the hot rows (#201). And a `LIMIT` above the filter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_straddling_the_bound_is_read_up_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 10, 100).await;
+        let hot = Arc::new(buffer(wal, 100_000));
+        let files = Arc::new(FlushedFiles::default());
+        files.0.lock().unwrap().push(flushed_file(dir.path(), 0..=600).await);
+        hot.set_flushed_offset("t", 0, 499);
+        let engine = crate::ColumnarQueryEngine::new();
+        engine.set_hot_buffer(hot.clone());
+        engine.register_table_provider("t_hot", Arc::new(LiveHotTableProvider::new(hot.clone(), "t"))).unwrap();
+        engine
+            .register_table_provider(
+                "t_cold",
+                Arc::new(crate::LiveParquetTableProvider::new(files.clone(), cold_schema(), 60_000)),
+            )
+            .unwrap();
+        assert_eq!(topic_count(&engine).await, 1_000);
+        let batches = engine.execute_sql("SELECT MAX(_offset) FROM t_cold").await.unwrap();
+        let max = batches[0].column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
+        assert_eq!(max, 499);
+        let rows: usize = engine
+            .execute_sql("SELECT _offset FROM t_cold LIMIT 7")
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 7);
+    }
+
+
+    /// #201: a flush between the Parquet listing and the hot read put its
+    /// records in neither. The flush registers the file, then moves the hot
+    /// buffer past it; the live table kept its listing for a second, so the
+    /// next query read the hot rows above the new flushed offset and a
+    /// listing without the file (1,000 records counted as 500 here).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_between_queries_loses_no_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 10, 100).await;
+        let hot = Arc::new(buffer(wal, 100_000));
+        let files = Arc::new(FlushedFiles::default());
+        let engine = crate::ColumnarQueryEngine::new();
+        engine.set_hot_buffer(hot.clone());
+        engine.register_table_provider("t_hot", Arc::new(LiveHotTableProvider::new(hot.clone(), "t"))).unwrap();
+        engine
+            .register_table_provider(
+                "t_cold",
+                Arc::new(crate::LiveParquetTableProvider::new(files.clone(), cold_schema(), 60_000)),
+            )
+            .unwrap();
+
+        assert_eq!(topic_count(&engine).await, 1_000, "all hot, nothing flushed");
+
+        // The indexer's flush: the file is registered, then the flushed
+        // offset moves past it.
+        let file = flushed_file(dir.path(), 0..=499).await;
+        files.0.lock().unwrap().push(file);
+        hot.set_flushed_offset("t", 0, 499);
+        assert_eq!(topic_count(&engine).await, 1_000, "500 in Parquet, 500 hot");
+
+        // And a file registered after a query's snapshot is not counted
+        // again from Parquet: its records are still the snapshot's hot rows.
+        let view = Arc::new(crate::HotColdView::new(Some(hot.clone())));
+        let snapshot = view.topic("t").await.unwrap();
+        assert_eq!(snapshot.bounds.get(&0), Some(&499));
+        files.0.lock().unwrap().push(flushed_file(dir.path(), 500..=999).await);
+        hot.set_flushed_offset("t", 0, 999);
+        let ctx = engine.scratch_context_with(Some(view));
+        ctx.register_table("t_hot", Arc::new(LiveHotTableProvider::new(hot.clone(), "t"))).unwrap();
+        ctx.register_table("t_cold", Arc::new(crate::LiveParquetTableProvider::new(files.clone(), cold_schema(), 60_000)))
+            .unwrap();
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM (SELECT _offset FROM t_hot UNION ALL SELECT _offset FROM t_cold) u")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let n = batches[0].column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
+        assert_eq!(n, 1_000, "the second file is the snapshot's hot rows, not counted twice");
+        assert_eq!(topic_count(&engine).await, 1_000, "all in Parquet");
     }
 
     #[test]

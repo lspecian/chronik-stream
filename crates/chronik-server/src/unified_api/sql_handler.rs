@@ -370,36 +370,74 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
     /// on disk before its metadata landed) carries no range and is always
     /// scanned.
     async fn parquet_files(&self) -> Vec<chronik_columnar::ParquetFile> {
-        let ranges: std::collections::HashMap<String, (i64, i64)> = self
+        let segments: std::collections::HashMap<String, chronik_common::metadata::ParquetSegmentMetadata> = self
             .metadata_store
             .list_parquet_segments(&self.topic, None)
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.record_count > 0 && s.min_timestamp <= s.max_timestamp)
-            .map(|s| (s.object_store_path, (s.min_timestamp, s.max_timestamp)))
+            .filter(|s| s.record_count > 0)
+            .map(|s| (s.object_store_path.clone(), s))
             .collect();
         self.parquet_paths()
             .await
             .into_iter()
             .map(|path| {
-                let time_range_ms = ranges.get(&path).copied();
-                chronik_columnar::ParquetFile { path, time_range_ms }
+                let segment = segments.get(&path);
+                let time_range_ms = segment
+                    .filter(|s| s.min_timestamp <= s.max_timestamp)
+                    .map(|s| (s.min_timestamp, s.max_timestamp));
+                // Its partition and offsets, so a query reads it against its
+                // hot snapshot (#201).
+                let offsets = segment
+                    .filter(|s| s.min_offset <= s.max_offset)
+                    .map(|s| (s.partition, s.min_offset, s.max_offset));
+                chronik_columnar::ParquetFile { path, time_range_ms, offsets }
             })
             .collect()
     }
+
+    fn topic(&self) -> Option<&str> {
+        Some(&self.topic)
+    }
 }
 
-/// The Parquet segments of `topic` this node answers for: exactly what its live
-/// cold table scans.
-pub(super) async fn owned_parquet_paths(state: &UnifiedApiState, topic: &str) -> Vec<String> {
+/// Run `sql`, again if it read a topic past its first flush without the
+/// topic's cold table: the hot side served only the records after the flush
+/// and nothing served the ones before it (#201). The cold table is registered
+/// the moment a query finds the topic flushed (`ensure_topics_registered`),
+/// so this happens only to a query planned in the instant between.
+pub(super) async fn execute_with_cold(
+    state: &UnifiedApiState,
+    engine: &chronik_columnar::ColumnarQueryEngine,
+    sql: &str,
+) -> anyhow::Result<Vec<chronik_columnar::datafusion::arrow::record_batch::RecordBatch>> {
+    let (batches, view) = engine.execute_sql_with_view(sql).await?;
+    let mut missing_cold = false;
+    for topic in view.flushed_topics().await {
+        let cold = format!("{}_cold", SqlHandler::sanitize_table_name(&topic));
+        if !engine.table_exists(&cold).await {
+            missing_cold = true;
+        }
+    }
+    if !missing_cold {
+        return Ok(batches);
+    }
+    debug!("A query read a topic flushed before its cold table existed: registering it and running again");
+    SqlHandler::ensure_topics_registered(state, engine).await;
+    engine.execute_sql(sql).await
+}
+
+/// The Parquet segments of `topic` this node answers for, with their time and
+/// offset ranges: exactly what its live cold table scans.
+pub(super) async fn owned_parquet_files(state: &UnifiedApiState, topic: &str) -> Vec<chronik_columnar::ParquetFile> {
     use chronik_columnar::ParquetPathSource;
     TopicParquetSource {
         topic: topic.to_string(),
         metadata_store: state.metadata_store.clone(),
         ownership: query_ownership(state),
     }
-    .parquet_paths()
+    .parquet_files()
     .await
 }
 
@@ -921,7 +959,11 @@ impl SqlHandler {
 
             // Only probe while the topic has no cold table yet: afterwards the
             // provider keeps itself current and this scan would be wasted work.
-            if !has_cold && (reproject || state.sql_tables.should_probe_cold(topic, probe_interval)) {
+            // At once, not throttled, once the hot buffer has moved past a
+            // flush: it serves those records no more, and until the cold table
+            // exists a query reads them nowhere (#201).
+            let flushed = state.hot_buffer.as_ref().is_some_and(|h| h.flush_generation(topic) > 0);
+            if !has_cold && (reproject || flushed || state.sql_tables.should_probe_cold(topic, probe_interval)) {
                 let paths = resolve_parquet_paths(state.metadata_store.as_ref(), topic).await;
 
                 if let Some(sample) = paths.first() {
@@ -1207,8 +1249,7 @@ impl SqlHandler {
         }
 
         // Execute query
-        let batches = engine
-            .execute_sql(query)
+        let batches = execute_with_cold(state, engine, query)
             .await
             .map_err(|e| format!("Query execution failed: {}", e))?;
 

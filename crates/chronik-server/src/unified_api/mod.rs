@@ -459,6 +459,10 @@ impl UnifiedApiState {
 
     /// Set the query engine
     pub fn with_query_engine(mut self, engine: Arc<ColumnarQueryEngine>) -> Self {
+        // Each query reads hot and Parquet against one snapshot (#201).
+        if let Some(buffer) = &self.hot_buffer {
+            engine.set_hot_buffer(buffer.clone());
+        }
         self.query_engine = Some(engine);
         self
     }
@@ -503,6 +507,9 @@ impl UnifiedApiState {
     }
 
     pub fn with_hot_buffer(mut self, buffer: Arc<HotDataBuffer>) -> Self {
+        if let Some(engine) = &self.query_engine {
+            engine.set_hot_buffer(buffer.clone());
+        }
         self.hot_buffer = Some(buffer);
         self
     }

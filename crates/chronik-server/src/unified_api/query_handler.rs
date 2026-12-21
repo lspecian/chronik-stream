@@ -74,7 +74,7 @@ impl ServerBackendAdapter {
              FROM {table} WHERE {predicate}"
         );
 
-        let batches = match engine.execute_sql(&sql).await {
+        let batches = match super::sql_handler::execute_with_cold(&self.state, engine, &sql).await {
             Ok(b) => b,
             Err(e) => {
                 debug!(topic = %topic, error = %e, "Could not read text for vector hits");
@@ -309,7 +309,7 @@ impl BackendAdapter for ServerBackendAdapter {
         }
 
         // Execute SQL query
-        let batches = engine.execute_sql(sql).await
+        let batches = super::sql_handler::execute_with_cold(&self.state, engine, sql).await
             .map_err(|e| BackendError::ExecutionFailed(format!("SQL query failed: {}", e)))?;
 
         // Convert RecordBatch rows to candidates
