@@ -1040,7 +1040,7 @@ fn detach_aggregates(
     let _: ControlFlow<()> = visit_expressions_mut(&mut rewritten, |e| {
         if let SqlExpr::Function(f) = e {
             if f.over.is_none() && is_aggregate_call(f) {
-                let name = format!("__chronik_inner_{}", inner.len());
+                let name = format!("__chronik_detached_{}__", inner.len());
                 inner.push(e.to_string());
                 *e = SqlExpr::Identifier(Ident::new(name));
             }
@@ -1174,7 +1174,7 @@ fn plan_computed(
         // each contain `SUM(x)` do not collide on one helper.
         let mut expression = rewritten.clone();
         for (slot, aggregate) in inner.iter().enumerate() {
-            let placeholder = format!("__chronik_inner_{slot}");
+            let placeholder = format!("__chronik_detached_{slot}__");
             let helper = format!("__chronik_inner_{idx}_{slot}");
             expression = expression.replace(&placeholder, &helper);
 
@@ -2174,6 +2174,12 @@ pub fn sql_merge_strategy(sql: &str) -> SqlMerge {
         );
     }
 
+    // What one node computes from the rows of the partitions it leads, and the
+    // coordinator cannot combine afterwards (#209, #210).
+    if let Some(why) = per_node_only(query) {
+        return SqlMerge::Unsupported(why);
+    }
+
     // Classify every projected column.
     let mut columns: Vec<ColumnMerge> = Vec::new();
     for item in &select.projection {
@@ -2554,6 +2560,93 @@ fn distinct_relation_count(
     });
     names.len()
 }
+/// Why the query needs rows of more than one node at once, if it does.
+///
+/// Each node runs the query over the partitions it leads, and only what the
+/// outermost query projects can be combined. Anything else that relates rows
+/// to one another is computed by every node over its own share and comes back
+/// wrong without an error:
+/// - a window function anywhere: `LAG` in a subquery restarted every series
+///   once per node (#209: 9,543 first points where there were 3,007);
+/// - a join, a topic joined to itself included: a pair whose rows lead on
+///   different nodes is formed nowhere (#210: 5,800 of 6,463 span pairs);
+/// - a subquery used as a value (`IN`, `EXISTS`, a scalar): each node compares
+///   against its own share of it;
+/// - an aggregate, `LIMIT` or `OFFSET` inside a subquery: the outer query
+///   reads one partial or one page per node.
+fn per_node_only(query: &chronik_columnar::datafusion::sql::sqlparser::ast::Query) -> Option<String> {
+    use chronik_columnar::datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Query, SetExpr, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    fn joins(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.from.len() > 1 || s.from.iter().any(|t| !t.joins.is_empty()),
+            SetExpr::SetOperation { left, right, .. } => joins(left) || joins(right),
+            SetExpr::Query(q) => joins(&q.body),
+            _ => false,
+        }
+    }
+
+    struct Scan {
+        depth: usize,
+        why: Option<String>,
+    }
+    impl Scan {
+        fn stop(&mut self, why: &str) -> ControlFlow<()> {
+            self.why = Some(why.to_string());
+            ControlFlow::Break(())
+        }
+    }
+    impl Visitor for Scan {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            if joins(&q.body) {
+                return self.stop(
+                    "a join is computed by each node over the partitions it leads, so a pair \
+                     whose rows lead on different nodes is never formed, even when a topic is \
+                     joined to itself. Fetch both sides and join them in the client.",
+                );
+            }
+            if self.depth > 1 && (q.limit_clause.is_some() || q.fetch.is_some()) {
+                return self.stop(
+                    "a LIMIT or OFFSET inside a subquery is applied by each node to its own \
+                     partitions, so the outer query reads one page per node.",
+                );
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _q: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &SqlExpr) -> ControlFlow<()> {
+            match e {
+                SqlExpr::Function(f) if f.over.is_some() => self.stop(&format!(
+                    "{}() OVER (...) is evaluated by each node over its own partitions, wherever \
+                     it appears (a subquery included), so every node restarts each window.",
+                    function_bare_name(f)
+                )),
+                SqlExpr::Function(f) if self.depth > 1 && is_aggregate_call(f) => self.stop(
+                    "an aggregate inside a subquery is computed by each node over its own \
+                     partitions, and the outer query reads one partial per node. Aggregate in \
+                     the outermost query.",
+                ),
+                SqlExpr::Subquery(_) | SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } => self.stop(
+                    "a subquery used as a value (IN, EXISTS or a scalar subquery) is evaluated \
+                     by each node over its own partitions, so each compares against its share \
+                     of it.",
+                ),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    let mut scan = Scan { depth: 0, why: None };
+    let _ = query.visit(&mut scan);
+    scan.why
+}
+
 /// Whether any subquery de-duplicates: `DISTINCT`, `GROUP BY`, or a set
 /// operation that is not `UNION ALL`.
 ///
@@ -3257,14 +3350,34 @@ pub fn merge_scalar_aggregate(
 /// coercion are the same ones the query would have got on a single node.
 ///
 /// Only the merged rows are involved, which is one row, or one per group.
+///
+/// `node_sql` is what the nodes were asked, so that a merge of no rows answers
+/// as a single node would (#212): an ungrouped aggregate one row (`COUNT` 0,
+/// the others NULL), a grouped one none. When no node sends a row, the merged
+/// result carries no columns, and finishing it failed with "the merged result
+/// has no columns to finish over".
 pub async fn run_finish_sql(
-    response: SqlResponse,
+    mut response: SqlResponse,
     finish_sql: &str,
+    node_sql: Option<&str>,
 ) -> Result<SqlResponse, String> {
     use chronik_columnar::datafusion::prelude::SessionContext;
 
     let execution_time_ms = response.execution_time_ms;
     let truncated = response.truncated;
+
+    if response.rows.is_empty() {
+        if let Some((defaults, grouped)) = node_sql.and_then(node_projection) {
+            if grouped {
+                let columns = select_names(finish_sql).ok_or_else(|| UNREWRITABLE.to_string())?;
+                return Ok(SqlResponse { columns, rows: Vec::new(), row_count: 0, ..response });
+            }
+            if response.columns.is_empty() {
+                response.columns = defaults.iter().map(|(name, _)| name.clone()).collect();
+            }
+            response.rows.push(defaults.into_iter().collect());
+        }
+    }
 
     let batch = rows_to_record_batch(&response.columns, &response.rows)?;
     let ctx = SessionContext::new();
@@ -3314,6 +3427,59 @@ pub async fn run_finish_sql(
         incomplete_nodes: Vec::new(),
         truncated,
     })
+}
+
+/// The outermost SELECT of `sql`, if it is one.
+fn outer_select(sql: &str) -> Option<chronik_columnar::datafusion::sql::sqlparser::ast::Select> {
+    use chronik_columnar::datafusion::sql::parser::{DFParser, Statement};
+    use chronik_columnar::datafusion::sql::sqlparser::ast::{SetExpr, Statement as AstStatement};
+    let statements = DFParser::parse_sql(sql).ok()?;
+    let Some(Statement::Statement(ast)) = statements.front() else { return None };
+    let AstStatement::Query(query) = ast.as_ref() else { return None };
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some((**select).clone()),
+        _ => None,
+    }
+}
+
+/// The name of each column a SELECT projects: its alias, else its text.
+fn item_name(item: &chronik_columnar::datafusion::sql::sqlparser::ast::SelectItem) -> Option<String> {
+    use chronik_columnar::datafusion::sql::sqlparser::ast::SelectItem;
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+        SelectItem::UnnamedExpr(expr) => Some(expr.to_string()),
+        _ => None,
+    }
+}
+
+/// The names of the columns `sql` projects.
+fn select_names(sql: &str) -> Option<Vec<String>> {
+    outer_select(sql)?.projection.iter().map(item_name).collect()
+}
+
+/// What a node answers for its query over no rows: each column with the value
+/// an aggregate has over nothing (`COUNT` 0, anything else NULL), and whether
+/// the query groups (then it answers no rows at all).
+fn node_projection(node_sql: &str) -> Option<(Vec<(String, serde_json::Value)>, bool)> {
+    use chronik_columnar::datafusion::sql::sqlparser::ast::{Expr as SqlExpr, GroupByExpr, SelectItem};
+    let select = outer_select(node_sql)?;
+    let grouped = match &select.group_by {
+        GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
+        GroupByExpr::All(_) => true,
+    };
+    let mut columns = Vec::new();
+    for item in &select.projection {
+        let expr = match item {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr,
+            _ => return None,
+        };
+        let value = match expr {
+            SqlExpr::Function(f) if function_bare_name(f) == "count" => serde_json::Value::from(0),
+            _ => serde_json::Value::Null,
+        };
+        columns.push((item_name(item)?, value));
+    }
+    Some((columns, grouped))
 }
 
 /// Build an Arrow batch from merged rows.
@@ -5252,19 +5418,54 @@ mod sql_merge_tests {
         );
     }
 
-    /// …but one topic joined to itself is co-located on every node, and a CTE
-    /// over a single topic is still a single topic. Both merged correctly before
-    /// and must keep doing so.
+    /// A CTE over a single topic is still a single topic, and merges.
     #[test]
-    fn one_topic_is_still_merged_even_when_named_twice() {
-        assert_eq!(
-            scalar_ops("SELECT COUNT(*) AS c FROM logs a JOIN logs b ON a.id = b.id"),
-            vec![AggMerge::Sum]
-        );
+    fn a_cte_over_one_topic_is_merged() {
         assert_eq!(
             scalar_ops("WITH a AS (SELECT id FROM logs) SELECT COUNT(*) AS c FROM a"),
             vec![AggMerge::Sum]
         );
+        assert_eq!(
+            scalar_ops("SELECT COUNT(*) AS c FROM (SELECT id FROM logs WHERE id > 3) s"),
+            vec![AggMerge::Sum]
+        );
+    }
+
+    /// A topic joined to itself is not co-located: a pair whose rows lead on
+    /// different nodes was formed nowhere (#210: 5,800 of 6,463 span pairs).
+    #[test]
+    fn a_self_join_is_refused() {
+        for sql in [
+            "SELECT COUNT(*) AS c FROM logs a JOIN logs b ON a.id = b.id",
+            "SELECT COUNT(*) AS c FROM logs a, logs b WHERE a.id = b.id",
+            "WITH a AS (SELECT id FROM logs) SELECT COUNT(*) AS c FROM a JOIN a b ON a.id = b.id",
+        ] {
+            assert!(refusal(sql).contains("join"), "{sql}");
+        }
+    }
+
+    /// A window function one level down was computed per node (#209: LAG
+    /// restarted every series once per node).
+    #[test]
+    fn a_window_function_in_a_subquery_is_refused() {
+        let sql = "SELECT COUNT(*) AS c FROM (SELECT LAG(v) OVER (PARTITION BY name ORDER BY ts) AS prev FROM m) t WHERE prev IS NULL";
+        assert!(refusal(sql).contains("OVER"), "{sql}");
+        assert!(refusal("WITH w AS (SELECT ROW_NUMBER() OVER (ORDER BY ts) AS rn FROM m) SELECT rn FROM w").contains("OVER"));
+    }
+
+    /// Partials and pages taken per node inside a subquery, and subqueries used
+    /// as values, are refused.
+    #[test]
+    fn per_node_subquery_results_are_refused() {
+        for (sql, word) in [
+            ("SELECT c * 2 AS d FROM (SELECT COUNT(*) AS c FROM m) s", "aggregate"),
+            ("SELECT COUNT(*) AS c FROM (SELECT v FROM m LIMIT 10) s", "LIMIT"),
+            ("SELECT COUNT(*) AS c FROM m WHERE v > (SELECT AVG(v) FROM m)", "subquery"),
+            ("SELECT COUNT(*) AS c FROM m WHERE id IN (SELECT id FROM m WHERE v > 3)", "subquery"),
+            ("SELECT COUNT(*) AS c FROM m a WHERE EXISTS (SELECT 1 FROM m b WHERE b.id = a.id)", "subquery"),
+        ] {
+            assert!(refusal(sql).contains(word), "{sql}: {}", refusal(sql));
+        }
     }
 
     /// A grouped AVG must survive the merge with its value intact.
@@ -5469,6 +5670,24 @@ mod sql_merge_tests {
         assert!(node_sql.contains("SUM(x)") && node_sql.contains("COUNT(x)"));
     }
 
+    /// A computed column after the first, built from two aggregates, named its
+    /// second helper `__chronik_inner_1_1_0` (#211): renaming the first
+    /// placeholder made a name the second placeholder was a prefix of.
+    #[test]
+    fn a_later_computed_column_of_two_aggregates_keeps_its_helpers() {
+        let SqlMerge::GroupedAggregate { post, .. } =
+            sql_merge_strategy("SELECT name, SUM(v) / COUNT(v) AS a FROM t GROUP BY name")
+        else {
+            panic!("expected a computed plan");
+        };
+        let finish = post.finish_sql.as_deref().unwrap();
+        let node_sql = post.node_sql.as_deref().unwrap();
+        for helper in ["__chronik_inner_1_0", "__chronik_inner_1_1"] {
+            assert!(finish.contains(helper) && node_sql.contains(helper), "{helper}: {node_sql} / {finish}");
+        }
+        assert!(!finish.contains("__chronik_inner_1_1_0"), "{finish}");
+    }
+
     /// Two columns that each contain `SUM(x)` must not share one helper.
     #[test]
     fn two_computed_columns_do_not_collide() {
@@ -5510,12 +5729,52 @@ mod sql_merge_tests {
         // per-node averages would have been about 8.1.
         let merged =
             merge_grouped_aggregate(partial(10, 3), vec![partial(90, 7)], &how, &post, 100);
-        let finished = run_finish_sql(merged, post.finish_sql.as_deref().unwrap())
+        let finished = run_finish_sql(merged, post.finish_sql.as_deref().unwrap(), None)
             .await
             .expect("the coordinator should finish the query");
 
         assert_eq!(finished.columns, vec!["a".to_string()]);
         assert_eq!(finished.rows[0]["a"], serde_json::Value::from(10.0));
+    }
+
+    /// No node sent a row (#212): the finish failed with "the merged result has
+    /// no columns to finish over". A single node answers an ungrouped
+    /// aggregate over nothing with one row, a grouped one with none.
+    #[tokio::test]
+    async fn a_computed_column_over_no_rows_answers_as_one_node_would() {
+        let empty = || SqlResponse {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            execution_time_ms: 0,
+            truncated: false,
+            partial: false,
+            incomplete_nodes: Vec::new(),
+        };
+        for (sql, want) in [
+            ("SELECT SUM(v) / COUNT(v) AS a FROM t WHERE name = 'x'", Some(serde_json::Value::Null)),
+            ("SELECT COUNT(v) + 1 AS a FROM t WHERE name = 'x'", Some(serde_json::Value::from(1))),
+            ("SELECT name, SUM(v) / COUNT(v) AS a FROM t WHERE name = 'x' GROUP BY name", None),
+        ] {
+            let SqlMerge::GroupedAggregate { how, post } = sql_merge_strategy(sql) else {
+                panic!("expected a computed plan: {sql}");
+            };
+            let merged = merge_grouped_aggregate(empty(), vec![empty(), empty()], &how, &post, 100);
+            let finished = run_finish_sql(merged, post.finish_sql.as_deref().unwrap(), post.node_sql.as_deref())
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            match want {
+                Some(value) => {
+                    assert_eq!(finished.columns, vec!["a".to_string()], "{sql}");
+                    assert_eq!(finished.rows.len(), 1, "{sql}");
+                    assert_eq!(finished.rows[0]["a"], value, "{sql}");
+                }
+                None => {
+                    assert_eq!(finished.columns, vec!["name".to_string(), "a".to_string()], "{sql}");
+                    assert!(finished.rows.is_empty(), "{sql}");
+                }
+            }
+        }
     }
 
     /// A group key rides through the finishing step untouched, and the
@@ -5552,7 +5811,7 @@ mod sql_merge_tests {
             &post,
             100,
         );
-        let finished = run_finish_sql(merged, post.finish_sql.as_deref().unwrap())
+        let finished = run_finish_sql(merged, post.finish_sql.as_deref().unwrap(), None)
             .await
             .expect("finishes");
 
@@ -6021,7 +6280,7 @@ mod finish_sql_tests {
         };
         finish_derived(&mut merged, &post.derived);
 
-        let finished = run_finish_sql(merged, finish_sql)
+        let finished = run_finish_sql(merged, finish_sql, None)
             .await
             .expect("the finishing query must be valid SQL over the merged rows");
 
@@ -6078,7 +6337,7 @@ mod finish_sql_tests {
         };
         finish_derived(&mut merged, &post.derived);
 
-        let finished = run_finish_sql(merged, finish_sql)
+        let finished = run_finish_sql(merged, finish_sql, None)
             .await
             .expect("the finishing query must be valid SQL over the merged rows");
         let row = &finished.rows[0];

@@ -106,18 +106,34 @@ Output: merged HybridSearchResponse
 
 ### SQL Query (`/_sql`)
 
-```
-Input: local SqlResponse + Vec<peer SqlResponse>
-1. Use column schema from local response
-2. Union all rows from all responses
-3. Truncate to limit
-Output: merged SqlResponse
+Each node runs the query over the partitions it leads (`query_router.rs`,
+`sql_merge_strategy`); the coordinator combines what the outermost query
+projects:
 
-KNOWN LIMITATION: Aggregation queries (COUNT, SUM, AVG, GROUP BY)
-cannot be correctly merged by simple row union. Aggregations return
-per-node partial results. Correct distributed aggregation requires
-pushdown + coordinator-side re-aggregation (future work).
-```
+- rows: unioned, then the query's ORDER BY, OFFSET and LIMIT applied once;
+- `COUNT`, `SUM`, `MIN`, `MAX`: re-aggregated per group key; `AVG` and
+  variances from per-node running totals; `HAVING` on the combined groups;
+- an expression over aggregates (`SUM(v) / COUNT(v)`, `ROUND(AVG(x), 2)`):
+  the nodes return the aggregates, the coordinator applies the expression
+  over the combined values (a merge of no rows answers as one node would:
+  an ungrouped query one row, `COUNT` 0 and the rest NULL);
+- `COUNT(DISTINCT)` and exact quantiles: from per-node value tables, refused
+  above the row limit.
+
+Refused with `DistributedQueryUnsupported` (HTTP 400) rather than answered
+wrong, because each node would compute them over its own share only:
+
+- a query over more than one topic;
+- a join, a topic joined to itself included (#210);
+- a window function anywhere, a subquery included (#209);
+- a subquery used as a value (`IN`, `EXISTS`, a scalar subquery);
+- an aggregate, `DISTINCT`, `GROUP BY`, `LIMIT` or `OFFSET` inside a
+  subquery;
+- `UNION`/`INTERSECT`/`EXCEPT` without `ALL`, and set operations over
+  aggregates.
+
+A query a node can answer alone (it leads every partition the query reads)
+is not fanned out and has none of these limits.
 
 ### ES-Compatible Search (`/_search`)
 
@@ -242,7 +258,7 @@ Latency overhead = max(peer_RTT), not sum, since peers are queried in parallel.
 
 ## Known Limitations
 
-1. **SQL aggregations**: COUNT/SUM/AVG/GROUP BY return per-node partial results. Correct distributed aggregation requires pushdown + coordinator-side re-aggregation (future work).
+1. **SQL shapes refused on a cluster**: joins, window functions, subqueries used as values, and per-node work inside subqueries (see [SQL Query](#sql-query-_sql)). They need rows of several nodes at once, which the fan-out does not move.
 2. **Partition map staleness**: Refreshed before each fan-out from metadata store (DashMap, lock-free). After topology changes (node add/remove), queries may briefly route to old leaders. Graceful degradation: peer returns error, coordinator uses available results.
 3. **No query cancellation**: If coordinator times out waiting for a peer, the peer's query continues to completion (wasted work). Future: add cancellation tokens.
 4. **SQL fan-out is global**: SQL queries fan out to all peers regardless of which topics they reference. Parsing SQL to extract table names for partition-aware routing is future work.
