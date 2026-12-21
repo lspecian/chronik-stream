@@ -180,7 +180,7 @@ Chronik Stream implements the Kafka wire protocol with the following version sup
 | API | Min Version | Max Version | Notes |
 |-----|-------------|-------------|-------|
 | Produce | 0 | 9 | Full support |
-| Fetch | 0 | 13 | Full support |
+| Fetch | 0 | 12 | Full support |
 | ListOffsets | 0 | 7 | Full support |
 | Metadata | 0 | 12 | Full support |
 | LeaderAndIsr | 0 | 5 | Broker-only API |

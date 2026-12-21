@@ -15,11 +15,8 @@ pub const AUTH_REQUIRED_MARKER: &str = "SASL authentication required";
 
 /// Marker for an ACL denial on a consumer group, carried the same way.
 ///
-/// Only usable for APIs whose error response can actually express an error code
-/// (JoinGroup, SyncGroup, Heartbeat, LeaveGroup and the generic fallback).
-/// Produce, Fetch, Metadata and CreateTopics drop the code in
-/// [`ErrorHandler::build_error_response`] and emit an empty *success* body, so
-/// those handlers build their own denial from the parsed request instead.
+/// The connection's error path answers it in the failed API's own response
+/// (`error_response::build`), with the code on each group, topic or partition.
 pub const GROUP_AUTH_DENIED_MARKER: &str = "group authorization failed";
 
 /// Comprehensive error type for the integrated server
@@ -43,6 +40,12 @@ pub enum ServerError {
     #[error("{}: {0}", GROUP_AUTH_DENIED_MARKER)]
     GroupAuthorizationFailed(String),
 
+    /// A request this broker does not serve: an API or version it does not
+    /// advertise, or one it advertises but does not implement
+    /// (chronik-protocol's `UNSUPPORTED_VERSION_MARKER`).
+    #[error("{0}")]
+    UnsupportedVersion(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 }
@@ -55,6 +58,7 @@ pub enum ErrorCode {
     CoordinatorNotAvailable = 15,
     GroupAuthorizationFailed = 30,
     IllegalSaslState = 34,
+    UnsupportedVersion = 35,
     KafkaStorageError = 56,
 }
 
@@ -104,6 +108,10 @@ impl ErrorHandler {
                 warn!("Rejected unauthorized group access in {}: {}", context, msg);
                 ErrorRecovery::ReturnError(ErrorCode::GroupAuthorizationFailed)
             }
+            ServerError::UnsupportedVersion(msg) => {
+                warn!("Unsupported request in {}: {}", context, msg);
+                ErrorRecovery::ReturnError(ErrorCode::UnsupportedVersion)
+            }
             ServerError::Internal(msg) => {
                 error!("Internal server error in {}: {}", context, msg);
                 ErrorRecovery::ReturnError(ErrorCode::KafkaStorageError)
@@ -135,6 +143,9 @@ impl ErrorHandler {
         if error_string.contains(GROUP_AUTH_DENIED_MARKER) {
             return ServerError::GroupAuthorizationFailed(error_string);
         }
+        if error_string.contains(chronik_protocol::handler::UNSUPPORTED_VERSION_MARKER) {
+            return ServerError::UnsupportedVersion(error_string);
+        }
 
         if (error_string.contains("topic") || error_string.contains("Topic"))
             && (error_string.contains("not found") || error_string.contains("does not exist")) {
@@ -149,219 +160,6 @@ impl ErrorHandler {
         
         // Default to internal error
         ServerError::Internal(error.to_string())
-    }
-    
-    /// Build an error response for Kafka protocol
-    pub fn build_error_response(
-        &self,
-        error_code: ErrorCode,
-        correlation_id: i32,
-        api_key: i16,
-        api_version: i16,
-    ) -> Vec<u8> {
-        let mut response = Vec::new();
-        
-        // Size placeholder (4 bytes)
-        response.extend_from_slice(&[0, 0, 0, 0]);
-        
-        // Correlation ID (4 bytes)
-        response.extend_from_slice(&correlation_id.to_be_bytes());
-        // A flexible response header (v1) carries a tagged-fields byte after
-        // the correlation id, except ApiVersions's. Without it every field is
-        // read one byte early: a Heartbeat v4 error killed a Java consumer
-        // ("Buffer underflow while parsing response").
-        use chronik_protocol::parser::{is_flexible_version, ApiKey};
-        if let Some(key) = ApiKey::from_i16(api_key) {
-            if key != ApiKey::ApiVersions && is_flexible_version(key, api_version) {
-                response.push(0x00);
-            }
-        }
-        
-        // Error handling based on API
-        match api_key {
-            // Metadata (API key 3)
-            3 => {
-                // Metadata v9+ format (v12 is flexible)
-                // throttle_time_ms (4 bytes) - v9+
-                if api_version >= 9 {
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-
-                // brokers array (4 bytes for empty array)
-                response.extend_from_slice(&0i32.to_be_bytes());
-
-                // cluster_id (nullable string - null = 0xffff)
-                if api_version >= 2 {
-                    response.extend_from_slice(&(-1i16).to_be_bytes()); // null cluster_id
-                }
-
-                // controller_id (4 bytes)
-                if api_version >= 1 {
-                    response.extend_from_slice(&(-1i32).to_be_bytes()); // -1 = no controller
-                }
-
-                // topics array (4 bytes for empty array)
-                response.extend_from_slice(&0i32.to_be_bytes());
-
-                // cluster_authorized_operations (4 bytes) - v8+
-                if api_version >= 8 {
-                    response.extend_from_slice(&(-2147483648i32).to_be_bytes()); // Unknown
-                }
-
-                // tagged_fields (1 byte = 0x00 for empty) - v9+ flexible
-                if api_version >= 9 {
-                    response.push(0x00);
-                }
-            }
-            // CreateTopics
-            19 => {
-                if api_version >= 1 {
-                    // Throttle time (4 bytes)
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-                // Topics array count (4 bytes)
-                response.extend_from_slice(&0i32.to_be_bytes());
-            }
-            // Produce
-            0 => {
-                if api_version >= 1 {
-                    // Throttle time (4 bytes)
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-                // Topics array count (4 bytes)
-                response.extend_from_slice(&0i32.to_be_bytes());
-            }
-            // Fetch
-            1 => {
-                if api_version >= 1 {
-                    // Throttle time (4 bytes)
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-                // Topics array count (4 bytes)
-                response.extend_from_slice(&0i32.to_be_bytes());
-            }
-            // OffsetCommit
-            8 => {
-                if api_version >= 3 {
-                    // Throttle time (4 bytes)
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-                // Topics array count (4 bytes) - empty array
-                response.extend_from_slice(&0i32.to_be_bytes());
-            }
-            // JoinGroup (API key 11)
-            11 => {
-                // ThrottleTimeMs (v2+, required for v5+)
-                if api_version >= 2 {
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-                // ErrorCode (v0+)
-                response.extend_from_slice(&error_code.to_i16().to_be_bytes());
-                // GenerationId (v0+)
-                response.extend_from_slice(&(-1i32).to_be_bytes());
-                // ProtocolType (v7+, nullable string)
-                if api_version >= 7 {
-                    response.extend_from_slice(&(-1i16).to_be_bytes()); // null
-                }
-                // ProtocolName (v0+, nullable string)
-                response.extend_from_slice(&(-1i16).to_be_bytes()); // null
-                // Leader (v0+, non-nullable string)
-                response.extend_from_slice(&0i16.to_be_bytes()); // empty string
-                // SkipAssignment (v9+)
-                if api_version >= 9 {
-                    response.push(0x00); // false
-                }
-                // MemberId (v0+, non-nullable string)
-                response.extend_from_slice(&0i16.to_be_bytes()); // empty string
-                // Members array (v0+)
-                response.extend_from_slice(&0i32.to_be_bytes()); // empty array
-                // Tagged fields (v9+ flexible)
-                if api_version >= 9 {
-                    response.push(0x00); // no tagged fields
-                }
-            }
-            // SyncGroup (API key 14)
-            14 => {
-                // SyncGroup response format:
-                // v1+: throttle_time_ms (i32)
-                // v0+: error_code (i16)
-                // v5+: protocol_type (string), protocol_name (string)
-                // v0+: assignment (bytes)
-                // v4+: tagged_fields
-                if api_version >= 1 {
-                    response.extend_from_slice(&0i32.to_be_bytes()); // throttle_time_ms
-                }
-                response.extend_from_slice(&error_code.to_i16().to_be_bytes());
-                if api_version >= 5 {
-                    if api_version >= 4 {
-                        // compact empty strings (length 0 encoded as varint 1)
-                        response.push(1); // protocol_type: empty
-                        response.push(1); // protocol_name: empty
-                    } else {
-                        response.extend_from_slice(&0i16.to_be_bytes()); // protocol_type: empty
-                        response.extend_from_slice(&0i16.to_be_bytes()); // protocol_name: empty
-                    }
-                }
-                if api_version >= 4 {
-                    response.push(1); // compact bytes: empty assignment (length 0 encoded as varint 1)
-                } else {
-                    response.extend_from_slice(&(-1i32).to_be_bytes()); // standard bytes: null assignment
-                }
-                if api_version >= 4 {
-                    response.push(0x00); // tagged fields: none
-                }
-            }
-            // Heartbeat (API key 12)
-            12 => {
-                if api_version >= 1 {
-                    response.extend_from_slice(&0i32.to_be_bytes()); // throttle_time_ms
-                }
-                response.extend_from_slice(&error_code.to_i16().to_be_bytes());
-                if api_version >= 4 {
-                    response.push(0x00); // tagged fields
-                }
-            }
-            // LeaveGroup (API key 13)
-            13 => {
-                if api_version >= 1 {
-                    response.extend_from_slice(&0i32.to_be_bytes()); // throttle_time_ms
-                }
-                response.extend_from_slice(&error_code.to_i16().to_be_bytes());
-                if api_version >= 3 {
-                    // members array (empty for error)
-                    response.push(1); // compact array: 0 elements (encoded as varint 1)
-                }
-                if api_version >= 4 {
-                    response.push(0x00); // tagged fields
-                }
-            }
-            // DescribeConfigs (32), AlterConfigs (33), IncrementalAlterConfigs
-            // (44): throttle_time_ms, then an empty results array. Their
-            // responses carry the error per resource, which this builder
-            // cannot name; the bare error code below was read as a truncated
-            // throttle time ("Read underflow" in librdkafka, #192).
-            32 | 33 | 44 => {
-                response.extend_from_slice(&0i32.to_be_bytes());
-                let flexible = ApiKey::from_i16(api_key)
-                    .is_some_and(|key| is_flexible_version(key, api_version));
-                if flexible {
-                    response.push(1); // compact array: 0 entries
-                    response.push(0); // tagged fields
-                } else {
-                    response.extend_from_slice(&0i32.to_be_bytes());
-                }
-            }
-            _ => {
-                // Generic error response
-                response.extend_from_slice(&error_code.to_i16().to_be_bytes());
-            }
-        }
-        
-        // Update size
-        let size = (response.len() - 4) as i32;
-        response[0..4].copy_from_slice(&size.to_be_bytes());
-        
-        response
     }
 }
 
@@ -449,67 +247,6 @@ mod tests {
                 assert_eq!(code.to_i16(), ErrorCode::UnknownTopicOrPartition.to_i16());
             }
             _ => panic!("Expected ReturnError recovery"),
-        }
-    }
-
-    /// A flexible response carries the header's tagged-fields byte: a
-    /// Heartbeat v4 error without it was read one byte early by the Java
-    /// client, which died with "Buffer underflow".
-    #[test]
-    fn flexible_error_responses_have_a_flexible_header() {
-        let h = ErrorHandler::new();
-        // v4: size, correlation id, header tags, throttle, error, body tags.
-        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 12, 4);
-        assert_eq!(r.len(), 4 + 4 + 1 + 4 + 2 + 1);
-        assert_eq!(&r[4..8], &7i32.to_be_bytes());
-        assert_eq!(r[8], 0, "header tagged fields");
-        assert_eq!(&r[13..15], &ErrorCode::CoordinatorNotAvailable.to_i16().to_be_bytes());
-        // v3 is not flexible: no tagged fields anywhere.
-        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 12, 3);
-        assert_eq!(r.len(), 4 + 4 + 4 + 2);
-        // ApiVersions keeps a v0 header at every version.
-        let r = h.build_error_response(ErrorCode::CoordinatorNotAvailable, 7, 18, 3);
-        assert_eq!(&r[8..10], &ErrorCode::CoordinatorNotAvailable.to_i16().to_be_bytes());
-    }
-}
-#[cfg(test)]
-mod config_api_error_tests {
-    use super::*;
-    use chronik_protocol::parser::{is_flexible_version, ApiKey};
-
-    /// A DescribeConfigs, AlterConfigs or IncrementalAlterConfigs that fails
-    /// is answered with a response the client can read: throttle time, then
-    /// an empty results array. The generic answer was a bare 2-byte error
-    /// code, which librdkafka (expecting the 4-byte throttle time first)
-    /// rejected with "Read underflow" (#192).
-    #[test]
-    fn config_api_errors_are_decodable() {
-        let h = ErrorHandler::new();
-        for (api, key, versions) in [
-            (32i16, ApiKey::DescribeConfigs, 0..=4i16),
-            (33, ApiKey::AlterConfigs, 0..=2),
-            (44, ApiKey::IncrementalAlterConfigs, 0..=1),
-        ] {
-            for v in versions {
-                let r = h.build_error_response(ErrorCode::KafkaStorageError, 9, api, v);
-                let flexible = is_flexible_version(key, v);
-                let mut body = &r[8..];
-                if flexible {
-                    assert_eq!(body[0], 0, "api {api} v{v}: header tags");
-                    body = &body[1..];
-                }
-                // throttle_time_ms
-                assert_eq!(&body[..4], &0i32.to_be_bytes(), "api {api} v{v}");
-                body = &body[4..];
-                if flexible {
-                    // empty compact array, then the body's tagged fields
-                    assert_eq!(body, &[1u8, 0][..], "api {api} v{v}");
-                } else {
-                    assert_eq!(body, &0i32.to_be_bytes()[..], "api {api} v{v}");
-                }
-                let size = i32::from_be_bytes([r[0], r[1], r[2], r[3]]) as usize;
-                assert_eq!(size, r.len() - 4, "api {api} v{v}: size prefix");
-            }
         }
     }
 }

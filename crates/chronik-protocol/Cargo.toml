@@ -15,7 +15,6 @@ chronik-scram = { path = "../chronik-scram" }
 # Core
 bytes = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -43,6 +42,8 @@ rand = { workspace = true }
 subtle = { workspace = true }
 
 [dev-dependencies]
+# Tests decode Chronik's hand-written encodings with the generated Kafka schemas.
+kafka-protocol = { version = "0.15.1", default-features = false, features = ["broker", "client"] }
 tokio-test = "0.4"
 proptest = { workspace = true }
 criterion = "0.5"

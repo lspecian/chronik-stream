@@ -22,6 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod integrated_server;
 mod error_handler;
+mod error_response;  // a failed request answered in its own API's shape
 mod kafka_handler;
 mod produce_handler;
 mod txn_coordinator;  // ends transactions: markers, completion, timeouts

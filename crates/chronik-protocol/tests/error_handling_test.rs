@@ -115,15 +115,31 @@ async fn test_unsupported_version_errors() {
     request.put_i16(4);
     request.put_slice(b"test");
     
+    // It fails with the marker; the connection's error path closes the
+    // connection, as Kafka does (a bare 2-byte error code was answered).
+    assert_unsupported(handler.handle_request(&request).await);
+}
+
+/// An ApiVersions newer than this broker serves is answered at v0 with
+/// UNSUPPORTED_VERSION and the versions it does serve, so the client can pick
+/// one (it was a bare 2-byte error code: no list to pick from).
+#[tokio::test]
+async fn test_unsupported_api_versions_answers_v0_with_the_list() {
+    let handler = ProtocolHandler::new();
+    let mut request = BytesMut::new();
+    request.put_i16(18); // ApiVersions
+    request.put_i16(99);
+    request.put_i32(77);
+    request.put_i16(4);
+    request.put_slice(b"test");
+
     let response = handler.handle_request(&request).await.unwrap();
-    
-    // Should return UNSUPPORTED_VERSION error
-    let error_code = extract_error_code(&response.body);
-    assert_eq!(
-        error_code,
-        Some(ErrorCode::UnsupportedVersion as i16),
-        "Should return UNSUPPORTED_VERSION error"
-    );
+    assert_eq!(response.header.correlation_id, 77);
+    let mut body = response.body.clone();
+    assert_eq!(body.get_i16(), ErrorCode::UnsupportedVersion as i16);
+    let apis = body.get_i32();
+    assert!(apis > 10, "{apis} APIs listed");
+    assert_eq!(body.remaining(), apis as usize * 6, "v0: the list and nothing after it");
 }
 
 /// Test SASL authentication failure
@@ -155,40 +171,19 @@ async fn test_sasl_authentication_failure() {
     );
 }
 
-/// Test error response format consistency
+/// An unknown API, and Kafka broker-to-broker APIs this broker does not
+/// serve, fail with the marker (and the connection is closed).
 #[tokio::test]
 async fn test_error_response_format() {
     let handler = ProtocolHandler::new();
-    
-    // APIs that should return an error response. (InitProducerId (22) is NOT here
-    // anymore — it is now a fully supported transaction API and correctly returns
-    // NO_ERROR.)
-    let error_apis = vec![
-        (99, "NonExistentAPI"),  // unknown API key
-        (4, "LeaderAndIsr"),     // broker-internal API we don't serve
-    ];
-    
-    for (api_key, name) in error_apis {
+    for api_key in [99i16, 4 /* LeaderAndIsr */, 27 /* WriteTxnMarkers */] {
         let mut request = BytesMut::new();
         request.put_i16(api_key);
         request.put_i16(0);
         request.put_i32(12345);
         request.put_i16(4);
         request.put_slice(b"test");
-        
-        let response = handler.handle_request(&request).await.unwrap();
-        
-        // Verify correlation ID is preserved
-        assert_eq!(response.header.correlation_id, 12345);
-        
-        // Verify response has error code
-        let error_code = extract_error_code(&response.body);
-        assert!(
-            error_code.is_some() && error_code != Some(0),
-            "API {} ({}) should return error code",
-            api_key,
-            name
-        );
+        assert_unsupported(handler.handle_request(&request).await);
     }
 }
 
@@ -264,19 +259,18 @@ async fn test_sequential_error_handling() {
         request.put_i16(4);
         request.put_slice(b"test");
         
-        let result = handler.handle_request(&request).await;
-        assert!(
-            result.is_ok(),
-            "Request {} should not panic",
-            i
-        );
-        
-        let response = result.unwrap();
-        assert_eq!(
-            response.header.correlation_id,
-            i,
-            "Correlation ID should be preserved"
-        );
+        assert_unsupported(handler.handle_request(&request).await);
+    }
+}
+
+/// The request failed as one this broker does not serve.
+fn assert_unsupported(result: chronik_common::Result<chronik_protocol::handler::Response>) {
+    match result {
+        Ok(r) => panic!("answered ({} bytes) instead of failing", r.body.len()),
+        Err(e) => assert!(
+            e.to_string().contains(chronik_protocol::handler::UNSUPPORTED_VERSION_MARKER),
+            "unexpected error: {e}"
+        ),
     }
 }
 

@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `/_sql` counted fewer records for a moment while they moved from the hot buffer to Parquet (#201). A flush registers its Parquet file, then moves the hot buffer past it; a query that listed the topic's files before a flush and read the hot buffer after it counted that flush's records nowhere, because the live Parquet listing was cached for a second and DataFusion plans a union's inputs concurrently. On a topic receiving ~60 records/s, a `COUNT(*)` over one partition went from 1,825 to 933 and back. Each query now reads a topic's hot buffer and its Parquet files against one snapshot (`hot_cold_view.rs`): the hot rows and, per partition, the flushed offset they start after; Parquet serves each partition up to that offset, from a listing taken after the flushes the snapshot saw (a per-topic flush generation), and leaves out a file registered after the snapshot, whose records are still the snapshot's hot rows. The result-cache path takes the snapshot before listing segments. Also, a topic's first flush left its records unread until the cold table was registered, up to `CHRONIK_SQL_COLD_PROBE_MS` later (the count fell to 0): the cold table is now looked for at once when the hot buffer has moved past a flush, and a query that raced the first flush runs again. Test: `tests/cluster/e2e/sql_handoff_no_gap.sh` (v2.23.5: the count went down up to 12 times in 832 polls; now never).
 
+Every advertised request version is now checked against Kafka's own schemas
+(`tests/cluster/e2e/wire_schema.sh`, `wire-probe`). What it found:
+
+- A failed request was answered with a bare 2-byte error code whatever the
+  API (the #192 crash in librdkafka, for every API, not only the config
+  APIs). It is now answered in that API's own response, with the error on
+  each element; a request that cannot be decoded, is not advertised, or is an
+  `acks=0` produce gets the connection closed, as Kafka does.
+- Kafka 2.4–2.8 Java consumer groups never worked: FindCoordinator v3 was
+  parsed and answered as v2, and the client failed with "Buffer underflow"
+  (`tests/cluster/e2e/old_client_groups.sh`, Kafka 2.8.2).
+- JoinGroup v6–8 answers were written in the non-flexible encoding.
+- A member joining a group that waits on SyncGroup (two consumers starting
+  together) was refused with an internal error and left in the group; it now
+  starts a new rebalance, as in Kafka. A rejoin with a changed subscription
+  rebalances too.
+- A JoinGroup whose protocol metadata is not a consumer subscription
+  (Connect, custom clients) failed; Kafka treats it as opaque bytes.
+- AlterConfigs v2 had no flexible encoding, in either direction.
+- FindCoordinator v4 answered only the first key of a batched lookup.
+- DescribeLogDirs v0–2 lacked a byte per partition (`kafka-log-dirs.sh` died
+  with "Buffer underflow"); CreatePartitions v0 lacked `error_message`;
+  ApiVersions v1–2 put the throttle time first.
+- An unsupported ApiVersions is answered at v0 with `UNSUPPORTED_VERSION` and
+  the supported list (KIP-511); any other unsupported version closes the
+  connection instead of being parsed.
+
+### Changed
+
+- Fetch is advertised up to v12. v13 names topics by id, which no topic
+  carries on the wire (Metadata answers all-zero ids), and its requests were
+  never parsed; clients never chose it.
+- The broker-to-broker APIs (LeaderAndIsr, StopReplica, UpdateMetadata,
+  ControlledShutdown, WriteTxnMarkers) are no longer advertised, as a KRaft
+  broker does not advertise them; they were answered with a bare error code.
+
 ## [2.23.5] - 2026-12-21
 
 ### Upgrading

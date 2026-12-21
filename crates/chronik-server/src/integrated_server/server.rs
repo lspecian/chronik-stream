@@ -524,7 +524,6 @@ impl IntegratedKafkaServer {
         result: chronik_common::Result<chronik_protocol::handler::Response>,
         answered: bool,
         error_handler: &Arc<ErrorHandler>,
-        correlation_id: i32,
         request_data: &[u8],
         addr: std::net::SocketAddr,
     ) -> ResponseSlot {
@@ -535,27 +534,23 @@ impl IntegratedKafkaServer {
                 debug!("acks=0 produce from {} failed, closing the connection: {}", addr, e);
                 ResponseSlot::Close
             }
-            Err(e) => Self::build_error_bytes(e, error_handler, correlation_id, request_data, addr)
-                .await
-                .map_or(ResponseSlot::Nothing, ResponseSlot::Write),
+            Err(e) => Self::error_slot(e, error_handler, request_data, addr).await,
         }
     }
 
-    /// Handle request processing errors with recovery strategies
-    ///
-    /// Complexity: < 25 (error conversion + recovery)
-    /// Produce the wire bytes for an error response, or `None` to write nothing.
-    /// Mirrors the old `handle_request_error_recovery` recovery logic but returns
-    /// bytes instead of writing, so error responses flow through the ordered
-    /// writer and stay in request order like every other response. Shared by
-    /// plaintext and TLS.
-    async fn build_error_bytes(
+    /// What a failed request gets: its API's own response carrying the error
+    /// (`error_response::build`), written in request order through the ordered
+    /// writer like every other response; or the connection closed, when the
+    /// error calls for it or the request cannot be answered in its own shape
+    /// (undecodable, unadvertised). A request is never left unanswered on an
+    /// open connection: the client would wait for it until its own timeout.
+    /// Shared by plaintext and TLS.
+    async fn error_slot(
         error: chronik_common::Error,
         error_handler: &Arc<ErrorHandler>,
-        correlation_id: i32,
         request_data: &[u8],
         addr: std::net::SocketAddr,
-    ) -> Option<Vec<u8>> {
+    ) -> ResponseSlot {
         let server_error = ErrorHandler::from_anyhow(anyhow::anyhow!("{}", error));
         let recovery = error_handler
             .handle_error(server_error, &format!("request from {}", addr))
@@ -563,26 +558,19 @@ impl IntegratedKafkaServer {
 
         match recovery {
             ErrorRecovery::ReturnError(error_code) => {
-                let (api_key, api_version) = if request_data.len() >= 4 {
-                    (
-                        i16::from_be_bytes([request_data[0], request_data[1]]),
-                        i16::from_be_bytes([request_data[2], request_data[3]]),
-                    )
-                } else {
-                    (0, 0) // Fallback for malformed requests
-                };
-                Some(error_handler.build_error_response(
-                    error_code,
-                    correlation_id,
-                    api_key,
-                    api_version,
-                ))
+                match crate::error_response::build(request_data, error_code.to_i16()) {
+                    Some(bytes) => ResponseSlot::Write(bytes),
+                    None => {
+                        info!("Error from {} cannot be answered in its API's shape → closing the connection", addr);
+                        ResponseSlot::Close
+                    }
+                }
             }
             ErrorRecovery::CloseConnection => {
-                info!("Error from {} → sending no response (connection closes on next read)", addr);
-                None
+                info!("Error from {} → closing the connection", addr);
+                ResponseSlot::Close
             }
-            _ => None,
+            _ => ResponseSlot::Close,
         }
     }
 
@@ -672,18 +660,13 @@ impl IntegratedKafkaServer {
                             };
 
                             // Parse request metadata
-                            let (api_key, _api_version, correlation_id) = Self::parse_request_metadata(&request_buffer, request_size);
+                            let (api_key, _api_version, _correlation_id) = Self::parse_request_metadata(&request_buffer, request_size);
 
                             // Pre-authentication gate, enforced by CLOSING the
                             // connection rather than answering.
                             //
-                            // An error response cannot carry the refusal for the
-                            // APIs that matter: build_error_response() ignores the
-                            // error code for Produce/Fetch/Metadata and emits an
-                            // empty *success* body, so a refused Produce would read
-                            // to the client as "accepted, zero results" — silent
-                            // data loss dressed as success. Kafka closes the
-                            // connection in this situation; so do we.
+                            // Kafka closes the connection in this situation; so
+                            // do we.
                             if conn_ctx.check_request_allowed(api_key).await.is_err() {
                                 break;
                             }
@@ -759,7 +742,6 @@ impl IntegratedKafkaServer {
                                     result,
                                     answered,
                                     &error_handler_clone,
-                                    correlation_id,
                                     &request_data,
                                     addr_clone,
                                 ).await;
@@ -860,7 +842,7 @@ impl IntegratedKafkaServer {
                                 Err(_) => break,
                             };
 
-                            let (api_key, _api_version, correlation_id) = Self::parse_request_metadata(&request_buffer, request_size);
+                            let (api_key, _api_version, _correlation_id) = Self::parse_request_metadata(&request_buffer, request_size);
 
                             // Pre-authentication gate — see the plaintext accept
                             // loop for why refusal closes the connection instead
@@ -931,7 +913,6 @@ impl IntegratedKafkaServer {
                                     result,
                                     answered,
                                     &error_handler_clone,
-                                    correlation_id,
                                     &request_data,
                                     addr_clone,
                                 ).await;
@@ -1111,11 +1092,11 @@ mod tests {
         let writer = IntegratedKafkaServer::spawn_ordered_writer(Arc::new(tokio::sync::Mutex::new(server_end)), addr);
         let failed = || Err(chronik_common::Error::Protocol("partition error".into()));
         let slots = [
-            IntegratedKafkaServer::response_slot(Ok(produce_response(1)), true, &handler, 1, &[], addr).await,
-            IntegratedKafkaServer::response_slot(Ok(produce_response(2)), false, &handler, 2, &[], addr).await,
-            IntegratedKafkaServer::response_slot(Ok(produce_response(3)), true, &handler, 3, &[], addr).await,
-            IntegratedKafkaServer::response_slot(failed(), false, &handler, 4, &[], addr).await,
-            IntegratedKafkaServer::response_slot(Ok(produce_response(5)), true, &handler, 5, &[], addr).await,
+            IntegratedKafkaServer::response_slot(Ok(produce_response(1)), true, &handler, &[], addr).await,
+            IntegratedKafkaServer::response_slot(Ok(produce_response(2)), false, &handler, &[], addr).await,
+            IntegratedKafkaServer::response_slot(Ok(produce_response(3)), true, &handler, &[], addr).await,
+            IntegratedKafkaServer::response_slot(failed(), false, &handler, &[], addr).await,
+            IntegratedKafkaServer::response_slot(Ok(produce_response(5)), true, &handler, &[], addr).await,
         ];
         for slot in slots {
             let (tx, rx) = tokio::sync::oneshot::channel();

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 /// FindCoordinator request
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindCoordinatorRequest {
-    /// Coordinator key (group id for consumer groups)
-    pub key: String,
+    /// Coordinator keys (group or transactional ids): one before v4, any
+    /// number from v4 (KIP-699 batched lookups).
+    pub keys: Vec<String>,
     /// Coordinator type (0 = group, 1 = transaction)
     pub key_type: i8,
 }

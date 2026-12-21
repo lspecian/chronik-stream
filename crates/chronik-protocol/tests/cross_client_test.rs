@@ -118,13 +118,16 @@ async fn test_confluent_kafka_go_compatibility() {
     let mut w = &wire[..];
     assert_eq!(w.get_i32(), 999, "correlation_id at the front of the wire response");
 
-    // ApiVersions v1 body layout (chronik): throttle_time_ms, error_code, array.
-    let throttle_time = w.get_i32();
-    assert!(throttle_time >= 0);
+    // ApiVersions v1 body, as Kafka's schema lays it out: error_code, the
+    // array of (api_key, min, max), then throttle_time_ms.
     let error_code = w.get_i16();
     assert_eq!(error_code, 0);
     let array_len = w.get_i32();
     assert!(array_len > 0);
+    w = &w[array_len as usize * 6..];
+    let throttle_time = w.get_i32();
+    assert!(throttle_time >= 0);
+    assert!(w.is_empty(), "{} bytes after throttle_time_ms", w.len());
 }
 
 /// Test compatibility with node-rdkafka client requests

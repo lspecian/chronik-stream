@@ -182,19 +182,18 @@ pub struct CreatePartitionsTopicResult {
     pub name: String,
     /// Error code
     pub error_code: i16,
-    /// Error message (v1+)
+    /// Error message
     pub error_message: Option<String>,
 }
 
 impl KafkaEncodable for CreatePartitionsTopicResult {
-    fn encode(&self, encoder: &mut Encoder, version: i16) -> Result<()> {
+    fn encode(&self, encoder: &mut Encoder, _version: i16) -> Result<()> {
         encoder.write_string(Some(&self.name));
         encoder.write_i16(self.error_code);
 
-        // error_message is only in v1+
-        if version >= 1 {
-            encoder.write_string(self.error_message.as_deref());
-        }
+        // error_message is in every version (it was written from v1 only, and
+        // a v0 answer was two bytes short)
+        encoder.write_string(self.error_message.as_deref());
 
         Ok(())
     }
