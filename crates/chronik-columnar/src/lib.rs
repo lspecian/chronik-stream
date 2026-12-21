@@ -70,7 +70,7 @@ pub use vector_cache::QueryEmbeddingCache;
 pub use hot_buffer::{HotDataBuffer, HotBufferConfig, WalBatchDecoder, WalBatchRecord, HotBufferStats, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable, TopicHotSnapshot};
 pub use hot_cold_view::HotColdView;
 pub use live_parquet::{
-    bounded_read, timestamp_bounds_ms, BoundedRead, LiveParquetTableProvider, ParquetFile, ParquetPathSource, StaticParquetPaths,
+    bounded_read, timestamp_bounds_ms, BoundedRead, LiveParquetTableProvider, LogStartSource, ParquetFile, ParquetPathSource, StaticParquetPaths,
     DEFAULT_PARQUET_REFRESH_MS,
 };
 pub use json_schema::InferredJsonSchema;

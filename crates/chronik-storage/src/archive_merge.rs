@@ -19,7 +19,15 @@
 //! Safety:
 //! - Only archives whose offset ranges are contiguous are merged: a merged
 //!   archive covers exactly the offsets its sources covered (fetch and the
-//!   legacy-index retirement trust an archive's range).
+//!   legacy-index retirement trust an archive's range), less those below the
+//!   partition's log start.
+//!
+//! The log start (DeleteRecords, retention) can fall inside an archive: its
+//! records below it are deleted, and searches skip them. A merge leaves them
+//! out, and an archive with at least half of its offsets below the log start
+//! is rewritten on its own without them (#206; up to v2.23.5 they stayed until
+//! retention could delete the whole archive, which for a merged one was never:
+//! retention held its cut back to the archive's start).
 //! - The catalogue swaps the sources for the merge in one locked step, and
 //!   only if every source is still registered (`replace_segments`): a
 //!   truncation or topic delete that ran meanwhile wins and the merge is
@@ -185,6 +193,73 @@ pub fn plan(mut archives: Vec<SegmentMetadata>, policy: &MergePolicy) -> Vec<Vec
     runs
 }
 
+/// The runs to write for a partition whose log start is `log_start`: the
+/// [`plan`] of its archives that hold records at or above it (those wholly
+/// below are retention's to delete), and, on its own, each archive with at
+/// least half of its offsets below it that no run takes
+/// ([`crate::archive::worth_rewriting_above`]). In offset order.
+pub fn plan_above(archives: Vec<SegmentMetadata>, log_start: i64, policy: &MergePolicy) -> Vec<Vec<SegmentMetadata>> {
+    let archives: Vec<SegmentMetadata> = archives.into_iter().filter(|s| s.max_offset >= log_start).collect();
+    let mut runs = plan(archives.clone(), policy);
+    for s in archives {
+        let taken = runs.iter().flatten().any(|r| r.segment_id == s.segment_id);
+        if !taken && crate::archive::worth_rewriting_above(s.min_offset, s.max_offset, log_start) {
+            runs.push(vec![s]);
+        }
+    }
+    runs.sort_by_key(|r| r[0].min_offset);
+    runs
+}
+
+/// Merge `indices` into `directory`, leaving out the documents below
+/// `log_start` when any source holds some. Returns the index and how many
+/// documents it holds.
+fn merge_above<D: Into<Box<dyn tantivy::Directory>>>(
+    indices: &[tantivy::Index],
+    log_start: i64,
+    directory: D,
+) -> Result<(tantivy::Index, u64)> {
+    use tantivy::directory::OwnedBytes;
+    use tantivy::fastfield::{write_alive_bitset, AliveBitSet};
+    use tantivy::index::SegmentReader;
+
+    let error = |e: tantivy::TantivyError| Error::Internal(format!("merge: {e}"));
+    let mut segments = Vec::new();
+    let mut alive = Vec::new();
+    let mut kept = 0u64;
+    let mut dropped = 0u64;
+    for index in indices {
+        for segment in index.searchable_segments().map_err(error)? {
+            let reader = SegmentReader::open(&segment).map_err(error)?;
+            let column = reader.fast_fields().i64("_offset").map_err(error)?;
+            let mut keep = tantivy::BitSet::with_max_value(reader.max_doc());
+            for doc in 0..reader.max_doc() {
+                if reader.alive_bitset().is_some_and(|a| a.is_deleted(doc)) {
+                    continue;
+                }
+                if column.first(doc).is_some_and(|o| o >= log_start) {
+                    keep.insert(doc);
+                    kept += 1;
+                } else {
+                    dropped += 1;
+                }
+            }
+            let mut encoded = Vec::new();
+            write_alive_bitset(&keep, &mut encoded).map_err(|e| Error::Internal(format!("alive bitset: {e}")))?;
+            segments.push(segment);
+            alive.push(Some(AliveBitSet::open(OwnedBytes::new(encoded))));
+        }
+    }
+    if dropped == 0 {
+        // As before: Tantivy's own merge of the indices.
+        let merged = tantivy::indexer::merge_indices(indices, directory).map_err(error)?;
+        return Ok((merged, kept));
+    }
+    let merged = tantivy::indexer::merge_filtered_segments(&segments, crate::tantivy_segment::archive_settings(), alive, directory)
+        .map_err(error)?;
+    Ok((merged, kept))
+}
+
 /// Archive files in the archives' directories that the catalogue does not
 /// reference and that are older than `min_age`, deleted. They are what a crash
 /// leaves: a merge uploaded but never swapped in, or merged-away sources never
@@ -325,13 +400,14 @@ pub async fn merge_all(store: &Arc<dyn ObjectStore>, index: &Arc<SegmentIndex>, 
     let results: Vec<Vec<((String, i32, i64, i64), Result<RunOutcome>)>> =
         futures::stream::iter(by_partition.into_iter().map(|((topic, partition), archives)| async move {
             let mut done = Vec::new();
-            for run in plan(archives, policy) {
+            let log_start = index.log_start(&topic, partition).await;
+            for run in plan_above(archives, log_start, policy) {
                 if policy.yield_while.is_some_and(|behind| behind()) {
                     deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
                 let at = (topic.clone(), partition, run[0].min_offset, run[run.len() - 1].max_offset);
-                let result = merge_run(store, index, &run, policy).await;
+                let result = merge_run(store, index, &run, policy, log_start).await;
                 done.push((at, result));
             }
             done
@@ -382,11 +458,17 @@ pub async fn merge_run(
     index: &Arc<SegmentIndex>,
     run: &[SegmentMetadata],
     policy: &MergePolicy,
+    log_start: i64,
 ) -> Result<RunOutcome> {
     let (first, last) = (run.first().expect("a run"), run.last().expect("a run"));
     let topic = first.topic.clone();
     let partition = first.partition;
-    let key = merged_key(&first.object_store_path, first.min_offset, last.max_offset);
+    // What lies below the log start is deleted: the result starts there.
+    let min_offset = first.min_offset.max(log_start);
+    if min_offset > last.max_offset {
+        return Ok(RunOutcome::Merged { merges: 0, archives: 0 });
+    }
+    let key = merged_key(&first.object_store_path, min_offset, last.max_offset);
 
     // Open every source (kept alive until the merge is written).
     let work = crate::scratch::tempdir().map_err(|e| Error::Internal(format!("merge temp dir: {e}")))?;
@@ -405,7 +487,7 @@ pub async fn merge_run(
     let meta = ArchiveMetadata {
         topic: topic.clone(),
         partition,
-        base_offset: first.min_offset,
+        base_offset: min_offset,
         last_offset: last.max_offset,
         record_count: run.iter().map(|s| s.record_count).sum(),
         min_timestamp: run.iter().map(|s| s.min_timestamp).min().unwrap_or(0),
@@ -415,22 +497,25 @@ pub async fn merge_run(
     };
     let out_dir = work.path().join("merged");
     let archive_path = work.path().join("merged.tar");
-    let (size_bytes, filter) = {
+    let (size_bytes, filter, record_count) = {
         let indices: Vec<tantivy::Index> = readers.iter().map(|r| r.index().clone()).collect();
-        let (out_dir, archive_path, meta) = (out_dir.clone(), archive_path.clone(), meta.clone());
+        let (out_dir, archive_path, mut meta) = (out_dir.clone(), archive_path.clone(), meta.clone());
         // The merged index in memory when the build budget has room (it comes
         // out about the size of its sources; only the tar reaches the disk),
         // else in the scratch directory.
         let sources: u64 = run.iter().map(|s| s.size_bytes).sum();
         let reservation = crate::build_memory::reserve(sources + sources / 10);
-        tokio::task::spawn_blocking(move || -> Result<(u64, Option<TermFilter>)> {
-            let metadata_json = serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(format!("{e}")))?;
+        tokio::task::spawn_blocking(move || -> Result<(u64, Option<TermFilter>, usize)> {
+            let metadata_of = |meta: &mut ArchiveMetadata, kept: u64| {
+                meta.record_count = kept as usize;
+                serde_json::to_vec_pretty(&*meta).map_err(|e| Error::Internal(format!("{e}")))
+            };
             let filter = if reservation.is_some() {
                 let raw = tantivy::directory::RamDirectory::create();
-                let merged = tantivy::indexer::merge_indices(&indices, raw.clone())
-                    .map_err(|e| Error::Internal(format!("merge: {e}")))?;
+                let (merged, kept) = merge_above(&indices, log_start, raw.clone())?;
                 crate::text_analysis::register_analyzer(&merged);
                 let filter = TermFilter::build(&merged).ok();
+                let metadata_json = metadata_of(&mut meta, kept)?;
                 TantivySegmentWriter::write_archive_from_index(&archive_path, &merged, &raw, &metadata_json)?;
                 filter
             } else {
@@ -438,10 +523,10 @@ pub async fn merge_run(
                 std::fs::create_dir_all(&index_dir).map_err(|e| Error::Internal(format!("{e}")))?;
                 let directory = tantivy::directory::MmapDirectory::open(&index_dir)
                     .map_err(|e| Error::Internal(format!("{e}")))?;
-                let merged = tantivy::indexer::merge_indices(&indices, directory)
-                    .map_err(|e| Error::Internal(format!("merge: {e}")))?;
+                let (merged, kept) = merge_above(&indices, log_start, directory)?;
                 crate::text_analysis::register_analyzer(&merged);
                 let filter = TermFilter::build(&merged).ok();
+                let metadata_json = metadata_of(&mut meta, kept)?;
                 let metadata_path = out_dir.join("metadata.json");
                 std::fs::write(&metadata_path, &metadata_json).map_err(|e| Error::Internal(format!("{e}")))?;
                 TantivySegmentWriter::write_archive(&archive_path, &index_dir, &metadata_path)?;
@@ -449,7 +534,7 @@ pub async fn merge_run(
             };
             drop(reservation);
             let size = std::fs::metadata(&archive_path).map_err(|e| Error::Internal(format!("{e}")))?.len();
-            Ok((size, filter))
+            Ok((size, filter, meta.record_count))
         })
         .await
         .map_err(|e| Error::Internal(format!("merge task: {e}")))??
@@ -468,12 +553,12 @@ pub async fn merge_run(
     abort_if_testing("after-upload");
 
     let merged = SegmentMetadata {
-        segment_id: format!("{}-{}-{}-{}", topic, partition, first.min_offset, last.max_offset),
+        segment_id: format!("{}-{}-{}-{}", topic, partition, min_offset, last.max_offset),
         topic: topic.clone(),
         partition,
-        min_offset: first.min_offset,
+        min_offset,
         max_offset: last.max_offset,
-        record_count: meta.record_count,
+        record_count,
         min_timestamp: meta.min_timestamp,
         max_timestamp: meta.max_timestamp,
         object_store_path: key.clone(),
@@ -490,7 +575,7 @@ pub async fn merge_run(
         return Ok(RunOutcome::Raced);
     }
     abort_if_testing("after-swap");
-    info!(topic = %topic, partition, archives = run.len(), min_offset = first.min_offset, max_offset = last.max_offset, size_bytes, "merged archives");
+    info!(topic = %topic, partition, archives = run.len(), min_offset, max_offset = last.max_offset, record_count, size_bytes, "merged archives");
 
     // The sources, once nothing that looked them up a moment ago still needs them.
     let store = store.clone();
@@ -744,6 +829,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn plans_above_the_log_start() {
+        let policy = tiered(1000, 3, 1000);
+        // Wholly below: left to retention. Mostly below: rewritten alone.
+        // A run straddling the log start is merged as a run.
+        let archives = vec![seg(0, 99, 900), seg(100, 199, 900), seg(200, 209, 100), seg(210, 219, 100), seg(220, 229, 100)];
+        assert_eq!(spans(&plan_above(archives.clone(), 150, &policy)), vec![(100, 199), (200, 229)]);
+        // Less than half below: not worth rewriting yet.
+        assert_eq!(spans(&plan_above(archives.clone(), 140, &policy)), vec![(200, 229)]);
+        assert_eq!(spans(&plan_above(archives, 0, &policy)), vec![(200, 229)]);
+    }
+
     use crate::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
     use crate::object_store::{ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
 
@@ -967,7 +1064,7 @@ mod tests {
         let run = plan(index.get_segments_for_partition("t", 0).await.unwrap(), &policy()).remove(0);
         index.remove_segment("t", 0, &run[2].segment_id).await.unwrap();
 
-        assert_eq!(merge_run(&store, &index, &run, &policy()).await.unwrap(), RunOutcome::Raced);
+        assert_eq!(merge_run(&store, &index, &run, &policy(), 0).await.unwrap(), RunOutcome::Raced);
         assert_eq!(index.get_segments_for_partition("t", 0).await.unwrap().len(), 3, "untouched");
         assert!(store.get("idx/t/partition-0/segment-0-39.tar").await.is_err(), "no merged archive left");
         assert!(store.get("idx/t/partition-0/segment-0-9.tar").await.is_ok(), "sources kept");

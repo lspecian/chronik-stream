@@ -26,6 +26,7 @@ pub mod vector_handler;
 pub mod admin_handler;
 pub mod query_handler;
 pub mod query_router;
+pub mod stats_handler;
 #[cfg(feature = "search")]
 pub mod search_handler;
 
@@ -602,6 +603,11 @@ pub fn create_router_full(
         .route("/_query", post(query_handler::handle_query))
         .route("/_query/capabilities", get(query_handler::handle_capabilities))
         .route("/_query/profiles", get(query_handler::handle_profiles));
+
+    // Stored bytes per topic and layer, this node's copies (#207).
+    router = router
+        .route("/_stats/topics", get(stats_handler::all_topics))
+        .route("/_stats/topics/{topic}", get(stats_handler::one_topic));
 
 
     // AM-1.7: Agent Memory endpoints. Registered whenever the `memory` feature

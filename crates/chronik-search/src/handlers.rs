@@ -725,6 +725,8 @@ async fn search_cold_segments(
         }
     }
     let newest: Vec<RankBound> = segments.iter().map(RankBound::of_segment).collect();
+    // The archives straddling their partition's log start, and where it is.
+    let log_starts = api.straddled_log_starts(&segments).await;
     let store = wal_indexer.object_store();
     // The terms a hit must contain, to skip archives whose term filter proves
     // they hold none (crate::prefilter). `None` when no filter could ever rule
@@ -773,6 +775,7 @@ async fn search_cold_segments(
         let stats_of_topic = stats.get(&seg.topic).cloned();
         // Opened (and past its term filter) for the statistics already.
         let opened = stats.opened.get(&seg.object_store_path).cloned();
+        let log_start = log_starts.get(&seg.object_store_path).copied().unwrap_or(0);
         async move {
             let stats = stats_of_topic;
             if let (Some(spec), Some(f)) = (sort.as_deref(), *sort_floor.lock().unwrap()) {
@@ -802,13 +805,13 @@ async fn search_cold_segments(
                 let by_block = sort.as_deref().is_some_and(|s| crate::sort::reads_by_block(s, &searcher));
                 // Held until this archive's search is done.
                 let _warmed = (reader.is_remote() && !by_block)
-                    .then(|| index_query(&seg.topic, reader.index(), &request))
+                    .then(|| index_query(&seg.topic, reader.index(), &request, log_start))
                     .flatten()
                     .map(|query| {
                         crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Hits)
                     });
                 if two_phase {
-                    let Some(query) = index_query(&seg.topic, reader.index(), &request) else {
+                    let Some(query) = index_query(&seg.topic, reader.index(), &request, log_start) else {
                         return Ok(Some(Found::Hits(Vec::new())));
                     };
                     let floor = *floor.lock().unwrap();
@@ -831,7 +834,7 @@ async fn search_cold_segments(
                     }
                 }
                 let sort_floor = *sort_floor.lock().unwrap();
-                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor, reader.is_remote())?;
+                let mut hits = search_tantivy_index_within(&seg.topic, reader.index(), &searcher, &request, sort_floor, reader.is_remote(), log_start)?;
                 for h in &mut hits {
                     h._index = seg.topic.clone();
                 }
@@ -1059,18 +1062,25 @@ async fn count_and_aggregate(
         );
         let segments: Vec<_> =
             segments.into_iter().filter(|s| counts(s.partition) && segment_in_window(s, window)).collect();
+        // An archive straddling its partition's log start answers from it up
+        // (#206), and that answer moves with the log start: it is not cached,
+        // nor is the merged share of a set holding one.
+        let log_starts = Arc::new(api.straddled_log_starts(&segments).await);
+        let set_key = request_key.clone().filter(|_| log_starts.is_empty());
         // The same archives answered this request before: their merged share.
-        if let Some(cached) = request_key.as_ref().and_then(|k| results.get_merged(&segments, k)) {
+        if let Some(cached) = set_key.as_ref().and_then(|k| results.get_merged(&segments, k)) {
             if let Err(e) = total.push((*cached).clone()) {
                 debug!("count/aggregation merge failed: {}", e);
                 complete = false;
             }
         } else {
-            let set = request_key.as_ref().map(|_| segments.clone());
+            let set = set_key.as_ref().map(|_| segments.clone());
             let mut archived = Merger::default();
             let mut every_archive = true;
             let mut parts = stream::iter(segments.into_iter().map(|seg| {
-                let (cache, store, shared, request_key) = (cache.clone(), store.clone(), shared.clone(), request_key.clone());
+                let log_start = log_starts.get(&seg.object_store_path).copied().unwrap_or(0);
+                let request_key = request_key.clone().filter(|_| log_start == 0);
+                let (cache, store, shared) = (cache.clone(), store.clone(), shared.clone());
                 async move {
                     // An archive never changes: its share of this request may be known already.
                     if let Some(cached) = request_key.as_ref().and_then(|k| results.get(&seg, k)) {
@@ -1087,6 +1097,7 @@ async fn count_and_aggregate(
                             Some(dsl) => build_tantivy_query(dsl, &schema, Some(index))?,
                             None => Box::new(AllQuery),
                         };
+                        let query = above_log_start(query, index, log_start);
                         let aggs = aggs.map(|a| a.for_schema(&schema)).transpose()?;
                         let searcher = reader.searcher();
                         let _warmed = crate::warmup::warm_request(&reader, &searcher, &*query, request.query.as_ref(), crate::warmup::Purpose::Count(aggs.as_ref()));
@@ -1482,13 +1493,14 @@ fn search_tantivy_index_within(
     request: &SearchRequest,
     sort_floor: Option<f64>,
     remote: bool,
+    log_start: i64,
 ) -> Result<Vec<Hit>> {
     // Handle size=0: return empty hits (caller just wants count)
     // Tantivy's TopDocs collector panics if limit is 0
     if request.size == 0 {
         return Ok(Vec::new());
     }
-    let Some(query) = index_query(index_name, index, request) else {
+    let Some(query) = index_query(index_name, index, request, log_start) else {
         return Ok(Vec::new());
     };
 
@@ -1520,9 +1532,34 @@ fn sorted_hits(
     Ok(hits)
 }
 
+/// `query` restricted to the documents at or above `log_start`, without
+/// changing their scores; `query` itself when `log_start` is 0. An archive
+/// may straddle its partition's log start (a merged one, after DeleteRecords
+/// or retention): what lies below is deleted (#206).
+fn above_log_start(query: Box<dyn TantivyQuery>, index: &tantivy::Index, log_start: i64) -> Box<dyn TantivyQuery> {
+    if log_start <= 0 {
+        return query;
+    }
+    match index.schema().get_field("_offset") {
+        Ok(offset) => {
+            let range = RangeQuery::new(
+                std::ops::Bound::Included(Term::from_field_i64(offset, log_start)),
+                std::ops::Bound::Unbounded,
+            );
+            Box::new(crate::filtered_query::FilteredQuery::new(query, vec![Box::new(range)]))
+        }
+        Err(_) => query,
+    }
+}
+
 /// The request's query against one index; `None` when the index cannot
-/// answer it (its schema lacks a field the query names).
-fn index_query(index_name: &str, index: &tantivy::Index, request: &SearchRequest) -> Option<Box<dyn TantivyQuery>> {
+/// answer it (its schema lacks a field the query names). Only documents at
+/// or above `log_start` match ([`above_log_start`]).
+fn index_query(index_name: &str, index: &tantivy::Index, request: &SearchRequest, log_start: i64) -> Option<Box<dyn TantivyQuery>> {
+    index_query_unfloored(index_name, index, request).map(|q| above_log_start(q, index, log_start))
+}
+
+fn index_query_unfloored(index_name: &str, index: &tantivy::Index, request: &SearchRequest) -> Option<Box<dyn TantivyQuery>> {
     // Build query - for WAL indices, we'll do a match_all by default
     // since we don't have the schema mapping readily available.
     //
@@ -4072,7 +4109,7 @@ mod archived_hit_tests {
             "query": {"match": {"marker": "quixoticbellwether"}}
         }))
         .unwrap();
-        let hits = search_tantivy_index_within("orders", &index, &index.reader().unwrap().searcher(), &request, None, false).unwrap();
+        let hits = search_tantivy_index_within("orders", &index, &index.reader().unwrap().searcher(), &request, None, false, 0).unwrap();
         assert_eq!(hits.len(), 1, "the field query reaches the archive");
         let hit = &hits[0];
         assert_eq!(hit._id, "2-104", "same id format as hot hits, for dedup");

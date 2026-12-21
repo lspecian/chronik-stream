@@ -78,6 +78,7 @@ mod txn_authorization;  // ACL checks for the transactional APIs
 mod vector_catchup;  // embeds archived records a vector index is missing
 mod columnar_catchup;  // writes archived records Parquet is missing
 mod search_coverage;  // every acknowledged record searchable (metric)
+mod storage_stats;  // stored bytes per topic and layer (metrics, /_stats/topics)
 mod retention;  // retention.ms / retention.bytes over the archive
 mod deleted_topics;  // archives deleted topics left behind
 mod object_store_layout;  // per-node namespaces in a shared remote store
@@ -1410,11 +1411,10 @@ async fn run_cluster_mode(
         info!("Creating hot buffer with max_records={}, refresh_interval={}ms",
               hot_buffer_config.max_records_per_partition,
               hot_buffer_config.refresh_interval_ms);
-        Some(Arc::new(chronik_columnar::HotDataBuffer::new(
-            wal_manager,
-            hot_buffer_config,
-            chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder(),
-        )))
+        Some(unified_api::sql_handler::with_log_starts(
+            chronik_columnar::HotDataBuffer::new(wal_manager, hot_buffer_config, chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder()),
+            server.metadata_store().clone(),
+        ))
     } else {
         info!("Hot buffer disabled via CHRONIK_HOT_BUFFER_ENABLED=false");
         None
@@ -1700,11 +1700,10 @@ async fn run_single_node_mode(
             info!("Creating hot buffer with max_records={}, refresh_interval={}ms",
                   hot_buffer_config.max_records_per_partition,
                   hot_buffer_config.refresh_interval_ms);
-            Some(Arc::new(chronik_columnar::HotDataBuffer::new(
-                wal_manager,
-                hot_buffer_config,
-                chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder(),
-            )))
+            Some(unified_api::sql_handler::with_log_starts(
+                chronik_columnar::HotDataBuffer::new(wal_manager, hot_buffer_config, chronik_storage::canonical_record::CanonicalRecord::hot_buffer_decoder()),
+                server.metadata_store().clone(),
+            ))
         } else {
             info!("Hot buffer disabled via CHRONIK_HOT_BUFFER_ENABLED=false");
             None

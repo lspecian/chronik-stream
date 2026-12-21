@@ -41,6 +41,21 @@ pub struct SearchApi {
     topics: Option<Arc<dyn chronik_common::metadata::traits::MetadataStore>>,
 }
 
+/// Partitions' log starts, each looked up once.
+#[derive(Default)]
+struct LogStarts(std::collections::HashMap<(String, i32), i64>);
+
+impl LogStarts {
+    async fn get(&mut self, api: &SearchApi, topic: &str, partition: i32) -> i64 {
+        if let Some(&start) = self.0.get(&(topic.to_string(), partition)) {
+            return start;
+        }
+        let start = api.log_start(topic, partition).await;
+        self.0.insert((topic.to_string(), partition), start);
+        start
+    }
+}
+
 /// State for a single index
 pub struct IndexState {
     pub index: Index,
@@ -488,18 +503,21 @@ impl SearchApi {
     }
 
     /// `segments` without those of topics that do not exist (when the topic
-    /// store is known). Each topic is looked up once.
+    /// store is known) and those wholly below their partition's log start
+    /// (deleted records retention has not removed yet). Each topic and
+    /// partition is looked up once.
     pub async fn live_segments(
         &self,
         segments: Vec<chronik_storage::segment_index::SegmentMetadata>,
     ) -> Vec<chronik_storage::segment_index::SegmentMetadata> {
-        let Some(topics) = &self.topics else { return segments };
         let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut starts = LogStarts::default();
         let mut out = Vec::with_capacity(segments.len());
         for segment in segments {
-            let exists = match known.get(&segment.topic) {
-                Some(&exists) => exists,
-                None => {
+            let exists = match (&self.topics, known.get(&segment.topic)) {
+                (None, _) => true,
+                (_, Some(&exists)) => exists,
+                (Some(topics), None) => {
                     // An unreadable store keeps the archive: answering short
                     // is worse than serving a leftover.
                     let exists = !matches!(topics.get_topic(&segment.topic).await, Ok(None));
@@ -507,8 +525,41 @@ impl SearchApi {
                     exists
                 }
             };
-            if exists {
+            if exists && segment.max_offset >= starts.get(self, &segment.topic, segment.partition).await {
                 out.push(segment);
+            }
+        }
+        out
+    }
+
+    /// A partition's log start (0: nothing deleted): records below it are
+    /// deleted (DeleteRecords, retention).
+    pub async fn log_start(&self, topic: &str, partition: i32) -> i64 {
+        if let Some(topics) = &self.topics {
+            return match topics.get_partition_offset(topic, partition as u32).await {
+                Ok(Some((_, log_start))) => log_start.max(0),
+                _ => 0,
+            };
+        }
+        match &self.wal_indexer {
+            Some(indexer) => indexer.segment_index().log_start(topic, partition).await,
+            None => 0,
+        }
+    }
+
+    /// The archives of `segments` that straddle their partition's log start
+    /// (a merged archive may: #206), by path, with the log start: a search
+    /// reads them from it up.
+    pub async fn straddled_log_starts(
+        &self,
+        segments: &[chronik_storage::segment_index::SegmentMetadata],
+    ) -> std::collections::HashMap<String, i64> {
+        let mut starts = LogStarts::default();
+        let mut out = std::collections::HashMap::new();
+        for s in segments {
+            let log_start = starts.get(self, &s.topic, s.partition).await;
+            if s.min_offset < log_start && log_start <= s.max_offset {
+                out.insert(s.object_store_path.clone(), log_start);
             }
         }
         out

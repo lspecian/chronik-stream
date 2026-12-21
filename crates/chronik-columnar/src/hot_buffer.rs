@@ -509,6 +509,8 @@ pub struct HotDataBuffer {
     flush_generations: DashMap<String, u64>,
     /// Decodes WAL batch payloads (see [`WalBatchDecoder`]).
     decoder: WalBatchDecoder,
+    /// Each partition's log start (see [`Self::attach_log_starts`]).
+    log_starts: std::sync::OnceLock<Arc<dyn crate::LogStartSource>>,
 }
 
 impl HotDataBuffer {
@@ -521,7 +523,14 @@ impl HotDataBuffer {
             config,
             flushed_offsets: DashMap::new(),
             flush_generations: DashMap::new(),
+            log_starts: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Where the buffer learns each partition's log start: it serves no
+    /// record below it. A second call is ignored.
+    pub fn attach_log_starts(&self, source: Arc<dyn crate::LogStartSource>) {
+        let _ = self.log_starts.set(source);
     }
 
     /// The topic's flush generation. It moves before any of the topic's
@@ -843,6 +852,18 @@ impl HotDataBuffer {
         if let Some(end) = self.wal_manager.durable_end_offset(topic, partition) {
             from = from.max(end.saturating_sub(max as i64));
         }
+        // Records below the log start are deleted (DeleteRecords, retention):
+        // a WAL segment holding both sides stays until it is wholly below, and
+        // reading it served them again (#206).
+        let log_start = match self.log_starts.get() {
+            Some(source) => source.log_start(topic, partition).await,
+            None => 0,
+        };
+        from = from.max(log_start);
+        let flushed_offset = match (flushed_offset, log_start) {
+            (flushed, 0) => flushed,
+            (flushed, start) => Some(flushed.unwrap_or(-1).max(start - 1)),
+        };
         let mut newest: std::collections::VecDeque<HotRecord> = std::collections::VecDeque::new();
         loop {
             let chunk = self
@@ -1237,7 +1258,7 @@ mod tests {
             .write_parquet(&path, DataFrameWriteOptions::new().with_single_file_output(true), None)
             .await
             .unwrap();
-        crate::ParquetFile { path, time_range_ms: None, offsets: Some((0, *range.start(), *range.end())) }
+        crate::ParquetFile { path, time_range_ms: None, offsets: Some((0, *range.start(), *range.end())), log_start: 0 }
     }
 
     fn cold_schema() -> SchemaRef {

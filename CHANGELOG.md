@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Retention deleted nothing on a node whose search archives or Parquet files
+  had merged, and records below a DeleteRecords stayed searchable and counted
+  by `/_sql` (#206). Retention will not split a file, so it lowered its cut
+  to the start of any archive or Parquet file holding records on both sides;
+  once merges had made a file starting at offset 0, the cut was 0. Search
+  and SQL never compared records with the log start. Now:
+  - the cut comes from raw segments alone; a file wholly below it is deleted
+    as before;
+  - searches (hits, counts, aggregations) and `/_sql` (Parquet and the hot
+    buffer) leave out records below the partition's log start; per-archive
+    cached results are not used for an archive holding such records;
+  - archive and Parquet merges leave out records below the log start, and a
+    file with half or more of its records below is rewritten alone;
+  - a DeleteRecords that moves the log start wakes the retention pass at
+    once, and the pass covers every partition of the topic, not only those
+    with archives.
+
+  Test: `tests/cluster/e2e/retention_merged.sh` (v2.23.5: the log start stayed
+  at 0 and search and SQL counted all 2,500 records; now 1,500 and 1,750, and
+  no file starts below the log start after the merge).
+- `chronik_storage_usage_bytes` always read 0: nothing set it (the operator's
+  disk-based scaling reads it), and there was no way to get a topic's size on
+  disk (#207). Every `CHRONIK_STORAGE_STATS_INTERVAL_SECS` (60) each node now
+  adds up what it stores per topic and partition, by layer: WAL files, raw
+  segments, Parquet files and search archives. It publishes the node's total
+  as `chronik_storage_usage_bytes` and each topic's layers as
+  `chronik_topic_stored_bytes{topic,layer}`, and `GET /_stats/topics` (and
+  `/_stats/topics/{topic}`) on the Unified API answers with them, per
+  partition too, with its log start, high watermark and records. Figures are
+  the node's own copies; on a cluster, call each node. Test:
+  `tests/cluster/e2e/storage_stats.sh`.
+
 - `/_sql` counted fewer records for a moment while they moved from the hot
   buffer to Parquet (#201). A flush registers its Parquet file, then moves the
   hot buffer past it; a query that listed the topic's files before a flush
