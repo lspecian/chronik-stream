@@ -1999,12 +1999,41 @@ impl WalIndexer {
             // When the archive was built ahead (prepare_segment) only its upload
             // and registration are left.
             let prebuilt = archives_prepared.remove(&tp);
+            // Only offsets no archive holds yet: a segment kept for a follower
+            // is read again after a restart, when its first archive may have
+            // been merged into a larger one, and searches count a record once
+            // per archive that holds it.
+            let archived = if is_searchable {
+                Self::archived_ranges(segment_index, &tp).await
+            } else {
+                Vec::new()
+            };
+            let (prebuilt, unarchived) = match without_covered(&canonical_records, &archived) {
+                Some(rest) => {
+                    debug!(
+                        topic = %tp.topic,
+                        partition = tp.partition,
+                        batches_left = rest.len(),
+                        "Skipping offsets an archive already holds"
+                    );
+                    (None, Some(rest))
+                }
+                None => (prebuilt, None),
+            };
+            let segment_end = canonical_records.iter().map(|r| r.last_offset()).max().unwrap_or(-1);
             let tantivy = is_searchable.then(|| {
                 let (config, object_store, segment_index, tp) =
                     (config.clone(), object_store.clone(), segment_index.clone(), tp.clone());
                 let hot_archive_source = hot_archive_source.clone();
-                let records = if prebuilt.is_some() { Vec::new() } else { canonical_records.clone() };
+                let records = match (&prebuilt, unarchived) {
+                    (Some(_), _) => Vec::new(),
+                    (None, Some(rest)) => rest,
+                    (None, None) => canonical_records.clone(),
+                };
                 tokio::spawn(async move {
+                    if prebuilt.is_none() && records.is_empty() {
+                        return Ok((0, segment_end));
+                    }
                     let hot = match prebuilt {
                         Some(_) => None,
                         None => Self::hot_snapshot(&hot_archive_source, &tp).await,
@@ -2067,15 +2096,17 @@ impl WalIndexer {
                     .unwrap_or_else(|e| Err(Error::Internal(format!("Tantivy archive task failed: {}", e))));
                 match result {
                     Ok((bytes_written, max_offset)) => {
-                        info!(
-                            topic = %tp.topic,
-                            partition = tp.partition,
-                            bytes = bytes_written,
-                            max_offset = max_offset,
-                            "Created Tantivy index (searchable topic)"
-                        );
-                        stats.indexes_created += 1;
-                        stats.bytes_written += bytes_written;
+                        if bytes_written > 0 {
+                            info!(
+                                topic = %tp.topic,
+                                partition = tp.partition,
+                                bytes = bytes_written,
+                                max_offset = max_offset,
+                                "Created Tantivy index (searchable topic)"
+                            );
+                            stats.indexes_created += 1;
+                            stats.bytes_written += bytes_written;
+                        }
 
                         // HP-1.4/HP-2.6: notify all listeners (hot text, hot vector)
                         // that everything up to max_offset is now safely in cold
@@ -2413,6 +2444,12 @@ impl WalIndexer {
         }
 
         Ok(data_size)
+    }
+
+    /// The offset ranges this node's archives of `tp` hold, merged.
+    async fn archived_ranges(segment_index: &Arc<SegmentIndex>, tp: &TopicPartition) -> Vec<(i64, i64)> {
+        let segments = segment_index.get_segments_for_partition(&tp.topic, tp.partition).await.unwrap_or_default();
+        merge_ranges(segments.iter().map(|s| (s.min_offset, s.max_offset)).collect())
     }
 
     /// Create Tantivy index from CanonicalRecords
@@ -4635,6 +4672,26 @@ fn range_covers(merged: &[(i64, i64)], offset: i64) -> bool {
     i > 0 && offset <= merged[i - 1].1
 }
 
+/// `batches` without the records whose offsets the merged ranges cover, or
+/// `None` when they cover none of them. For indexing only: a trimmed batch
+/// keeps the original wire bytes.
+fn without_covered(batches: &[CanonicalRecord], covered: &[(i64, i64)]) -> Option<Vec<CanonicalRecord>> {
+    if !batches.iter().flat_map(|b| &b.records).any(|r| range_covers(covered, r.offset)) {
+        return None;
+    }
+    Some(
+        batches
+            .iter()
+            .filter_map(|batch| {
+                let mut rest = batch.clone();
+                rest.records.retain(|r| !range_covers(covered, r.offset));
+                rest.base_offset = rest.records.first()?.offset;
+                Some(rest)
+            })
+            .collect(),
+    )
+}
+
 /// End of the contiguous run the merged ranges hold from their lowest offset,
 /// or -1 if there are none.
 fn cold_prefix_end(merged: &[(i64, i64)]) -> i64 {
@@ -4980,6 +5037,46 @@ mod prepare_tests {
         }
         out.sort();
         out
+    }
+
+    /// A segment read again after a restart is archived only for the offsets
+    /// no archive holds: searches count a record once per archive holding it.
+    #[tokio::test]
+    async fn offsets_an_archive_holds_are_not_archived_again() {
+        for (covered, expected) in [
+            ((0, 499), vec![(0, 499, 500)]),
+            ((0, 49), vec![(0, 49, 50), (50, 99, 50)]),
+        ] {
+            for prepare in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let w = indexer(dir.path()).await;
+                let segment = sealed(&w);
+                w.segment_index
+                    .add_segment(SegmentIndexMetadata {
+                        segment_id: "merged".into(),
+                        topic: TOPIC.into(),
+                        partition: 0,
+                        min_offset: covered.0,
+                        max_offset: covered.1,
+                        min_timestamp: 0,
+                        max_timestamp: 0,
+                        record_count: (covered.1 - covered.0 + 1) as usize,
+                        object_store_path: "merged.tar".into(),
+                        size_bytes: 1,
+                        created_at: 0,
+                        compression: "gzip".into(),
+                    })
+                    .await
+                    .unwrap();
+                let prepared = if prepare {
+                    WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await
+                } else {
+                    None
+                };
+                finish(&w, &segment, prepared).await;
+                assert_eq!(archived(&w).await, expected, "covered={covered:?} prepare={prepare}");
+            }
+        }
     }
 
     /// A sealed segment the hot index holds whole is archived from its

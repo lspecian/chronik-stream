@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A restart could archive a WAL segment a second time, and searches then counted records twice or lost some.** A segment kept for a slow follower is read again after a restart. If its first archive had been merged into a larger one by then, it was archived again beside it: searches counted and returned its records twice, and when both archives began at the same offset the small one took the merged one's place in the catalogue, so the merged one's other records were not found. The archive step now skips offsets an archive already holds, as the Parquet step does; fetch and `/_sql` were never affected. Up to v2.23.8. Test: `tests/cluster/e2e/rearchived_segment.sh`.
+
 ## [2.23.8] - 2026-12-22
 
 ### Upgrading
