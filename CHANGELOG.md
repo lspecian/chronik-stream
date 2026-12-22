@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.7] - 2026-12-22
+
 ### Upgrading
 
 - The catalog snapshot format moved from 4 to 5: the catalog now records the partition moves in progress. A node reads only version 5 snapshots, so convert each node's `catalog-raft/snapshot` before starting it on this version (one-off script, as for v2.23.4: append an empty map, 8 zero bytes, and set the first byte to 5), or start it with a fresh `catalog-raft` directory.
