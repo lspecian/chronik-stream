@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.8] - 2026-12-22
+
+### Upgrading
+
+- Upgrade from any earlier version: a restart of those can overwrite acknowledged records (#229). The fix applies from the first boot on this version.
+- From v2.23.6 or earlier, convert the catalog snapshot first (see 2.23.7).
+- Search archives written before this version answer time ranges by the second. `POST /admin/reindex` on each node rebuilds them from the raw tier.
+
 ### Fixed
 - **Search ranges on `timestamp` took whole seconds (#230).** The record timestamp's column was stored by the second, Tantivy's default, so a range starting or ending inside a second took or left all of it: counts differed from `/_sql` over the same bounds, and a one-millisecond range returned a whole second's records. It is stored in milliseconds now, in the hot index and in archives; `date_histogram` and min/max on `timestamp` gain the same precision. Relevance ties and sorts still compare it by the second. Archives written before keep answering by the second and do not merge with new ones until `POST /admin/reindex` rebuilds them. Test: `tests/cluster/e2e/search_timestamp_ms.sh`.
 - **`/_sql` did not read Parquet kept in the object store, and searches lost their archives after a disaster-recovery restore (#231).** With `CHRONIK_COLUMNAR_USE_OBJECT_STORE=true` a segment is registered by its key in the store, and `/_sql` dropped every path that was not a local file: counts were 0 for flushed records, before any restore. The query engine now reads such segments from the store, by range (`parquet_bucket.rs`), or from their local copy when there is one. The search archives' catalogue was only on the node's disk, so after a restore searches found nothing of what the bucket held; it is rebuilt from the archives themselves on the first boot after a restore (`catalogue_rebuild.rs`). A graceful stop uploads the metadata images once more after archiving the last records. Test: `tests/cluster/e2e/dr_restore_queryable.sh` (fails 5 of 15 checks without the fix).
