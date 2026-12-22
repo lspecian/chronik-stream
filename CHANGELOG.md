@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A restart could rewind a partition and write new records over acknowledged ones (#229).** Boot took the end of the WAL for the end of the log. The WAL is not always the newest part of it: a segment archived while a follower was a moment behind was kept for that follower, counted as done, and never looked at again, so it outlived every segment after it. When those had been archived and reclaimed, a restart found only the old one and the leader handed out offsets from its end. On a live cluster a partition at 388,605 went back to 21,452 and took about 2,600 records at offsets the archive already held; `/_sql` kept the old record at each, search had both. A partition now resumes from the highest of its WAL, its archive and its log start, and a segment kept for a follower is deleted on the first indexing pass after the follower has it. Every earlier version is affected. Tests: `tests/cluster/e2e/leftover_wal_segment.sh` (fails 6 of 8 checks on v2.23.7: 50 records written at offset 200 of a 500-record log).
+
 ## [2.23.7] - 2026-12-22
 
 ### Upgrading

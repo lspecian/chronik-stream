@@ -1277,10 +1277,16 @@ impl ProduceHandler {
             .collect()
     }
 
-    /// Restore partition state from WAL recovery (v1.3.48)
+    /// Restore a partition's state at startup. `high_watermark` is what the
+    /// caller found (the end of the WAL, or the recorded watermark).
     ///
-    /// Called during server startup to restore partition state after crash.
-    /// Sets the next_offset based on recovered high watermark from WAL.
+    /// The log never resumes below what the archive holds or below its start:
+    /// the WAL is not always the newest part of it. A segment kept back for a
+    /// follower that was behind (see `WalIndexer::release_replicated`) can be
+    /// the only file left once the later ones are archived and reclaimed.
+    /// Taking the end of that file as the end of the log handed out offsets
+    /// the archive already held (#229: a leader went from 388,605 back to
+    /// 21,452 and wrote over acknowledged records).
     pub async fn restore_partition_state(
         &self,
         topic: &str,
@@ -1290,11 +1296,19 @@ impl ProduceHandler {
         let key = (topic.to_string(), partition);
 
         if !self.partition_states.contains_key(&key) {
-            // Create new partition state with recovered offset
-            let state = self.create_partition_state_with_offset(topic, partition, high_watermark as i64).await?;
+            let found = high_watermark as i64;
+            let archived = self.archived_high_watermark(topic, partition).await;
+            let log_end = found.max(archived).max(self.stored_log_start(topic, partition).await);
+            if log_end > found {
+                info!(
+                    "{}-{}: the log ends at {} (archive end {}), past the {} found at boot",
+                    topic, partition, log_end, archived, found
+                );
+            }
+            let state = self.create_partition_state_with_offset(topic, partition, log_end).await?;
             let (_, created) = self.install_partition_state(key, Arc::new(state));
             if created {
-                info!("Restored partition state: {}-{} with high watermark {}", topic, partition, high_watermark);
+                info!("Restored partition state: {}-{} with high watermark {}", topic, partition, log_end);
             }
         }
 
@@ -6110,6 +6124,28 @@ pub(crate) mod tests {
         restarted.update_high_watermark("t", 1, 100).await.unwrap();
         assert_eq!(restarted.get_log_start_offset("t", 0).await, 60, "restored by WAL recovery");
         assert_eq!(restarted.get_log_start_offset("t", 1).await, 70, "created by replication");
+    }
+
+    /// #229: the WAL a restart finds can be an old segment kept back for a
+    /// follower, everything after it archived and reclaimed. The log goes on
+    /// from the archive's end, not from that segment's.
+    #[tokio::test]
+    async fn a_leftover_wal_segment_does_not_rewind_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler_with_wal(&dir, Arc::new(InMemoryMetadataStore::new())).await;
+        for (first, last) in [(0, 21_451), (21_452, 388_604)] {
+            let key = chronik_storage::archive::archived_segment_key("t", 0, first, last);
+            handler.storage.put(&key, bytes::Bytes::from_static(b"x")).await.unwrap();
+        }
+        handler.restore_partition_state("t", 0, 21_452).await.unwrap();
+        assert_eq!(handler.get_log_end_offset("t", 0).await, 388_605);
+        assert_eq!(handler.get_high_watermark("t", 0).await.unwrap(), 388_605);
+
+        // A WAL ahead of the archive, the usual case, still decides.
+        let key = chronik_storage::archive::archived_segment_key("t", 1, 0, 99);
+        handler.storage.put(&key, bytes::Bytes::from_static(b"x")).await.unwrap();
+        handler.restore_partition_state("t", 1, 150).await.unwrap();
+        assert_eq!(handler.get_log_end_offset("t", 1).await, 150);
     }
 
     fn idem_produce(topic: &str, records: Vec<u8>) -> ProduceRequest {
