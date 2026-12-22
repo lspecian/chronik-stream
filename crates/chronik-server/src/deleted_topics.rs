@@ -11,7 +11,14 @@
 //! node's catalog is caught up (a node behind would not know a topic created
 //! meanwhile), removes a topic only when two passes in a row found it absent
 //! (a create landing between listing and lookup is seen by the next pass), and
-//! never touches internal `__` topics. `CHRONIK_DELETED_TOPIC_SWEEP=false`
+//! never touches internal `__` topics.
+//!
+//! In a cluster the same sweep removes this node's copy of a partition the
+//! catalog no longer places on it (a reassignment or remove-node moved it
+//! away; [`TopicPurge::purge_partition`]): found on two passes in a row, the
+//! catalog caught up, asked once more under the partition's archive lock. Its
+//! recorded offsets go back to 0, so a copy placed here later fetches from the
+//! leader's log start instead of resuming past a hole. `CHRONIK_DELETED_TOPIC_SWEEP=false`
 //! turns it off; `CHRONIK_DELETED_TOPIC_SWEEP_DELAY_SECS` (300) and
 //! `_INTERVAL_SECS` (1800) pace it.
 
@@ -91,6 +98,70 @@ impl TopicPurge {
         removed
     }
 
+    /// Remove this node's copy of one partition it is no longer a replica of
+    /// (a reassignment or remove-node moved it away): WAL, archive (raw,
+    /// Tantivy, Parquet), vectors, hot indexes and local state, its recorded
+    /// offsets back to 0 so a copy placed here again starts from the leader's
+    /// log. `still_dropped` is asked again under the partition's archive lock,
+    /// so a partition assigned back meanwhile is left alone. Returns whether
+    /// it was removed.
+    pub async fn purge_partition<F, Fut>(&self, topic: &str, partition: i32, still_dropped: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let lock = self.wal_manager.archive_lock(topic, partition);
+        let _archiving = lock.lock().await;
+        if !still_dropped().await {
+            return false;
+        }
+        if let Err(e) = self.wal_manager.cleanup_partition(topic, partition).await {
+            warn!("{}-{}: could not remove the WAL of a copy this node no longer holds: {}", topic, partition, e);
+            return false;
+        }
+        let removed = match chronik_storage::archive::trim_archive_below(
+            self.store.as_ref(),
+            self.index.as_ref(),
+            topic,
+            partition,
+            i64::MAX,
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("{}-{}: could not remove the archive of a copy this node no longer holds: {}", topic, partition, e);
+                0
+            }
+        };
+        let vectors = match &self.vectors {
+            Some(v) => v.drop_below(topic, partition, i64::MAX).await,
+            None => 0,
+        };
+        if let Some(indexer) = &self.columnar {
+            indexer.forget_hot_partition(topic, partition).await;
+        }
+        self.produce_handler.forget_partition(topic, partition).await;
+        info!(
+            "{}-{}: this node is no longer a replica; removed its copy (WAL, {} archived segment(s), {} vector(s), local state)",
+            topic, partition, removed, vectors
+        );
+        true
+    }
+
+    /// Partitions this node holds anything of: a WAL directory or archives.
+    async fn held_partitions(&self) -> BTreeSet<(String, i32)> {
+        let mut held: BTreeSet<(String, i32)> = self.wal_manager.local_partitions().into_iter().collect();
+        for topic in self.archived_topics().await {
+            if let Ok(parts) =
+                chronik_storage::archive::archived_partitions(self.store.as_ref(), self.index.as_ref(), &topic).await
+            {
+                held.extend(parts.into_iter().map(|p| (topic.clone(), p)));
+            }
+        }
+        held
+    }
+
     /// Topics this node holds archives of: in the search catalogue or under
     /// the raw segment prefix.
     async fn archived_topics(&self) -> BTreeSet<String> {
@@ -114,9 +185,9 @@ impl TopicPurge {
     }
 }
 
-/// Topics found absent in both `previous` and `now`: what a pass may remove.
-fn confirmed(previous: &HashSet<String>, now: &HashSet<String>) -> Vec<String> {
-    let mut out: Vec<String> = now.intersection(previous).cloned().collect();
+/// What both `previous` and `now` found: what a pass may remove.
+fn confirmed<T: Clone + Ord + std::hash::Hash>(previous: &HashSet<T>, now: &HashSet<T>) -> Vec<T> {
+    let mut out: Vec<T> = now.intersection(previous).cloned().collect();
     out.sort();
     out
 }
@@ -136,17 +207,45 @@ async fn absent_topics(purge: &TopicPurge, metadata: &dyn MetadataStore) -> Hash
     absent
 }
 
+/// Whether the catalog assigns the partition, and not to `node_id`. Only a
+/// definite answer counts: an error, an unknown partition or an empty replica
+/// list is not "dropped".
+async fn not_a_replica(metadata: &dyn MetadataStore, node_id: i32, topic: &str, partition: i32) -> bool {
+    matches!(
+        metadata.get_partition_replicas(topic, partition as u32).await,
+        Ok(Some(replicas)) if !replicas.is_empty() && !replicas.contains(&node_id)
+    )
+}
+
+/// Partitions this node holds a copy of that the catalog places elsewhere,
+/// internal topics excluded.
+async fn dropped_partitions(purge: &TopicPurge, metadata: &dyn MetadataStore, node_id: i32) -> HashSet<(String, i32)> {
+    let mut dropped = HashSet::new();
+    for (topic, partition) in purge.held_partitions().await {
+        if topic.starts_with("__") {
+            continue;
+        }
+        if not_a_replica(metadata, node_id, &topic, partition).await {
+            dropped.insert((topic, partition));
+        }
+    }
+    dropped
+}
+
 fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
-/// Start the sweep for archives of deleted topics (see module docs).
-/// `caught_up` says whether this node's catalog is current enough to trust
-/// "this topic does not exist".
+/// Start the sweep for archives of deleted topics and copies of partitions
+/// this node is no longer a replica of (see module docs). `caught_up` says
+/// whether this node's catalog is current enough to trust "this topic does
+/// not exist" or "these replicas"; `node_id` is this node's id in a cluster
+/// (`None` on a single node, whose copies are never moved away).
 pub fn start_sweep(
     purge: TopicPurge,
     metadata: Arc<dyn MetadataStore>,
     caught_up: Arc<dyn Fn() -> bool + Send + Sync>,
+    node_id: Option<i32>,
 ) {
     let enabled = std::env::var("CHRONIK_DELETED_TOPIC_SWEEP")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
@@ -160,6 +259,7 @@ pub fn start_sweep(
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         let mut previous: HashSet<String> = HashSet::new();
+        let mut previous_dropped: HashSet<(String, i32)> = HashSet::new();
         loop {
             if caught_up() {
                 let now = absent_topics(&purge, metadata.as_ref()).await;
@@ -176,15 +276,30 @@ pub fn start_sweep(
                 // What was removed needs no second look; what is newly absent
                 // waits for the next pass.
                 previous = now.into_iter().filter(|t| !doomed.contains(t)).collect();
+
+                if let Some(node_id) = node_id {
+                    let now = dropped_partitions(&purge, metadata.as_ref(), node_id).await;
+                    let doomed = confirmed(&previous_dropped, &now);
+                    for (topic, partition) in &doomed {
+                        let (metadata, caught_up) = (metadata.clone(), caught_up.clone());
+                        purge
+                            .purge_partition(topic, *partition, || async move {
+                                caught_up() && not_a_replica(metadata.as_ref(), node_id, topic, *partition).await
+                            })
+                            .await;
+                    }
+                    previous_dropped = now.into_iter().filter(|k| !doomed.contains(k)).collect();
+                }
             } else {
                 // Behind the catalog: nothing seen now can be trusted, and
                 // nothing seen before may be confirmed by a later pass alone.
                 previous.clear();
+                previous_dropped.clear();
             }
             tokio::time::sleep(interval).await;
         }
     });
-    info!("✅ Deleted-topic sweep started (archives of topics the catalog no longer has)");
+    info!("✅ Deleted-topic sweep started (archives of topics the catalog no longer has, copies of partitions moved away)");
 }
 
 #[cfg(test)]

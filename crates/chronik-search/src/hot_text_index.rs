@@ -984,6 +984,23 @@ impl HotTextIndex {
         }
     }
 
+    /// One partition's copy was removed from this node: drop everything held
+    /// for it, its archived watermark included.
+    pub fn forget_partition(&self, topic: &str, partition: i32) {
+        let key = (topic.to_string(), partition);
+        if self.partitions.remove(&key).is_some() {
+            self.views.remove(&key);
+        }
+        if let Some(mut set) = self.by_topic.get_mut(topic) {
+            set.remove(&partition);
+        }
+        self.by_topic.remove_if(topic, |_, set| set.is_empty());
+        self.archived.remove(&key);
+        self.held.remove(&key);
+        self.queued.remove(&key);
+        self.reserved.remove(&key);
+    }
+
     /// The topic was deleted: drop everything held for it, its archived
     /// watermarks included, so a topic recreated under the name starts clean.
     pub fn forget_topic(&self, topic: &str) {

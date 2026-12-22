@@ -987,6 +987,16 @@ impl HotDataBuffer {
         Ok(hot_records)
     }
 
+    /// One partition's copy was removed from this node: drop its cached rows
+    /// and flushed offset, so a copy placed here again is read from its new
+    /// log instead of from past where the old one was flushed.
+    pub fn forget_partition(&self, topic: &str, partition: i32) {
+        let tp = TopicPartition::new(topic, partition);
+        *self.flush_generations.entry(topic.to_string()).or_insert(0) += 1;
+        self.flushed_offsets.remove(&tp);
+        self.cache.remove(&tp);
+    }
+
     /// Clear the cache for a topic-partition
     pub fn clear_cache(&self, topic: &str, partition: i32) {
         let tp = TopicPartition::new(topic, partition);

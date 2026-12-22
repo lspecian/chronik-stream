@@ -2597,6 +2597,26 @@ impl GroupCommitWal {
         }
     }
 
+    /// Remove one partition's WAL from this node (a replica it no longer
+    /// holds): its records are cut first, under the partition's locks as a
+    /// truncation does (an in-flight write or indexer pass sees the epoch
+    /// move), then its queue, sealed-segment entries and directory go.
+    pub async fn cleanup_partition(&self, topic: &str, partition: i32) -> Result<()> {
+        self.truncate_to(topic, partition, 0).await?;
+        let key = (topic.to_string(), partition);
+        self.partition_queues.remove(&key);
+        self.sealed_segments
+            .retain(|_, s| !(s.topic == topic && s.partition == partition));
+        let dir = self.base_dir.join(topic).join(partition.to_string());
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(WalError::Io(e)),
+        }
+        info!("Removed the WAL of {}-{} (no longer a replica here)", topic, partition);
+        Ok(())
+    }
+
     /// Shutdown the group commit WAL
     pub async fn shutdown(&self) {
         info!("Shutting down group commit WAL...");
