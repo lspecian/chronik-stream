@@ -3126,6 +3126,26 @@ impl ProduceHandler {
         self.leader_epochs.forget_topic(topic);
     }
 
+    /// Drop what this node remembers about one partition whose copy it no
+    /// longer holds (`deleted_topics::TopicPurge::purge_partition`): offsets
+    /// (in memory and recorded, back to 0, so a copy placed here again
+    /// fetches from the leader's start instead of resuming past a hole),
+    /// cached watermarks, epochs, producer sequences, hot index entries.
+    pub async fn forget_partition(&self, topic: &str, partition: i32) {
+        if let Some(hot) = &self.hot_text_index {
+            hot.forget_partition(topic, partition);
+        }
+        let key = (topic.to_string(), partition);
+        self.partition_states.remove(&key);
+        self.archived_hwm_cache.remove(&key);
+        self.held_start_cache.remove(&key);
+        self.leader_epochs.forget_partition(topic, partition);
+        self.rebuild_producer_state(topic, partition).await;
+        if let Err(e) = self.metadata_store.update_partition_offset(topic, partition as u32, 0, 0).await {
+            warn!("{}-{}: could not reset the recorded offsets of a removed copy: {:?}", topic, partition, e);
+        }
+    }
+
     /// One past the highest offset this node's archive holds for a partition.
     ///
     /// Cached for a few seconds: the accessors that need it sit on the fetch

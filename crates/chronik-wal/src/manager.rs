@@ -938,6 +938,29 @@ impl WalManager {
         self.group_commit_wal.cleanup_topic(topic).await;
     }
 
+    /// Remove one partition's WAL (see [`GroupCommitWal::cleanup_partition`]).
+    pub async fn cleanup_partition(&self, topic: &str, partition: i32) -> Result<()> {
+        self.group_commit_wal.cleanup_partition(topic, partition).await
+    }
+
+    /// Partitions this node has a WAL directory for (`<wal dir>/<topic>/<partition>`).
+    pub fn local_partitions(&self) -> Vec<(String, i32)> {
+        let mut out = Vec::new();
+        let Ok(topics) = std::fs::read_dir(self.group_commit_wal.base_dir()) else { return out };
+        for topic in topics.flatten() {
+            let Ok(name) = topic.file_name().into_string() else { continue };
+            let Ok(parts) = std::fs::read_dir(topic.path()) else { continue };
+            for p in parts.flatten() {
+                if p.path().is_dir() {
+                    if let Some(n) = p.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) {
+                        out.push((name.clone(), n));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// See [`GroupCommitWal::truncation_epoch`].
     pub fn truncation_epoch(&self, topic: &str, partition: i32) -> u64 {
         self.group_commit_wal.truncation_epoch(topic, partition)

@@ -257,6 +257,15 @@ impl LeaderEpochStore {
         }
     }
 
+    /// Forget one partition, in memory and on disk (its copy was removed from
+    /// this node): a copy placed here again learns its epochs from its leader.
+    pub fn forget_partition(&self, topic: &str, partition: i32) {
+        self.caches.remove(&(topic.to_string(), partition));
+        if let Some(dir) = self.checkpoint_dir.get() {
+            let _ = std::fs::remove_file(dir.join(topic).join(format!("{}.epochs", partition)));
+        }
+    }
+
     /// Forget a deleted topic, in memory and on disk. A topic recreated under
     /// the same name is a new log and must not inherit the old one's epochs.
     pub fn forget_topic(&self, topic: &str) {

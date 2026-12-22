@@ -1943,7 +1943,9 @@ impl IntegratedKafkaServerBuilder {
             let catalog = self.cluster_catalog.clone();
             let caught_up: Arc<dyn Fn() -> bool + Send + Sync> =
                 Arc::new(move || catalog.as_ref().is_none_or(|c| c.is_caught_up()));
-            crate::deleted_topics::start_sweep(purge, catalog_store, caught_up);
+            // Copies are moved away only in a cluster.
+            let node_id = self.config.cluster_config.as_ref().map(|_| self.config.node_id as i32);
+            crate::deleted_topics::start_sweep(purge, catalog_store, caught_up, node_id);
         }
     }
 

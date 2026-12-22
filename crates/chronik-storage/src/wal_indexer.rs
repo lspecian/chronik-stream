@@ -662,6 +662,17 @@ impl WalIndexer {
         info!("HotVectorIndex wired to WalIndexer for single-embed reuse");
     }
 
+    /// One partition's copy was removed from this node: drop its SQL hot
+    /// buffer rows and flushed offset, and its hot vectors.
+    pub async fn forget_hot_partition(&self, topic: &str, partition: i32) {
+        if let Some(buffer) = self.hot_buffer.read().await.as_ref() {
+            buffer.forget_partition(topic, partition);
+        }
+        if let Some(index) = self.hot_vector_index.read().await.as_ref() {
+            let _ = index.evict_up_to(topic, partition, i64::MAX).await;
+        }
+    }
+
     /// v2.4.1: Set the HotDataBuffer reference for flushed offset notifications.
     /// Called from main.rs after both WalIndexer and HotDataBuffer are created.
     pub async fn set_hot_buffer(&self, buffer: Arc<HotDataBuffer>) {

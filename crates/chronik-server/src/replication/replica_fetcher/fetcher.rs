@@ -637,6 +637,10 @@ impl ReplicaFetcher {
                     .collect();
                 self.history_rebuilding.retain(|key, _| followed.contains(key));
                 self.history_missing_since.retain(|key, _| followed.contains(key));
+                // A partition followed again later resumes from its log as it
+                // is then (it led meanwhile, or its copy was removed when it
+                // stopped being a replica here), not from where it left off.
+                self.positions.retain(|key, _| followed.contains(key));
                 let leaders: HashMap<(String, i32), u64> = desired
                     .values()
                     .flatten()
