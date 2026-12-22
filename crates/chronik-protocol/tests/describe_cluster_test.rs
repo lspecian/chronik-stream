@@ -130,8 +130,8 @@ fn unimplemented_apis_are_not_advertised() {
     let advertised = supported_api_versions();
 
     for api in [
-        ApiKey::ListPartitionReassignments,
-        ApiKey::AlterPartitionReassignments,
+        // List/AlterPartitionReassignments were on this list until #221: they
+        // are answered by chronik-server's kafka_handler from the catalog.
         ApiKey::ElectLeaders,
         ApiKey::AlterReplicaLogDirs,
         ApiKey::AlterClientQuotas,

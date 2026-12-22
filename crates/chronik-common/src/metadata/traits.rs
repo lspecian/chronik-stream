@@ -403,7 +403,18 @@ pub enum BrokerStatus {
     Maintenance,
 }
 
-/// Partition assignment
+/// A partition move in progress, as ListPartitionReassignments reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionReassignmentStatus {
+    pub topic: String,
+    pub partition: u32,
+    /// The replicas while the move lasts: target first, then those leaving.
+    pub replicas: Vec<u64>,
+    pub adding: Vec<u64>,
+    pub removing: Vec<u64>,
+}
+
+/// A partition's placement in the cluster catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartitionAssignment {
     pub topic: String,
@@ -702,6 +713,24 @@ pub trait MetadataStore: Send + Sync {
     /// Every persisted credential, for describing users and for loading the
     /// authenticator at startup.
     async fn list_scram_credentials(&self) -> Result<Vec<ScramCredentialRecord>> {
+        Ok(Vec::new())
+    }
+
+    // ---- partition reassignment (#221) ----
+
+    /// Start, change or cancel partition moves (AlterPartitionReassignments),
+    /// one outcome per item, in order.
+    async fn reassign_partitions(
+        &self,
+        _items: Vec<super::catalog::ReassignItem>,
+    ) -> Result<Vec<std::result::Result<(), super::catalog::CatalogError>>> {
+        Err(MetadataError::NotFound(
+            "partition reassignment is not supported by this metadata store".to_string(),
+        ))
+    }
+
+    /// Partition moves in progress (ListPartitionReassignments).
+    async fn list_partition_reassignments(&self) -> Result<Vec<PartitionReassignmentStatus>> {
         Ok(Vec::new())
     }
 

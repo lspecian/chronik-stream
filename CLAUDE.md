@@ -768,6 +768,8 @@ Topics, partition assignments (replicas, leader, leader epoch, ISR), brokers, AC
 
 **Membership:** `cluster add-node` records the node's raft address and broker in the catalog and makes it a voter. Start the new node with `CHRONIK_CLUSTER_JOIN=true` so it starts blank instead of founding its own cluster. `cluster remove-node` moves the node's replicas away (epoch-fenced) before the membership change.
 
+**Reassignment (#221):** `kafka-reassign-partitions.sh` / AdminClient `alterPartitionReassignments` change a partition's replicas in place (raise or lower RF, move it). The move is catalog state (`CatalogCommand::Reassign`, `Reassignment` in `catalog.rs`): target and leaving replicas replicate until every target replica is in the ISR, then the state machine drops those leaving (applied with the ISR report, no background task) and hands leadership to a target replica if needed. Cancel returns to the original replicas; an explicit placement (remove-node) replaces a move. Handlers in `kafka_handler.rs`. Test: `tests/cluster/e2e/partition_reassignment.sh`.
+
 **Acceptance suite:** `tests/cluster/catalog/t*.sh` (needs `KAFKA_HOME` and JDK 17). `CHRONIK_FAULT_FILE=<path with %n>` enables test-only fault injection on catalog traffic (`drop <peer>`, `delay <ms>`).
 
 ## Performance Tuning

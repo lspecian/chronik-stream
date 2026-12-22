@@ -244,6 +244,8 @@ impl KafkaProtocolHandler {
             ApiKey::DescribeGroups => self.handle_describe_groups_request(ctx, header, buf).await,
             ApiKey::EndTxn => self.handle_end_txn_request(header, buf).await,
             ApiKey::OffsetForLeaderEpoch => self.handle_offset_for_leader_epoch_request(header, buf).await,
+            ApiKey::AlterPartitionReassignments => self.handle_alter_partition_reassignments(ctx, header, buf).await,
+            ApiKey::ListPartitionReassignments => self.handle_list_partition_reassignments(ctx, header, buf).await,
             _ => self.handle_default_request(request_bytes, header.api_key, header.api_version).await,
         }
     }
@@ -722,6 +724,162 @@ impl KafkaProtocolHandler {
             }),
             ApiKey::AlterUserScramCredentials,
         )
+    }
+
+    // ========================================================================
+    // Partition reassignment (#221): AlterPartitionReassignments (45) and
+    // ListPartitionReassignments (46), v0, as kafka-reassign-partitions.sh and
+    // AdminClient use them. The cluster catalog runs the moves.
+    // ========================================================================
+
+    /// Handle AlterPartitionReassignments (API 45).
+    async fn handle_alter_partition_reassignments(
+        &self,
+        ctx: &ConnectionContext,
+        header: chronik_protocol::parser::RequestHeader,
+        mut buf: Bytes,
+    ) -> Result<Response> {
+        use chronik_common::metadata::catalog::{CatalogError, ReassignItem};
+        use kafka_protocol::messages::alter_partition_reassignments_response::{
+            ReassignablePartitionResponse, ReassignableTopicResponse,
+        };
+        use kafka_protocol::messages::{AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse};
+        use kafka_protocol::protocol::{Decodable, StrBytes};
+
+        let version = header.api_version;
+        let request = AlterPartitionReassignmentsRequest::decode(&mut buf, version)
+            .map_err(|e| Error::Protocol(format!("AlterPartitionReassignments v{}: {}", version, e)))?;
+
+        let mut response = AlterPartitionReassignmentsResponse::default();
+        if !self.authorizer.authorize_cluster(ctx, AclOperation::Alter).await {
+            response.error_code = crate::authorizer::ERROR_CLUSTER_AUTHORIZATION_FAILED;
+            response.error_message = Some(StrBytes::from_static_str("Not authorized to reassign partitions"));
+            return self.flexible_response(&header, &response, ApiKey::AlterPartitionReassignments);
+        }
+
+        let mut items = Vec::new();
+        for t in &request.topics {
+            for p in &t.partitions {
+                items.push(ReassignItem {
+                    topic: t.name.0.to_string(),
+                    partition: p.partition_index.max(0) as u32,
+                    target: p.replicas.as_ref().map(|r| r.iter().map(|b| b.0 as u64).collect()),
+                });
+            }
+        }
+        tracing::info!("AlterPartitionReassignments v{}: {} partition(s)", version, items.len());
+        let outcomes = match self.metadata_store.reassign_partitions(items).await {
+            Ok(o) => o,
+            Err(e) => {
+                response.error_code = -1;
+                response.error_message = Some(StrBytes::from_string(e.to_string()));
+                return self.flexible_response(&header, &response, ApiKey::AlterPartitionReassignments);
+            }
+        };
+        let mut outcomes = outcomes.into_iter();
+        for t in &request.topics {
+            let mut topic = ReassignableTopicResponse::default();
+            topic.name = t.name.clone();
+            for p in &t.partitions {
+                let mut part = ReassignablePartitionResponse::default();
+                part.partition_index = p.partition_index;
+                if let Some(Err(e)) = outcomes.next() {
+                    part.error_code = match e {
+                        CatalogError::UnknownTopic | CatalogError::UnknownPartition => 3, // UNKNOWN_TOPIC_OR_PARTITION
+                        CatalogError::InvalidReplicaAssignment(_) | CatalogError::NoBrokers => 39, // INVALID_REPLICA_ASSIGNMENT
+                        CatalogError::NoReassignmentInProgress => 85, // NO_REASSIGNMENT_IN_PROGRESS
+                        _ => -1,
+                    };
+                    part.error_message = Some(StrBytes::from_string(e.to_string()));
+                }
+                topic.partitions.push(part);
+            }
+            response.responses.push(topic);
+        }
+        self.flexible_response(&header, &response, ApiKey::AlterPartitionReassignments)
+    }
+
+    /// Handle ListPartitionReassignments (API 46).
+    async fn handle_list_partition_reassignments(
+        &self,
+        ctx: &ConnectionContext,
+        header: chronik_protocol::parser::RequestHeader,
+        mut buf: Bytes,
+    ) -> Result<Response> {
+        use kafka_protocol::messages::list_partition_reassignments_response::{
+            OngoingPartitionReassignment, OngoingTopicReassignment,
+        };
+        use kafka_protocol::messages::{
+            BrokerId, ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse, TopicName,
+        };
+        use kafka_protocol::protocol::{Decodable, StrBytes};
+
+        let version = header.api_version;
+        let request = ListPartitionReassignmentsRequest::decode(&mut buf, version)
+            .map_err(|e| Error::Protocol(format!("ListPartitionReassignments v{}: {}", version, e)))?;
+
+        let mut response = ListPartitionReassignmentsResponse::default();
+        if !self.authorizer.authorize_cluster(ctx, AclOperation::Describe).await {
+            response.error_code = crate::authorizer::ERROR_CLUSTER_AUTHORIZATION_FAILED;
+            response.error_message = Some(StrBytes::from_static_str("Not authorized to list reassignments"));
+            return self.flexible_response(&header, &response, ApiKey::ListPartitionReassignments);
+        }
+        let moving = match self.metadata_store.list_partition_reassignments().await {
+            Ok(m) => m,
+            Err(e) => {
+                response.error_code = -1;
+                response.error_message = Some(StrBytes::from_string(e.to_string()));
+                return self.flexible_response(&header, &response, ApiKey::ListPartitionReassignments);
+            }
+        };
+        tracing::debug!(
+            "ListPartitionReassignments v{}: topics {:?}, {} move(s) in progress",
+            version,
+            request.topics.as_ref().map(|ts| ts.iter().map(|t| (t.name.0.to_string(), t.partition_indexes.clone())).collect::<Vec<_>>()),
+            moving.len()
+        );
+        // A null topic list asks for every move; otherwise the partitions named.
+        let wanted = |topic: &str, partition: u32| match &request.topics {
+            None => true,
+            Some(topics) => topics
+                .iter()
+                .any(|t| t.name.0.as_str() == topic && t.partition_indexes.contains(&(partition as i32))),
+        };
+        let ids = |v: &[u64]| v.iter().map(|&b| BrokerId(b as i32)).collect::<Vec<_>>();
+        for m in moving.iter().filter(|m| wanted(&m.topic, m.partition)) {
+            if response.topics.last().map(|t| t.name.0.as_str() != m.topic).unwrap_or(true) {
+                let mut topic = OngoingTopicReassignment::default();
+                topic.name = TopicName(StrBytes::from_string(m.topic.clone()));
+                response.topics.push(topic);
+            }
+            let mut part = OngoingPartitionReassignment::default();
+            part.partition_index = m.partition as i32;
+            part.replicas = ids(&m.replicas);
+            part.adding_replicas = ids(&m.adding);
+            part.removing_replicas = ids(&m.removing);
+            response.topics.last_mut().expect("pushed above").partitions.push(part);
+        }
+        self.flexible_response(&header, &response, ApiKey::ListPartitionReassignments)
+    }
+
+    /// Frame a kafka-protocol message as a flexible (v0+) response body.
+    fn flexible_response<M: kafka_protocol::protocol::Encodable>(
+        &self,
+        header: &chronik_protocol::parser::RequestHeader,
+        message: &M,
+        api_key: ApiKey,
+    ) -> Result<Response> {
+        let mut body = BytesMut::new();
+        message
+            .encode(&mut body, header.api_version)
+            .map_err(|e| Error::Protocol(format!("encoding {:?} response: {}", api_key, e)))?;
+        Ok(Response {
+            header: ResponseHeader { correlation_id: header.correlation_id },
+            body: body.freeze(),
+            is_flexible: true,
+            api_key,
+            throttle_time_ms: None,
+        })
     }
 
     /// Wrap an encoded SCRAM-credential response body.
