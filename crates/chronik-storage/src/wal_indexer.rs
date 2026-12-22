@@ -400,6 +400,16 @@ impl Drop for BackgroundRuntime {
     }
 }
 
+/// A sealed WAL segment an indexing run finished.
+#[derive(Clone, Debug)]
+struct IndexedSegment {
+    /// Its size then: a segment of another size is indexed again.
+    size: u64,
+    /// The offsets followers must reach before its WAL file goes; empty when
+    /// the file is not waiting for them.
+    awaiting_replicas: Vec<(TopicPartition, i64)>,
+}
+
 /// WAL Indexer - converts sealed WAL segments to Tantivy indexes
 pub struct WalIndexer {
     /// Configuration
@@ -430,7 +440,7 @@ pub struct WalIndexer {
     /// CPU. The size is part of the key so a segment that somehow grows is still
     /// re-indexed. In-memory only: after a restart each segment is indexed once
     /// more, which is harmless because the output is deterministic.
-    indexed_segments: Arc<RwLock<HashMap<String, u64>>>,
+    indexed_segments: Arc<RwLock<HashMap<String, IndexedSegment>>>,
 
     /// Segments whose last pass failed, with how many times and when they may be
     /// tried again (`segment_id → SegmentRetry`).
@@ -1173,7 +1183,7 @@ impl WalIndexer {
         segment_index: &Arc<SegmentIndex>,
         metadata_store: &Arc<dyn MetadataStore>,
         indexing_in_progress: &Arc<RwLock<HashSet<String>>>,
-        indexed_segments: &Arc<RwLock<HashMap<String, u64>>>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
         segment_failures: &Arc<RwLock<HashMap<String, SegmentRetry>>>,
         vector_index_manager: &Arc<VectorIndexManager>,
         is_leader: &Arc<AtomicBool>,
@@ -1187,6 +1197,8 @@ impl WalIndexer {
         let start_time = std::time::Instant::now();
         let mut stats = IndexingStats::default();
         let mut segment_sizes: HashMap<String, u64> = HashMap::new();
+
+        Self::release_replicated(wal_manager, indexed_segments, replication_progress).await;
 
         let first = Self::pick_segments(
             config, wal_manager, metadata_store, indexing_in_progress, indexed_segments,
@@ -1267,7 +1279,7 @@ impl WalIndexer {
                 hot_archive_source,
                 prepared,
             ).await {
-                Ok(_) => {
+                Ok(awaiting_replicas) => {
                     debug!(segment = %segment_id, "Successfully indexed segment");
                     // Record only fully clean passes: a segment whose upload or
                     // Parquet write failed must be retried on the next run.
@@ -1276,7 +1288,7 @@ impl WalIndexer {
                             indexed_segments
                                 .write()
                                 .await
-                                .insert(segment_id.clone(), *size);
+                                .insert(segment_id.clone(), IndexedSegment { size: *size, awaiting_replicas });
                         }
                         // A clean pass clears the backoff. The next failure
                         // starts from one attempt again, so a segment that
@@ -1320,7 +1332,7 @@ impl WalIndexer {
         wal_manager: &Arc<WalManager>,
         metadata_store: &Arc<dyn MetadataStore>,
         indexing_in_progress: &Arc<RwLock<HashSet<String>>>,
-        indexed_segments: &Arc<RwLock<HashMap<String, u64>>>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
         segment_failures: &Arc<RwLock<HashMap<String, SegmentRetry>>>,
         absent_topic_passes: &Arc<RwLock<HashMap<String, u32>>>,
         segment_sizes: &mut HashMap<String, u64>,
@@ -1365,7 +1377,7 @@ impl WalIndexer {
                 if in_progress.contains(&segment) {
                     continue;
                 }
-                if done.get(&segment) == Some(&size) {
+                if done.get(&segment).is_some_and(|d| d.size == size) {
                     already_done += 1;
                     continue;
                 }
@@ -1701,6 +1713,59 @@ impl WalIndexer {
         Ok(())
     }
 
+    /// Delete the WAL segments that were archived but kept because a follower
+    /// had not fetched them yet, once it has.
+    ///
+    /// Such a segment counts as indexed, so no later pass picks it again; until
+    /// v2.23.7 it then stayed on disk until a restart, where, once the segments
+    /// after it were reclaimed, it was all the WAL the partition had and boot
+    /// took its end for the end of the log (#229).
+    async fn release_replicated(
+        wal_manager: &Arc<WalManager>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
+        replication_progress: &Arc<RwLock<Option<Arc<dyn ReplicationProgress>>>>,
+    ) {
+        let kept: Vec<(String, IndexedSegment)> = indexed_segments
+            .read()
+            .await
+            .iter()
+            .filter(|(_, s)| !s.awaiting_replicas.is_empty())
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect();
+        for (segment_id, segment) in kept {
+            let progress = replication_progress.read().await.clone();
+            if Self::fully_replicated(progress.as_ref(), &segment.awaiting_replicas).is_err() {
+                continue;
+            }
+            // Under the partition's archive lock, as archiving is: a follower
+            // truncation may have cut the file since, and what is left of it
+            // is then indexed again (its size changed), not deleted here.
+            let mut parts = segment_id.split(':');
+            let (Some(topic), Some(partition)) =
+                (parts.next(), parts.next().and_then(|p| p.parse::<i32>().ok()))
+            else {
+                continue;
+            };
+            let _guard = wal_manager.archive_lock(topic, partition).lock_owned().await;
+            let unchanged = wal_manager
+                .get_sealed_segments_with_size()
+                .iter()
+                .any(|(id, size)| *id == segment_id && *size == segment.size);
+            if unchanged {
+                match wal_manager.delete_segment(&segment_id).await {
+                    Ok(_) => info!(segment = %segment_id, "Deleted WAL segment, followers have it now"),
+                    Err(e) => {
+                        warn!(segment = %segment_id, error = %e, "Could not delete a replicated WAL segment, will retry");
+                        continue;
+                    }
+                }
+            }
+            if let Some(done) = indexed_segments.write().await.get_mut(&segment_id) {
+                done.awaiting_replicas.clear();
+            }
+        }
+    }
+
     /// Attach a follower-progress source for the retention interlock (RP-1.1).
     pub async fn set_replication_progress(&self, progress: Arc<dyn ReplicationProgress>) {
         *self.replication_progress.write().await = Some(progress);
@@ -1818,7 +1883,7 @@ impl WalIndexer {
         hot_vector_index: &Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
         hot_archive_source: &HotSource,
         prepared: Option<PreparedSegment>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(TopicPartition, i64)>> {
         info!(segment = %segment_id, "Indexing WAL segment");
 
         // Snapshot the error count so we can gate WAL-segment deletion on a
@@ -1845,7 +1910,7 @@ impl WalIndexer {
                 if metadata_store.get_topic(&topic).await.ok().flatten().is_none() {
                     debug!(segment = %segment_id, "Topic no longer in the catalog — not archiving");
                     stats.segments_processed += 1;
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 Some(guard)
             }
@@ -1877,7 +1942,7 @@ impl WalIndexer {
                 if records.is_empty() {
                     info!(segment = %segment_id, "Segment is empty, skipping");
                     stats.segments_processed += 1;
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let (tp_records, records_indexed) = Self::decode_segment(records)?;
                 stats.records_indexed += records_indexed;
@@ -2201,17 +2266,21 @@ impl WalIndexer {
         // RP-1.1 retention interlock: indexed does not mean replicated. Nothing
         // re-sends a record a follower missed, so deleting WAL the followers do
         // not have yet strands it on one node permanently.
+        let mut awaiting_replicas = Vec::new();
         let replication_gap = {
             let guard = replication_progress.read().await;
             Self::fully_replicated(guard.as_ref(), &tp_max_offsets).err()
         };
 
         if let Some(gap) = replication_gap {
-            warn!(
+            info!(
                 segment = %segment_id,
                 reason = %gap,
-                "Keeping WAL segment — not yet replicated to followers"
+                "Keeping WAL segment until followers have it"
             );
+            if config.delete_after_index {
+                awaiting_replicas = tp_max_offsets;
+            }
         } else if Self::may_delete_wal_segment(config.delete_after_index, errors_at_start, stats.errors) {
             let removed = wal_manager.delete_segment(segment_id).await
                 .map_err(|e| Error::Internal(format!("Failed to delete segment {}: {}", segment_id, e)))?;
@@ -2234,7 +2303,7 @@ impl WalIndexer {
         }
 
         stats.segments_processed += 1;
-        Ok(())
+        Ok(awaiting_replicas)
     }
 
     /// Upload raw segment data to S3 for message consumption (Tier 2: warm storage)
@@ -4767,6 +4836,36 @@ mod prepare_tests {
         let segments = w.wal_manager.get_sealed_segments_with_size();
         assert_eq!(segments.len(), 1);
         segments[0].0.clone()
+    }
+
+    struct Follower(std::sync::atomic::AtomicI64);
+
+    impl ReplicationProgress for Follower {
+        fn min_replicated_offset(&self, _: &str, _: i32) -> Option<i64> {
+            Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    /// #229: a segment archived while a follower was behind is kept, and must
+    /// go once the follower has it. It counted as indexed, so nothing came
+    /// back for it: it outlived the segments after it until the next boot.
+    #[tokio::test]
+    async fn a_segment_kept_for_a_follower_is_deleted_once_it_catches_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let follower = Arc::new(Follower(std::sync::atomic::AtomicI64::new(50)));
+        w.set_replication_progress(follower.clone()).await;
+
+        w.run_once().await.unwrap();
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+        assert_eq!(w.wal_manager.get_sealed_segments_with_size().len(), 1, "the follower still needs it");
+        w.run_once().await.unwrap();
+        assert_eq!(w.wal_manager.get_sealed_segments_with_size().len(), 1, "and still does");
+
+        follower.0.store(99, std::sync::atomic::Ordering::SeqCst);
+        w.run_once().await.unwrap();
+        assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "no one needs it any more");
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)], "archived once");
     }
 
     /// Prepared work is what gets published when nothing changed.
