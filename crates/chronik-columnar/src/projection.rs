@@ -437,8 +437,30 @@ pub fn column_from_inferred(f: &crate::json_schema::InferredField) -> Option<Col
         JsonFieldType::Int64 => ColumnType::Int64,
         JsonFieldType::Float64 => ColumnType::Float64,
         JsonFieldType::Boolean => ColumnType::Boolean,
+        // No type to give it yet: see `untyped_columns`.
+        JsonFieldType::Null => return None,
     };
     Some(ColumnSpec { name: f.name.clone(), ty, paths: vec![vec![f.name.clone()]] })
+}
+
+/// The inferred fields that were null in every record so far. They are not
+/// projected (a type given now would contradict the values to come), but a
+/// query may name them: they read as untyped NULLs.
+pub fn untyped_columns(config: &HashMap<String, String>) -> Vec<String> {
+    if ProjectionMode::of(config).ok() != Some(ProjectionMode::Auto) {
+        return Vec::new();
+    }
+    let (projected, _) = effective_columns(config);
+    config
+        .get(INFERRED_KEY)
+        .and_then(|s| InferredJsonSchema::from_config_string(s))
+        .map(|schema| schema.fields)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.field_type == JsonFieldType::Null && validate_name(&f.name).is_ok())
+        .filter(|f| !projected.iter().any(|c| c.name == f.name))
+        .map(|f| f.name)
+        .collect()
 }
 
 /// The columns a topic projects, in order: the mode's columns (auto: the

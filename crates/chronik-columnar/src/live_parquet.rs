@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::array::{new_null_array, RecordBatch};
-use datafusion::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -592,7 +592,10 @@ impl TableProvider for LiveParquetTableProvider {
 /// predicates alike) is rewritten to compute the column from that segment's
 /// `_value`, exactly as the writer would have (`project_binary_array`). A
 /// segment that has the column is read as usual, so only old segments pay for
-/// decoding `_value`, and only when the query uses the column. Everything else
+/// decoding `_value`, and only when the query uses the column. A segment that
+/// has it with another type is one that lacks it: a field stored as text or
+/// not at all where it was an object, and now numeric (#237), cannot be cast
+/// from what the segment kept of it. Everything else
 /// (casts, columns that are simply absent) is left to DataFusion's default
 /// adapter.
 #[derive(Debug)]
@@ -621,8 +624,16 @@ impl PhysicalExprAdapterFactory for ProjectingExprAdapterFactory {
     }
 }
 
+/// Whether a file's column of type `file` holds what one of type `want`
+/// would: the same type, another encoding of text, or integers for floats.
+fn reads_as(file: &DataType, want: &DataType) -> bool {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    file == want || (text(file) && text(want)) || (*file == DataType::Int64 && *want == DataType::Float64)
+}
+
 #[derive(Debug)]
 struct ProjectingExprAdapter {
+
     projected: Arc<Vec<ColumnSpec>>,
     physical_file_schema: SchemaRef,
     /// Position of `_value` in this file; without it nothing can be derived.
@@ -637,10 +648,12 @@ impl PhysicalExprAdapter for ProjectingExprAdapter {
             Some(value_idx) => expr
                 .transform(|e| {
                     let derived = e.downcast_ref::<Column>().and_then(|col| {
-                        if self.physical_file_schema.index_of(col.name()).is_ok() {
-                            return None;
-                        }
                         let spec = self.projected.iter().find(|s| s.name == col.name())?;
+                        if let Ok(in_file) = self.physical_file_schema.field_with_name(col.name()) {
+                            if reads_as(in_file.data_type(), &spec.ty.sql_arrow_type()) {
+                                return None;
+                            }
+                        }
                         Some(Arc::new(DerivedColumnExpr {
                             value: Arc::new(Column::new("_value", value_idx)),
                             spec: spec.clone(),

@@ -285,6 +285,29 @@ impl MetadataStore for CatalogMetadataStore {
         self.catalog.read().topic(name).cloned().ok_or_else(|| MetadataError::NotFound(name.to_string()))
     }
 
+    async fn set_topic_config_if(
+        &self,
+        name: &str,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<TopicMetadata> {
+        self.run(
+            CatalogCommand::AlterTopicConfig {
+                name: name.to_string(),
+                change: ConfigChange::SetIf {
+                    key: key.to_string(),
+                    expected: expected.map(str::to_string),
+                    value: value.to_string(),
+                },
+                timestamp_ms: now_ms(),
+            },
+            name,
+        )
+        .await?;
+        self.catalog.read().topic(name).cloned().ok_or_else(|| MetadataError::NotFound(name.to_string()))
+    }
+
     async fn delete_topic(&self, name: &str) -> Result<()> {
         self.run(CatalogCommand::DeleteTopic { name: name.to_string() }, name).await.map(|_| ())
     }

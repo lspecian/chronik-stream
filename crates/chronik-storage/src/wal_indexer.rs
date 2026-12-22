@@ -1635,6 +1635,52 @@ impl WalIndexer {
         }
     }
 
+    /// Bring the topic's stored column list up to `inferred`, what a flush
+    /// inferred from its records, and return the topic's config with the
+    /// result (`config` with its own list if the store cannot be written).
+    ///
+    /// Partitions flush at once, on every node that holds a copy, each from
+    /// the list it read: the write replaces that list only, so none undoes
+    /// another's, nor a config change made meanwhile (#237).
+    async fn store_inferred_columns(
+        store: &dyn MetadataStore,
+        topic: &str,
+        mut config: std::collections::HashMap<String, String>,
+        inferred: &InferredJsonSchema,
+    ) -> std::collections::HashMap<String, String> {
+        use chronik_columnar::projection::INFERRED_KEY;
+        match store.get_topic(topic).await {
+            Ok(Some(t)) => config = t.config.config,
+            Ok(None) => return config,
+            Err(e) => warn!(topic, error = %e, "Topic config unreadable; column types from the one held"),
+        }
+        loop {
+            let stored = config.get(INFERRED_KEY).cloned();
+            let grown = match stored.as_deref().and_then(InferredJsonSchema::from_config_string) {
+                Some(stored) => stored.widened_by(inferred, 64),
+                None => Some(inferred.clone()),
+            };
+            let Some(grown) = grown else { return config };
+            let value = grown.to_config_string();
+            match store.set_topic_config_if(topic, INFERRED_KEY, stored.as_deref(), &value).await {
+                Ok(t) if t.config.config.get(INFERRED_KEY) == Some(&value) => {
+                    info!(topic, schema = %value, "Columnar fields inferred from the data (columnar.json_schema)");
+                    return t.config.config;
+                }
+                // Another flush was first: widen what it stored. Each round
+                // some flush succeeded, and a list widens only so far.
+                Ok(t) if t.config.config.get(INFERRED_KEY) != stored.as_ref() => config = t.config.config,
+                other => {
+                    if let Err(e) = other {
+                        warn!(topic, error = %e, "Failed to persist inferred columns (will re-infer next time)");
+                    }
+                    config.insert(INFERRED_KEY.to_string(), value);
+                    return config;
+                }
+            }
+        }
+    }
+
     /// The offset ranges this partition's cold Parquet segments cover, sorted
     /// and merged (touching ranges joined), or empty if it has none.
     ///
@@ -2833,10 +2879,9 @@ impl WalIndexer {
         // chronik-columnar/src/projection.rs). In `auto` mode (the default)
         // they are the top-level fields inferred from the data, stored in the
         // topic config as `columnar.json_schema` so every node and every
-        // segment agree. The stored list only grows: a field first seen now is
-        // appended. It used to be inferred once, from the first flush's first
-        // 100 records, and never again, so a field that appeared later was
-        // never a column.
+        // segment agree. A field first seen now is appended, and a known one's
+        // type widens when these records need it to (`widened_by`): what one
+        // partition's first records held does not fix it for the others (#237).
         let mut topic_cfg: std::collections::HashMap<String, String> =
             topic_config.as_ref().map(|tc| tc.config.config.clone()).unwrap_or_default();
         if topic_config.is_some()
@@ -2847,33 +2892,8 @@ impl WalIndexer {
             // which records it happened to hold, and the stored type is
             // permanent (#218). Inference reads only each value's top level.
             let sample_values: Vec<&[u8]> = kafka_records.iter().map(|r| r.value.as_slice()).collect();
-            let stored = topic_cfg
-                .get(chronik_columnar::projection::INFERRED_KEY)
-                .and_then(|s| InferredJsonSchema::from_config_string(s));
-            let grown = match (&stored, InferredJsonSchema::infer(&sample_values, 64)) {
-                (None, Some(inferred)) => Some(inferred),
-                (Some(stored), Some(inferred)) => stored.extended_with(&inferred, 64),
-                _ => None,
-            };
-            if let (Some(grown), Some(tc)) = (grown, topic_config.as_ref()) {
-                let config_str = grown.to_config_string();
-                info!(
-                    topic = %tp.topic,
-                    schema = %config_str,
-                    "Columnar fields inferred from the data (columnar.json_schema)"
-                );
-                let mut updated_config = tc.config.clone();
-                updated_config
-                    .config
-                    .insert(chronik_columnar::projection::INFERRED_KEY.to_string(), config_str.clone());
-                if let Err(e) = metadata_store.update_topic(&tp.topic, updated_config).await {
-                    warn!(
-                        topic = %tp.topic,
-                        error = %e,
-                        "Failed to persist inferred JSON schema (will re-infer next time)"
-                    );
-                }
-                topic_cfg.insert(chronik_columnar::projection::INFERRED_KEY.to_string(), config_str);
+            if let Some(inferred) = InferredJsonSchema::infer(&sample_values, 64) {
+                topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, &inferred).await;
             }
         }
         let (columns, problem) = chronik_columnar::projection::effective_columns(&topic_cfg);

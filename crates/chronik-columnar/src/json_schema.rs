@@ -34,6 +34,8 @@ pub enum JsonFieldType {
     Object,
     /// Array → serialized as Arrow Utf8 (JSON string)
     Array,
+    /// Only JSON nulls so far: no type yet, and no column in Parquet.
+    Null,
 }
 
 impl JsonFieldType {
@@ -46,9 +48,24 @@ impl JsonFieldType {
             JsonFieldType::Boolean => DataType::Boolean,
             JsonFieldType::Object => DataType::Utf8,
             JsonFieldType::Array => DataType::Utf8,
+            JsonFieldType::Null => DataType::Null,
         }
     }
 
+    /// The type of a field seen as `self` in some records and as `other` in
+    /// others: what [`SeenKinds::decide`] says of both together, so the
+    /// order they are joined in does not matter.
+    fn join(&self, other: &Self) -> Self {
+        use JsonFieldType::*;
+        match (self, other) {
+            (a, b) if a == b => a.clone(),
+            (Null, x) | (x, Null) => x.clone(),
+            (Int64 | Float64, Float64) | (Float64, Int64) => Float64,
+            (n @ (Int64 | Float64), Object | Array) | (Object | Array, n @ (Int64 | Float64)) => n.clone(),
+            (Object, Array) | (Array, Object) => Object,
+            _ => String,
+        }
+    }
 }
 
 /// The kinds of value one field held across a sample. The field's type is
@@ -89,7 +106,7 @@ impl SeenKinds {
     /// a number in some records and a structure in others (a metric's value:
     /// a gauge's number, a histogram's buckets) is numeric, its structured
     /// values NULL, so it sums and averages whatever the sample held first.
-    /// Any other mix is text, which holds every value. Only nulls: text.
+    /// Any other mix is text, which holds every value. Only nulls: no type.
     fn decide(&self) -> JsonFieldType {
         let number = self.int || self.float;
         let composite = self.object || self.array;
@@ -98,6 +115,9 @@ impl SeenKinds {
         }
         if self.boolean && !number && !self.string && !composite {
             return JsonFieldType::Boolean;
+        }
+        if !number && !composite && !self.string && !self.boolean {
+            return JsonFieldType::Null;
         }
         if composite && !number && !self.string && !self.boolean {
             return if self.array && !self.object { JsonFieldType::Array } else { JsonFieldType::Object };
@@ -183,23 +203,45 @@ impl InferredJsonSchema {
         Some(InferredJsonSchema { fields })
     }
 
-    /// This schema with the fields of `newer` it does not have appended, up to
-    /// `max_fields` in all, or `None` when `newer` adds nothing. A field already
-    /// here keeps its type: segments already written carry it, and a column
-    /// whose type changed between segments would not read as one column. New
-    /// fields are nullable, since earlier records lack them.
-    pub fn extended_with(&self, newer: &InferredJsonSchema, max_fields: usize) -> Option<Self> {
+    /// The schema of the records of both, as if inferred from them together.
+    pub fn joined(mut self, other: &InferredJsonSchema, max_fields: usize) -> Self {
         let max_fields = if max_fields == 0 { DEFAULT_MAX_FIELDS } else { max_fields };
-        let mut fields = self.fields.clone();
-        for f in &newer.fields {
-            if fields.len() >= max_fields {
-                break;
-            }
-            if !fields.iter().any(|e| e.name == f.name) {
-                fields.push(InferredField { nullable: true, ..f.clone() });
+        for f in &other.fields {
+            let room = self.fields.len() < max_fields;
+            match self.fields.iter_mut().find(|e| e.name == f.name) {
+                Some(e) => {
+                    e.field_type = e.field_type.join(&f.field_type);
+                    e.nullable |= f.nullable;
+                    e.occurrence_count += f.occurrence_count;
+                }
+                None if room => self.fields.push(InferredField { nullable: true, ..f.clone() }),
+                None => {}
             }
         }
-        (fields.len() > self.fields.len()).then_some(InferredJsonSchema { fields })
+        self
+    }
+
+    /// This (stored) schema after records of `newer` arrived, or `None` when
+    /// they change nothing: new fields are appended, up to `max_fields` in
+    /// all, and a known field's type widens to hold both (#237): one seen
+    /// only as null takes the first type seen, a structure gives way to
+    /// numbers, integers to floats. The one mix not followed is a number or
+    /// boolean column meeting text: it keeps its type and reads the text as
+    /// NULL, so one odd record does not turn a column that is being summed
+    /// into text. Segments written under the earlier type read the field from
+    /// `_value` instead (`live_parquet`).
+    pub fn widened_by(&self, newer: &InferredJsonSchema, max_fields: usize) -> Option<Self> {
+        use JsonFieldType::*;
+        let mut out = self.clone().joined(newer, max_fields);
+        for (after, before) in out.fields.iter_mut().zip(&self.fields) {
+            if after.field_type == String && matches!(before.field_type, Int64 | Float64 | Boolean) {
+                after.field_type = before.field_type.clone();
+            }
+            after.nullable = before.nullable;
+        }
+        let changed = out.fields.len() > self.fields.len()
+            || out.fields.iter().zip(&self.fields).any(|(a, b)| a.field_type != b.field_type);
+        changed.then_some(out)
     }
 
     /// Convert to Arrow fields for schema extension.
@@ -223,6 +265,7 @@ impl InferredJsonSchema {
                     JsonFieldType::Boolean => "boolean",
                     JsonFieldType::Object => "object",
                     JsonFieldType::Array => "array",
+                    JsonFieldType::Null => "null",
                 };
                 format!(
                     "{}:{}{}",
@@ -264,6 +307,7 @@ impl InferredJsonSchema {
                 "boolean" => JsonFieldType::Boolean,
                 "object" => JsonFieldType::Object,
                 "array" => JsonFieldType::Array,
+                "null" => JsonFieldType::Null,
                 _ => continue,
             };
 
@@ -483,7 +527,7 @@ mod tests {
         assert_eq!(type_of(&[n, one], "v"), JsonFieldType::Int64);
         assert_eq!(type_of(&[one, n, half], "v"), JsonFieldType::Float64);
         assert_eq!(type_of(&[n, br#"{"v":true}"#.as_slice()], "v"), JsonFieldType::Boolean);
-        assert_eq!(type_of(&[n, n], "v"), JsonFieldType::String);
+        assert_eq!(type_of(&[n, n], "v"), JsonFieldType::Null);
     }
 
     /// Every other mix is text, and the decision is the same in every order.
@@ -514,12 +558,47 @@ mod extension_tests {
     fn a_field_seen_later_is_appended_and_known_ones_keep_their_type() {
         let first = InferredJsonSchema::infer(&[br#"{"a":1,"b":"x"}"#.as_slice()], 64).unwrap();
         let later = InferredJsonSchema::infer(&[br#"{"a":"now text","c":true}"#.as_slice()], 64).unwrap();
-        let grown = first.extended_with(&later, 64).unwrap();
+        let grown = first.widened_by(&later, 64).unwrap();
         let got: Vec<(String, JsonFieldType, bool)> =
             grown.fields.iter().map(|f| (f.name.clone(), f.field_type.clone(), f.nullable)).collect();
         assert_eq!(got[0], ("a".into(), JsonFieldType::Int64, false));
         assert_eq!(got[2], ("c".into(), JsonFieldType::Boolean, true));
-        assert!(grown.extended_with(&later, 64).is_none(), "nothing new the second time");
-        assert!(first.extended_with(&later, 2).is_none(), "the cap holds");
+        assert!(grown.widened_by(&later, 64).is_none(), "nothing new the second time");
+        assert!(first.widened_by(&later, 2).is_none(), "the cap holds");
+    }
+
+    /// #237: records split over any flushes, in any order, are typed as one
+    /// flush of them all would be.
+    #[test]
+    fn joining_schemas_types_a_field_as_all_its_records_together() {
+        let values: [&[u8]; 7] = [
+            br#"{"v":null}"#, br#"{"v":1}"#, br#"{"v":0.5}"#, br#"{"v":true}"#,
+            br#"{"v":"x"}"#, br#"{"v":{"a":1}}"#, br#"{"v":[1]}"#,
+        ];
+        let infer = |v: &[&[u8]]| InferredJsonSchema::infer(v, 64).unwrap();
+        for a in values {
+            for b in values {
+                for c in values {
+                    let whole = infer(&[a, b, c]).fields[0].field_type.clone();
+                    let split = infer(&[a]).joined(&infer(&[b]), 64).joined(&infer(&[c]), 64);
+                    assert_eq!(split.fields[0].field_type, whole, "{a:?} {b:?} {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_type_widens_but_a_number_never_becomes_text() {
+        let widened = |stored: &str, new: &[u8]| {
+            let new = InferredJsonSchema::infer(&[new], 64).unwrap();
+            InferredJsonSchema::from_config_string(stored).unwrap().widened_by(&new, 64).map(|s| s.to_config_string())
+        };
+        assert_eq!(widened("v:object", br#"{"v":1.5}"#).as_deref(), Some("v:float64"));
+        assert_eq!(widened("v:null?", br#"{"v":true}"#).as_deref(), Some("v:boolean?"));
+        assert_eq!(widened("v:int64", br#"{"v":1.5}"#).as_deref(), Some("v:float64"));
+        assert_eq!(widened("v:float64", br#"{"v":{"a":1}}"#), None);
+        assert_eq!(widened("v:float64", br#"{"v":"n\/a"}"#), None);
+        assert_eq!(widened("v:string", br#"{"v":1}"#), None);
+        assert_eq!(widened("v:int64", br#"{"v":null}"#), None);
     }
 }
