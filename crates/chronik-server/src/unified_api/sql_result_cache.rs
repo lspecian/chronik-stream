@@ -593,6 +593,7 @@ async fn run_part(
     max_rows: usize,
     view: Option<Arc<chronik_columnar::HotColdView>>,
 ) -> Result<SqlResponse, String> {
+    use chronik_columnar::datafusion::common::TableReference;
     let ctx = engine.scratch_context_with(view);
     let hot_name = format!("{}_hot", shape.base_table);
     let cold_name = format!("{}_cold", shape.base_table);
@@ -600,14 +601,14 @@ async fn run_part(
         Source::Segment(path) => {
             let schema = shape.cold_schema.clone().ok_or("no cold schema")?;
             ctx.register_table(
-                cold_name.as_str(),
+                TableReference::bare(cold_name.as_str()),
                 ColumnarQueryEngine::single_segment_table(&path, schema, &shape.projected),
             )
             .map_err(|e| e.to_string())?;
             (false, true)
         }
         Source::Hot(provider) => {
-            ctx.register_table(hot_name.as_str(), provider).map_err(|e| e.to_string())?;
+            ctx.register_table(TableReference::bare(hot_name.as_str()), provider).map_err(|e| e.to_string())?;
             (true, false)
         }
     };
@@ -620,7 +621,7 @@ async fn run_part(
             &hot_name,
             &cold_name,
         );
-        ctx.sql(&format!("CREATE VIEW {} AS {}", shape.base_table, view))
+        ctx.sql(&format!("CREATE VIEW \"{}\" AS {}", shape.base_table, view))
             .await
             .map_err(|e| e.to_string())?;
     }
