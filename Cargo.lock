@@ -1450,6 +1450,7 @@ dependencies = [
  "num_cpus",
  "parking_lot 0.12.5",
  "parquet",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

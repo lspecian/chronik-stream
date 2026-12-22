@@ -2880,7 +2880,7 @@ mod cold_json_column_tests {
     #[test]
     fn the_fingerprint_tracks_the_column_set_not_its_order() {
         use chronik_columnar::projection::parse_columns;
-        let fp = |list: &str| view_columns_fingerprint(&view_columns(&parse_columns(list).unwrap(), None));
+        let fp = |list: &str| view_columns_fingerprint(&view_columns(&parse_columns(list).unwrap(), &[], None));
         assert_eq!(fp("sev;n:int64"), fp("n:int64;sev"));
         assert_ne!(fp("sev;n:int64"), fp("sev;n:int64;grp"), "a column gained");
         assert_ne!(fp("sev;n:int64"), fp("sev;n:float64"), "a column retyped");

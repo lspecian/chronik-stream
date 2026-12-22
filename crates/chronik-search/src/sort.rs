@@ -748,7 +748,10 @@ mod tests {
     fn sorted_collection_matches_sorting_every_document() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};
         let mut sb = Schema::builder();
-        let ts = sb.add_date_field("_ts", INDEXED | STORED | FAST);
+        let ts = sb.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | STORED | FAST).set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let off = sb.add_i64_field("_offset", INDEXED | STORED | FAST);
         let json = sb.add_json_field(chronik_storage::json_index::JSON_FIELD, chronik_storage::json_index::json_field_options());
         let index = tantivy::Index::create_in_ram(sb.build());
@@ -827,7 +830,10 @@ mod tests {
     fn sorted_collection_stops_where_nothing_later_can_place() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};
         let mut sb = Schema::builder();
-        let ts = sb.add_date_field("_ts", INDEXED | STORED | FAST);
+        let ts = sb.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | STORED | FAST).set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let off = sb.add_i64_field("_offset", INDEXED | STORED | FAST);
         let json = sb.add_json_field(chronik_storage::json_index::JSON_FIELD, chronik_storage::json_index::json_field_options());
         let index = tantivy::Index::create_in_ram(sb.build());

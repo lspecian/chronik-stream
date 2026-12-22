@@ -219,7 +219,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sb = Schema::builder();
         let off = sb.add_i64_field("_offset", INDEXED | FAST);
-        let ts = sb.add_date_field("_ts", INDEXED | FAST);
+        let ts = sb.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | FAST).set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let json = sb.add_json_field(crate::json_index::JSON_FIELD, crate::json_index::json_field_options());
         let index = Index::create_in_dir(dir.path(), sb.build()).unwrap();
         let mut w: IndexWriter = index.writer_with_num_threads(1, 30_000_000).unwrap();
@@ -264,6 +267,7 @@ mod tests {
             assert_eq!(Some(got), block_extremes(&handle.open().unwrap(), seg.max_doc()), "{name}");
         }
         assert_eq!(bounds.get("_offset", ColumnType::I64).unwrap()[1], (1024.0, 2047.0));
+        assert_eq!(bounds.get("_ts", ColumnType::DateTime).unwrap()[0], (1_700_000_000_000.0, 1_700_000_007_161.0));
         assert_eq!(bounds.get("_json.Timestamp", ColumnType::I64).unwrap()[0].1, 1_700_000_000_000.0);
         // Strings, unknown columns and a wrong type are not there.
         assert!(bounds.get("_json.svc", ColumnType::Str).is_none());
