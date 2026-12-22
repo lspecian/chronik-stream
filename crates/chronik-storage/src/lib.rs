@@ -25,6 +25,7 @@ pub mod tar_directory;
 pub mod hot_handoff;
 pub mod remote_archive;
 pub mod archive_merge;
+pub mod catalogue_rebuild;
 pub mod parquet_merge;
 pub mod reindex;
 pub mod archive_health;

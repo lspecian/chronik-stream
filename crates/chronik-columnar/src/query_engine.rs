@@ -83,6 +83,16 @@ impl ColumnarQueryEngine {
         Self { ctx, config, hot_buffer: std::sync::RwLock::new(None) }
     }
 
+    /// Read files whose URL starts with `url` (scheme and authority) from
+    /// `store`.
+    pub fn register_object_store(
+        &self,
+        url: &datafusion::execution::object_store::ObjectStoreUrl,
+        store: Arc<dyn datafusion::object_store::ObjectStore>,
+    ) {
+        self.ctx.register_object_store(url.as_ref(), store);
+    }
+
     /// Register a single Parquet file as a table.
     pub async fn register_file(&self, table_name: &str, path: &Path) -> Result<()> {
         let path_str = path.to_string_lossy();

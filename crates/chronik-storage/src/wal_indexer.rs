@@ -916,6 +916,14 @@ impl WalIndexer {
         Some(format!("{}{}", c.columnar_base_path, rest))
     }
 
+    /// Whether a registered Parquet path is a key in the object store (under
+    /// the columnar prefix) rather than a local file.
+    pub fn is_parquet_store_key(&self, registered: &str) -> bool {
+        registered
+            .strip_prefix(self.config.columnar_s3_prefix.trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     /// Archive `batches` of `topic`/`partition` as one Tantivy segment —
     /// uploaded with its term filter and registered, exactly as the indexer
     /// archives the WAL. For records the indexer missed (re-archived from the

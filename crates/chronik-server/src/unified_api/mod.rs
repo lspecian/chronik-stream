@@ -19,6 +19,7 @@
 //! ```
 
 pub mod data_auth;
+pub mod parquet_bucket;
 pub mod sql_authz;
 pub mod sql_handler;
 pub mod sql_result_cache;

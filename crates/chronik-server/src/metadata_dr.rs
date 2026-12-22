@@ -48,6 +48,12 @@ pub const LOCAL_BASE_STATE_FILE: &str = "metadata_wal/base-state.json.gz";
 /// records with what survived (see [`reconcile_after_restore`]).
 const RESTORED_MARKER_FILE: &str = "metadata_wal/restored.marker";
 
+/// The search archives' catalogue, in the data directory.
+pub const SEARCH_CATALOGUE_FILE: &str = "segment_index.json";
+
+/// Where the search archives are in the object store.
+pub const SEARCH_ARCHIVES: &str = "tantivy_indexes";
+
 /// This node's catalog incarnation (see [`ImageHeader::incarnation`]).
 const INCARNATION_FILE: &str = "catalog-raft/dr-incarnation";
 
@@ -308,8 +314,6 @@ async fn restore_with_policy(
             let tmp = path.with_extension("tmp");
             std::fs::write(&tmp, local_payload).with_context(|| format!("writing {}", tmp.display()))?;
             std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
-            std::fs::write(data_dir.join(RESTORED_MARKER_FILE), b"")
-                .with_context(|| format!("writing {}", RESTORED_MARKER_FILE))?;
             Some(local_header.created_ms)
         }
         None => {
@@ -321,6 +325,11 @@ async fn restore_with_policy(
             None
         }
     };
+    let marker = data_dir.join(RESTORED_MARKER_FILE);
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&marker, b"").with_context(|| format!("writing {}", marker.display()))?;
 
     info!(
         "Restored from the object store: catalog of node {} at index {} (term {}, {} topics, taken {}){}",
@@ -362,10 +371,13 @@ pub async fn load_local_base_state(data_dir: &Path, store: &WalMetadataStore) ->
 /// the object store still has them). Columnar catch-up then rewrites those
 /// ranges from the archive: while a record claims a range, nothing does, and
 /// `/_sql` would answer without those rows for good.
+///
+/// The search archives are the other way round: they are in the object store
+/// and their catalogue died with the disk, so it is rebuilt from them.
 pub async fn reconcile_after_restore(
     data_dir: &Path,
     metadata: &dyn chronik_common::metadata::MetadataStore,
-    object_store: &dyn ObjectStoreTrait,
+    object_store: &Arc<dyn ObjectStoreTrait>,
 ) -> Result<()> {
     let marker = data_dir.join(RESTORED_MARKER_FILE);
     if !marker.exists() {
@@ -373,7 +385,14 @@ pub async fn reconcile_after_restore(
     }
     let mut kept = 0usize;
     let mut dropped = 0usize;
-    for topic in metadata.list_topics().await.map_err(|e| anyhow::anyhow!("listing topics: {e}"))? {
+    let topics = metadata.list_topics().await.map_err(|e| anyhow::anyhow!("listing topics: {e}"))?;
+    let names: Vec<String> = topics.iter().map(|t| t.name.clone()).collect();
+    let catalogue = chronik_storage::SegmentIndex::with_persistence(data_dir.join(SEARCH_CATALOGUE_FILE), false);
+    chronik_storage::catalogue_rebuild::rebuild(object_store, &catalogue, SEARCH_ARCHIVES, &names)
+        .await
+        .map_err(|e| anyhow::anyhow!("rebuilding the search catalogue: {e}"))?;
+    catalogue.save().await.map_err(|e| anyhow::anyhow!("saving the search catalogue: {e}"))?;
+    for topic in topics {
         let segments = metadata
             .list_parquet_segments(&topic.name, None)
             .await
@@ -424,7 +443,30 @@ async fn foreign_image(
     Ok(None)
 }
 
-/// Upload this node's catalog and local images whenever they change.
+/// Uploads this node's catalog and local images whenever they change.
+pub struct Uploader {
+    store: Arc<dyn ObjectStoreTrait>,
+    catalog: Arc<ClusterCatalog>,
+    local: Arc<WalMetadataStore>,
+    node_id: u64,
+    incarnation: String,
+    interval: Duration,
+    state: tokio::sync::Mutex<UploadState>,
+}
+
+#[derive(Default)]
+struct UploadState {
+    last_index: u64,
+    last_local: u64,
+    failing: bool,
+    /// Until the images under this node's keys are known to be of this
+    /// incarnation (or absent), nothing is uploaded.
+    owned: bool,
+    refused_logged: bool,
+}
+
+/// Start uploading every `interval`. The returned uploader is for the last
+/// upload, at shutdown.
 pub fn spawn_uploader(
     store: Arc<dyn ObjectStoreTrait>,
     catalog: Arc<ClusterCatalog>,
@@ -432,113 +474,113 @@ pub fn spawn_uploader(
     node_id: u64,
     incarnation: String,
     interval: Duration,
-) -> tokio::task::JoinHandle<()> {
+) -> Arc<Uploader> {
+    let uploader = Arc::new(Uploader { store, catalog, local, node_id, incarnation, interval, state: Default::default() });
+    let periodic = Arc::clone(&uploader);
     tokio::spawn(async move {
-        let mut last_index = 0u64;
-        let mut last_local = 0u64;
-        let mut failing = false;
-        // Until the images under this node's keys are known to be of this
-        // incarnation (or absent), nothing is uploaded.
-        let mut owned = false;
-        let mut refused_logged = false;
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            // A node still catching up would upload an image older than its
-            // peers' (or empty); the newest one wins at restore, but there is
-            // no point writing it.
-            if !catalog.is_caught_up() {
-                continue;
-            }
-            if !owned {
-                match foreign_image(store.as_ref(), node_id, &incarnation).await {
-                    Ok(None) => owned = true,
-                    Ok(Some((key, theirs))) => {
-                        if !refused_logged {
-                            warn!(
-                                "Disaster recovery uploads paused: {key} belongs to another catalog incarnation ({theirs}; \
-                                 this node is {incarnation}). Not overwriting it. If this node should have been \
-                                 restored from it, stop it, empty its data directory and start it again (with \
-                                 CHRONIK_DR_RESTORE=true in a cluster); if the old backup is unwanted, delete the \
-                                 dr/ objects or use another prefix."
-                            );
-                            refused_logged = true;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!("Disaster recovery: could not check existing images: {e}");
-                        continue;
-                    }
-                }
-            }
-            let result: Result<()> = async {
-                let (index, snapshot) = {
-                    let state = catalog.read();
-                    (state.applied_index(), state.to_snapshot())
-                };
-                if index != last_index {
-                    let header = ImageHeader {
-                        kind: "catalog".into(),
-                        node_id,
-                        index,
-                        term: catalog.status().term,
-                        created_ms: chrono::Utc::now().timestamp_millis(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        incarnation: incarnation.clone(),
-                    };
-                    store
-                        .put(&catalog_key(node_id), encode_image(&header, &snapshot))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("uploading the catalog image: {e}"))?;
-                    if last_index == 0 {
-                        info!("Disaster recovery: catalog image uploaded ({}, index {index})", catalog_key(node_id));
-                    }
-                    last_index = index;
-                }
-                let state = local.export_state().await.map_err(|e| anyhow::anyhow!("exporting local state: {e}"))?;
-                let fp = fingerprint(&state);
-                if fp != last_local {
-                    let header = ImageHeader {
-                        kind: "local".into(),
-                        node_id,
-                        index: 0,
-                        term: 0,
-                        created_ms: chrono::Utc::now().timestamp_millis(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        incarnation: incarnation.clone(),
-                    };
-                    store
-                        .put(&local_key(node_id), encode_image(&header, &state))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("uploading the local state image: {e}"))?;
-                    if last_local == 0 {
-                        info!(
-                            "Disaster recovery: local state image uploaded ({}, {} bytes)",
-                            local_key(node_id),
-                            state.len()
+            periodic.upload_changes().await;
+        }
+    });
+    uploader
+}
+
+impl Uploader {
+    /// Upload the images that changed since the last upload.
+    pub async fn upload_changes(&self) {
+        // A node still catching up would upload an image older than its
+        // peers' (or empty); the newest one wins at restore, but there is
+        // no point writing it.
+        if !self.catalog.is_caught_up() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if !state.owned {
+            match foreign_image(self.store.as_ref(), self.node_id, &self.incarnation).await {
+                Ok(None) => state.owned = true,
+                Ok(Some((key, theirs))) => {
+                    if !state.refused_logged {
+                        warn!(
+                            "Disaster recovery uploads paused: {key} belongs to another catalog incarnation ({theirs}; \
+                             this node is {}). Not overwriting it. If this node should have been \
+                             restored from it, stop it, empty its data directory and start it again (with \
+                             CHRONIK_DR_RESTORE=true in a cluster); if the old backup is unwanted, delete the \
+                             dr/ objects or use another prefix.",
+                            self.incarnation
                         );
+                        state.refused_logged = true;
                     }
-                    last_local = fp;
+                    return;
                 }
-                Ok(())
-            }
-            .await;
-            match result {
-                Ok(()) if failing => {
-                    info!("Disaster recovery uploads succeed again");
-                    failing = false;
+                Err(e) => {
+                    warn!("Disaster recovery: could not check existing images: {e}");
+                    return;
                 }
-                Ok(()) => {}
-                Err(e) if !failing => {
-                    warn!("Disaster recovery upload failed (retrying every {}s): {e}", interval.as_secs());
-                    failing = true;
-                }
-                Err(_) => {}
             }
         }
-    })
+        match self.upload(&mut state).await {
+            Ok(()) if state.failing => {
+                info!("Disaster recovery uploads succeed again");
+                state.failing = false;
+            }
+            Ok(()) => {}
+            Err(e) if !state.failing => {
+                warn!("Disaster recovery upload failed (retrying every {}s): {e}", self.interval.as_secs());
+                state.failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn header(&self, kind: &str, index: u64, term: u64) -> ImageHeader {
+        ImageHeader {
+            kind: kind.into(),
+            node_id: self.node_id,
+            index,
+            term,
+            created_ms: chrono::Utc::now().timestamp_millis(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            incarnation: self.incarnation.clone(),
+        }
+    }
+
+    async fn upload(&self, state: &mut UploadState) -> Result<()> {
+        let (index, snapshot) = {
+            let catalog = self.catalog.read();
+            (catalog.applied_index(), catalog.to_snapshot())
+        };
+        if index != state.last_index {
+            let header = self.header("catalog", index, self.catalog.status().term);
+            self.store
+                .put(&catalog_key(self.node_id), encode_image(&header, &snapshot))
+                .await
+                .map_err(|e| anyhow::anyhow!("uploading the catalog image: {e}"))?;
+            if state.last_index == 0 {
+                info!("Disaster recovery: catalog image uploaded ({}, index {index})", catalog_key(self.node_id));
+            }
+            state.last_index = index;
+        }
+        let local = self.local.export_state().await.map_err(|e| anyhow::anyhow!("exporting local state: {e}"))?;
+        let fp = fingerprint(&local);
+        if fp != state.last_local {
+            self.store
+                .put(&local_key(self.node_id), encode_image(&self.header("local", 0, 0), &local))
+                .await
+                .map_err(|e| anyhow::anyhow!("uploading the local state image: {e}"))?;
+            if state.last_local == 0 {
+                info!(
+                    "Disaster recovery: local state image uploaded ({}, {} bytes)",
+                    local_key(self.node_id),
+                    local.len()
+                );
+            }
+            state.last_local = fp;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

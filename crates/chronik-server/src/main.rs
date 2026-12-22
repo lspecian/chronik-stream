@@ -1383,6 +1383,7 @@ async fn run_cluster_mode(
     // reference them. The SQL handler uses metadata_store.get_parquet_paths() to
     // find Parquet files and registers them as DataFusion tables.
     let columnar_query_engine = Arc::new(ColumnarQueryEngine::new());
+    unified_api::parquet_bucket::attach(&columnar_query_engine, &wal_indexer);
     info!("✓ Columnar Query Engine initialized for SQL queries");
 
     let unified_api_config = unified_api::UnifiedApiConfig {
@@ -1678,6 +1679,7 @@ async fn run_single_node_mode(
 
         // v2.2.23: Create ColumnarQueryEngine for SQL queries in single-node mode
         let columnar_query_engine = Arc::new(ColumnarQueryEngine::new());
+    unified_api::parquet_bucket::attach(&columnar_query_engine, &wal_indexer);
         info!("✓ Columnar Query Engine initialized for SQL queries");
 
         // v2.2.23: Create hot buffer for sub-second SQL queries on recent data

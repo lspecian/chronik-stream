@@ -218,6 +218,8 @@ pub struct SqlErrorResponse {
 struct TopicParquetSource {
     topic: String,
     metadata_store: std::sync::Arc<dyn chronik_common::metadata::traits::MetadataStore>,
+    /// Finds files registered by their object-store key.
+    wal_indexer: Option<std::sync::Arc<chronik_storage::WalIndexer>>,
     /// Restricts the scan to the partitions this node answers for. `None` in
     /// single-node mode, where there is nobody to double-count with.
     ownership: Option<std::sync::Arc<dyn chronik_columnar::PartitionOwnership>>,
@@ -289,14 +291,14 @@ impl chronik_columnar::PartitionOwnership for LeadPartitions {
 /// path whose partition cannot be parsed is **kept**: dropping it would silently
 /// lose data, and an unexpected layout should surface as a duplicate-row bug
 /// rather than as missing rows.
-fn retain_owned_partitions(paths: Vec<String>, owned: &HashSet<i32>) -> Vec<String> {
+fn retain_owned_partitions(paths: Vec<ParquetPath>, owned: &HashSet<i32>) -> Vec<ParquetPath> {
     paths
         .into_iter()
-        .filter(|path| match partition_of_parquet_path(path) {
+        .filter(|path| match partition_of_parquet_path(&path.registered) {
             Some(partition) => owned.contains(&partition),
             None => {
                 warn!(
-                    path = %path,
+                    path = %path.registered,
                     "Parquet path has no partition= component; serving it rather than dropping data"
                 );
                 true
@@ -334,10 +336,19 @@ impl std::fmt::Debug for TopicParquetSource {
     }
 }
 
-#[async_trait::async_trait]
-impl chronik_columnar::ParquetPathSource for TopicParquetSource {
-    async fn parquet_paths(&self) -> Vec<String> {
-        let paths = resolve_parquet_paths(self.metadata_store.as_ref(), &self.topic).await;
+impl TopicParquetSource {
+    fn new(state: &UnifiedApiState, topic: &str) -> Self {
+        Self {
+            topic: topic.to_string(),
+            metadata_store: state.metadata_store.clone(),
+            wal_indexer: state.wal_indexer.clone(),
+            ownership: query_ownership(state),
+        }
+    }
+
+    /// The topic's files this node answers for.
+    async fn owned_paths(&self) -> Vec<ParquetPath> {
+        let paths = resolve_parquet_paths(self.metadata_store.as_ref(), self.wal_indexer.as_deref(), &self.topic).await;
 
         // Resolved per scan, not at registration, so a leadership change takes
         // effect on the next query rather than requiring re-registration.
@@ -348,6 +359,13 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
             },
             None => paths,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl chronik_columnar::ParquetPathSource for TopicParquetSource {
+    async fn parquet_paths(&self) -> Vec<String> {
+        self.owned_paths().await.into_iter().map(|p| p.readable).collect()
     }
 
     /// The same files, each with the `_timestamp` range the metadata store
@@ -374,11 +392,11 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
                 e.insert(log_start_of(self.metadata_store.as_ref(), &self.topic, s.partition).await);
             }
         }
-        self.parquet_paths()
+        self.owned_paths()
             .await
             .into_iter()
-            .map(|path| {
-                let segment = segments.get(&path);
+            .map(|ParquetPath { registered, readable: path }| {
+                let segment = segments.get(&registered);
                 let log_start = segment.and_then(|s| log_starts.get(&s.partition)).copied().unwrap_or(0);
                 let time_range_ms = segment
                     .filter(|s| s.min_timestamp <= s.max_timestamp)
@@ -463,11 +481,7 @@ pub fn with_log_starts(
 
 pub(super) async fn owned_parquet_files(state: &UnifiedApiState, topic: &str) -> Vec<chronik_columnar::ParquetFile> {
     use chronik_columnar::ParquetPathSource;
-    TopicParquetSource {
-        topic: topic.to_string(),
-        metadata_store: state.metadata_store.clone(),
-        ownership: query_ownership(state),
-    }
+    TopicParquetSource::new(state, topic)
     .parquet_files()
     .await
 }
@@ -492,13 +506,23 @@ pub(super) fn hot_table_provider(
     })
 }
 
+/// A Parquet segment as the metadata store registers it (a local path, or its
+/// key in the object store) and where a query reads it.
+struct ParquetPath {
+    registered: String,
+    readable: String,
+}
+
 /// Current Parquet paths for a topic: metadata store first, filesystem fallback
 /// for the window before the WalIndexer has persisted segment metadata.
-/// Non-existent paths (stale entries from previous runs) are filtered out.
+/// Local files that no longer exist (stale entries from previous runs) are
+/// filtered out; a segment registered by its object-store key is read from its
+/// local copy, or from the store when there is none (`parquet_bucket`).
 async fn resolve_parquet_paths(
     metadata_store: &dyn chronik_common::metadata::traits::MetadataStore,
+    wal_indexer: Option<&chronik_storage::WalIndexer>,
     topic: &str,
-) -> Vec<String> {
+) -> Vec<ParquetPath> {
     let paths = match metadata_store.get_parquet_paths(topic).await {
         Ok(paths) => paths,
         Err(e) => {
@@ -510,11 +534,11 @@ async fn resolve_parquet_paths(
     // Drop entries pointing at files that no longer exist (stale metadata from a
     // previous run) *before* deciding whether to fall back — otherwise a topic
     // whose recorded paths are all stale looks "non-empty" and skips discovery.
-    let mut paths: Vec<String> = paths
+    let mut paths: Vec<ParquetPath> = paths
         .into_iter()
-        .filter(|p| {
-            // Object-store URLs are not local paths; only stat real files.
-            p.contains("://") || std::path::Path::new(p).exists()
+        .filter_map(|registered| {
+            let readable = super::parquet_bucket::readable(wal_indexer, &registered)?;
+            Some(ParquetPath { registered, readable })
         })
         .collect();
 
@@ -531,7 +555,7 @@ async fn resolve_parquet_paths(
                         count = discovered.len(),
                         "Discovered Parquet files via filesystem fallback"
                     );
-                    paths = discovered;
+                    paths = discovered.into_iter().map(|p| ParquetPath { registered: p.clone(), readable: p }).collect();
                 }
             }
         }
@@ -1054,20 +1078,16 @@ impl SqlHandler {
             // exists a query reads them nowhere (#201).
             let flushed = state.hot_buffer.as_ref().is_some_and(|h| h.flush_generation(topic) > 0);
             if !has_cold && (reproject || flushed || state.sql_tables.should_probe_cold(topic, probe_interval)) {
-                let paths = resolve_parquet_paths(state.metadata_store.as_ref(), topic).await;
+                let paths = resolve_parquet_paths(state.metadata_store.as_ref(), state.wal_indexer.as_deref(), topic).await;
 
                 if let Some(sample) = paths.first() {
-                    let source = std::sync::Arc::new(TopicParquetSource {
-                        topic: topic.clone(),
-                        metadata_store: state.metadata_store.clone(),
-                        ownership: query_ownership(state),
-                    });
+                    let source = std::sync::Arc::new(TopicParquetSource::new(state, topic));
 
                     match engine
                         .register_live_parquet_table(
                             &cold_table_name,
                             source,
-                            sample,
+                            &sample.readable,
                             chronik_columnar::DEFAULT_PARQUET_REFRESH_MS,
                             &projected,
                         )
@@ -1273,18 +1293,14 @@ impl SqlHandler {
         }
 
         if has_cold {
-            let paths = resolve_parquet_paths(state.metadata_store.as_ref(), topic).await;
+            let paths = resolve_parquet_paths(state.metadata_store.as_ref(), state.wal_indexer.as_deref(), topic).await;
             if let Some(sample) = paths.first() {
-                let source = std::sync::Arc::new(TopicParquetSource {
-                    topic: topic.to_string(),
-                    metadata_store: state.metadata_store.clone(),
-                    ownership: query_ownership(state),
-                });
+                let source = std::sync::Arc::new(TopicParquetSource::new(state, topic));
                 if let Err(e) = engine
                     .register_live_parquet_table(
                         base_table_name,
                         source,
-                        sample,
+                        &sample.readable,
                         chronik_columnar::DEFAULT_PARQUET_REFRESH_MS,
                         &[],
                     )
@@ -2385,6 +2401,11 @@ mod partition_ownership_tests {
         );
     }
 
+    fn kept_of(paths: Vec<String>, owned: &HashSet<i32>) -> Vec<String> {
+        let paths = paths.into_iter().map(|p| ParquetPath { registered: p.clone(), readable: p }).collect();
+        retain_owned_partitions(paths, owned).into_iter().map(|p| p.readable).collect()
+    }
+
     /// #22: a node must scan only the partitions it leads, or the fan-out counts
     /// every row once per replica.
     #[test]
@@ -2395,7 +2416,7 @@ mod partition_ownership_tests {
             "/d/columnar/t/partition=2/c.parquet".to_string(),
         ];
 
-        let kept = retain_owned_partitions(paths, &owned(&[0, 2]));
+        let kept = kept_of(paths, &owned(&[0, 2]));
         assert_eq!(
             kept,
             vec![
@@ -2410,7 +2431,7 @@ mod partition_ownership_tests {
     #[test]
     fn leading_no_partitions_serves_nothing() {
         let paths = vec!["/d/columnar/t/partition=0/a.parquet".to_string()];
-        assert!(retain_owned_partitions(paths, &owned(&[])).is_empty());
+        assert!(kept_of(paths, &owned(&[])).is_empty());
     }
 
     /// An unparseable path is kept, deliberately.
@@ -2424,7 +2445,7 @@ mod partition_ownership_tests {
             "/d/columnar/t/legacy.parquet".to_string(),
             "/d/columnar/t/partition=5/x.parquet".to_string(),
         ];
-        let kept = retain_owned_partitions(paths, &owned(&[0]));
+        let kept = kept_of(paths, &owned(&[0]));
         assert_eq!(kept, vec!["/d/columnar/t/legacy.parquet".to_string()]);
     }
 }
