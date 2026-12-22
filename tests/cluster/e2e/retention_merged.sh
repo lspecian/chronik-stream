@@ -37,7 +37,7 @@ expect() {
   if [ "$2" = "$3" ]; then echo "  ok   $1: $2"
   else echo "  FAIL $1: got '$2', want '$3'"; fail=1; fi
 }
-raw() { ls "$D"/segments/segments/"$1"/0/*.segment 2>/dev/null | sort; }
+raw() { ls "$D"/segments/segments/"$1"/0/*.segment 2>/dev/null | sort -V; } # by offset: 500-999 before 1000-1499
 archives() { find "$D" -path "*/$1/*" -name 'segment-*.tar' 2>/dev/null | sed 's|.*/segment-||; s|\.tar$||' | sort -n; }
 merged_parquet() { find "$D" -path "*/$1/*" -name '*.merged.parquet' 2>/dev/null | sed 's|.*/||; s|\.merged\.parquet$||' | awk -F- '{ print $1 + 0 "-" $2 + 0 }' | sort -n; }
 earliest() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic "$1" --time -2 2>/dev/null | awk -F: '{ print $3 }'; }
