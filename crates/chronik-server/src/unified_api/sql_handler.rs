@@ -78,9 +78,9 @@ impl SqlRequest {
     /// states its own limit now gets it (up to [`MAX_ROW_LIMIT`]); callers who
     /// need a different cap still pass `limit` explicitly.
     pub fn effective_limit(&self) -> usize {
-        // Clamped either way: the query engine stops at `max_rows` regardless,
-        // so a larger cap here would report `truncated: false` on a result the
-        // engine had already cut short.
+        // Clamped either way: the query engine stops one row past `max_rows`
+        // (so a cut shows as `truncated: true`, #225), and a larger cap here
+        // would report `truncated: false` on a result it had cut short.
         self.limit
             .or_else(|| sql_statement_limit(&self.query))
             .unwrap_or(DEFAULT_ROW_LIMIT)
