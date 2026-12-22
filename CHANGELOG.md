@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`regexp_matches(text, pattern [, flags])` in `/_sql` (#240):** every match, as a list; `regexp_match` gives only the first.
+
 ### Fixed
 - **A restart could archive a WAL segment a second time, and searches then counted records twice or lost some.** A segment kept for a slow follower is read again after a restart. If its first archive had been merged into a larger one by then, it was archived again beside it: searches counted and returned its records twice, and when both archives began at the same offset the small one took the merged one's place in the catalogue, so the merged one's other records were not found. The archive step now skips offsets an archive already holds, as the Parquet step does; fetch and `/_sql` were never affected. Up to v2.23.8. Test: `tests/cluster/e2e/rearchived_segment.sh`.
 - **Concurrent `/_sql` queries could break a topic's table for good: wrong 0 counts and "No field named" (#236, #239).** Queries register the tables they find missing, so several did it at once for a new topic or at its first Parquet write. Each dropped and re-created the topic's view; one failed with "already exists" and bound the topic's name to the raw hot buffer instead, and nothing repaired it. Every query then saw only unflushed records without the topic's fields, except a repeated aggregate, which the result cache answered without the view: the first run of a query was wrong, the second right. Registration is now one at a time, from the topic as it is at that moment; a table is replaced in one step, so no query finds it missing; and a view that cannot be built leaves the old one instead of standing in with part of the data. A query planned just before a topic's view gained its Parquet files is run again. Test: `tests/cluster/e2e/sql_view_race.sh` (on v2.23.8, 5 of 6 topics end broken).
@@ -14,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A topic whose name starts with a digit had no `/_sql` table.** Quote it in queries: `SELECT * FROM "2abc_logs"`.
 - **A columnar topic's column types depended on which partition was written to Parquet first (#237).** The types inferred from the first write stayed for good: a metrics `value` first seen as an object was text, and `SUM(value)` failed; one first seen as an integer cut later fractions off, so `SUM` was silently short; a field that had only been null was text, and `flag = TRUE` failed. A stored type now widens to hold what arrives, whatever the order: a structure gives way to numbers, integers to floats, and a field that is only null has no type (it reads as NULL and compares with anything) until a value gives it one. Text in a number column still reads as NULL, so one odd record does not turn the column into text. Files written under the earlier type answer from the message itself. Two partitions, or nodes, storing their columns at the same time no longer undo each other's, or a topic config change made in between. Test: `tests/cluster/e2e/sql_column_widening.sh`.
 - **A field first seen after a topic's first Parquet write could not be queried until the next one (#237)**, up to a minute later. It can now as soon as it is in the hot buffer, as a new topic's fields could already.
+- **`/_sql` returned list columns as text that is not JSON (#240):** `"[502]"` for `regexp_match`'s list of strings. Lists are JSON arrays now (`["502"]`) and structs JSON objects.
 
 ## [2.23.8] - 2026-12-22
 

@@ -2313,6 +2313,25 @@ pub(super) fn arrow_value_to_json(
         return serde_json::Value::Number(arr.value(row_idx).into());
     }
 
+    // Lists as JSON arrays and structs as objects, their values as above
+    // (#240: they were Arrow's display text, `[502]` for a list of strings).
+    let array_of = |items: ArrayRef| (0..items.len()).map(|i| arrow_value_to_json(&items, i)).collect::<Vec<_>>();
+    let any = column.as_any();
+    let items = any
+        .downcast_ref::<ListArray>()
+        .map(|a| a.value(row_idx))
+        .or_else(|| any.downcast_ref::<LargeListArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<FixedSizeListArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<ListViewArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<LargeListViewArray>().map(|a| a.value(row_idx)));
+    if let Some(items) = items {
+        return serde_json::Value::Array(array_of(items));
+    }
+    if let Some(arr) = any.downcast_ref::<StructArray>() {
+        let fields = arr.column_names().into_iter().zip(arr.columns());
+        return serde_json::Value::Object(fields.map(|(n, c)| (n.to_string(), arrow_value_to_json(c, row_idx))).collect());
+    }
+
     // Fallback: try to use Arrow's display format for the specific row
     use chronik_columnar::datafusion::arrow::util::display::ArrayFormatter;
     if let Ok(formatter) = ArrayFormatter::try_new(column.as_ref(), &Default::default()) {
@@ -2327,6 +2346,38 @@ mod tests {
 
     fn parse_request(json: &str) -> SqlRequest {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// #240: list columns are JSON arrays, whatever they hold.
+    #[tokio::test]
+    async fn lists_and_structs_are_json() {
+        let engine = chronik_columnar::ColumnarQueryEngine::new();
+        for (sql, want) in [
+            (r"regexp_match('code=502','code=(\d+)')", serde_json::json!(["502"])),
+            (r"regexp_match('x','code=(\d+)')", serde_json::json!(null)),
+            ("string_to_array('a,b\"c', ',')", serde_json::json!(["a", "b\"c"])),
+            ("make_array(1, NULL, 3)", serde_json::json!([1, null, 3])),
+            ("make_array(make_array(1.5), make_array(2.0))", serde_json::json!([[1.5], [2.0]])),
+            ("named_struct('a', 1, 'b', make_array('x'))", serde_json::json!({"a": 1, "b": ["x"]})),
+            (r"regexp_matches('a=1, b=22', '(\w)=(\d+)')", serde_json::json!(["a", "1", "b", "22"])),
+            (r"regexp_matches('a=1, b=22', '\d+')", serde_json::json!(["1", "22"])),
+            (r"regexp_matches('Err err', 'ERR', 'gi')", serde_json::json!(["Err", "err"])),
+            (r"regexp_matches('none', '\d+')", serde_json::json!([])),
+            (r"regexp_matches(NULL, '\d+')", serde_json::json!(null)),
+            (r"cardinality(regexp_matches('1 2 3', '\d'))", serde_json::json!(3)),
+            ("NULL", serde_json::json!(null)),
+        ] {
+            let batches = engine.execute_sql(&format!("SELECT {sql} AS v")).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(arrow_value_to_json(batches[0].column(0), 0), want, "{sql}");
+        }
+        assert!(engine.execute_sql("SELECT regexp_matches('a', '(')").await.is_err(), "a bad pattern is an error");
+        // Over a column, a row at a time.
+        let batches = engine
+            .execute_sql(r"SELECT regexp_matches(t, '\d') AS v FROM (VALUES ('1x2'), ('x'), (NULL)) AS s(t)")
+            .await
+            .unwrap();
+        let got: Vec<_> = (0..3).map(|i| arrow_value_to_json(batches[0].column(0), i)).collect();
+        assert_eq!(got, [serde_json::json!(["1", "2"]), serde_json::json!([]), serde_json::json!(null)]);
     }
 
     #[test]

@@ -54,6 +54,7 @@ parking_lot = { workspace = true }
 dashmap = "6.0"
 num_cpus = "1.16"
 base64 = "0.22"
+regex = "1.10"
 
 # Vector search - HNSW algorithm for O(log n) ANN search
 instant-distance = "0.6"

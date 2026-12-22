@@ -548,6 +548,7 @@ DataFusion provides extensive SQL support:
 - Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, etc.
 - String: `CONCAT`, `LENGTH`, `LOWER`, `UPPER`, `TRIM`, etc.
 - JSON: `json_extract_string`, `json_extract_int`, `json_extract_float`, `json_extract`, `json_project_*` (see Projected Columns)
+- Regular expressions: `regexp_matches(text, pattern [, flags])` returns every match as a list (the capture groups of each, or the whole match when the pattern has none; empty when nothing matches). `regexp_match` returns the first. Lists are JSON arrays in the response.
 - Time: `DATE_TRUNC`, `EXTRACT`, `TO_TIMESTAMP`, etc.
 
 See [DataFusion SQL Reference](https://datafusion.apache.org/user-guide/sql/index.html) for full documentation.

@@ -47,11 +47,89 @@ pub fn register_udfs(ctx: &SessionContext) -> Result<()> {
     ctx.register_udf(ScalarUDF::from(DecodeUtf8Udf::new()));
     ctx.register_udf(ScalarUDF::from(DecodeBase64Udf::new()));
     ctx.register_udf(ScalarUDF::from(VectorDistanceUdf::new()));
+    ctx.register_udf(ScalarUDF::from(RegexpMatchesUdf::new()));
     crate::partial_agg::register_partial_aggregates(ctx);
     for udf in json_project_udfs() {
         ctx.register_udf(ScalarUDF::from(udf));
     }
     Ok(())
+}
+
+/// Every match of a pattern, where DataFusion's `regexp_match` gives the
+/// first (#240). `regexp_matches(text, pattern [, flags])` is a list of text:
+/// per match, its capture groups in order (NULL for one that took no part),
+/// or the whole match when the pattern has no group; empty when nothing
+/// matches. Flags as `regexp_match`'s (`i`, `m`, `s`, `x`), and `g`, which
+/// changes nothing here.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RegexpMatchesUdf {
+    signature: Signature,
+}
+
+impl RegexpMatchesUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::one_of(vec![TypeSignature::String(2), TypeSignature::String(3)], Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RegexpMatchesUdf {
+    fn name(&self) -> &str {
+        "regexp_matches"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::new_list(DataType::Utf8, true))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
+        use datafusion::arrow::array::{ListBuilder, StringBuilder};
+        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let columns = args
+            .args
+            .iter()
+            .map(|a| {
+                let array = a.clone().into_array(if scalar { 1 } else { args.number_rows })?;
+                Ok(datafusion::arrow::compute::cast(&array, &DataType::Utf8)?)
+            })
+            .collect::<datafusion::error::Result<Vec<ArrayRef>>>()?;
+        let columns: Vec<&StringArray> = columns.iter().filter_map(|c| c.as_any().downcast_ref()).collect();
+        let (text, pattern, flags) = (columns[0], columns[1], columns.get(2));
+        // The pattern is a constant in most queries: compiled when it changes.
+        let mut compiled: Option<(String, regex::Regex)> = None;
+        let mut out = ListBuilder::new(StringBuilder::new());
+        for i in 0..text.len() {
+            if text.is_null(i) || pattern.is_null(i) || flags.is_some_and(|f| f.is_null(i)) {
+                out.append_null();
+                continue;
+            }
+            let flags = flags.map_or(String::new(), |f| f.value(i).replace('g', ""));
+            let source = if flags.is_empty() { pattern.value(i).to_string() } else { format!("(?{flags}){}", pattern.value(i)) };
+            if compiled.as_ref().is_none_or(|(s, _)| *s != source) {
+                let re = regex::Regex::new(&source)
+                    .map_err(|e| datafusion::error::DataFusionError::Execution(format!("regexp_matches: {e}")))?;
+                compiled = Some((source, re));
+            }
+            let Some((_, re)) = &compiled else { continue };
+            for found in re.captures_iter(text.value(i)) {
+                let first = usize::from(re.captures_len() > 1);
+                for group in found.iter().skip(first) {
+                    out.values().append_option(group.map(|m| m.as_str()));
+                }
+            }
+            out.append(true);
+        }
+        let array: ArrayRef = Arc::new(out.finish());
+        if scalar {
+            return Ok(ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&array, 0)?));
+        }
+        Ok(ColumnarValue::Array(array))
+    }
 }
 
 /// Generic JSON extract UDF - returns raw JSON value as string.
