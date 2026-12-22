@@ -71,7 +71,7 @@ impl ServerBackendAdapter {
         // so a binary topic degrades to no preview instead of a failed query.
         let sql = format!(
             "SELECT _partition, _offset, decode_utf8(_value) AS _text \
-             FROM {table} WHERE {predicate}"
+             FROM \"{table}\" WHERE {predicate}"
         );
 
         let batches = match super::sql_handler::execute_with_cold(&self.state, engine, &sql).await {

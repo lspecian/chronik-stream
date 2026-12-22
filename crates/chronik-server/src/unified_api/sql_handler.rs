@@ -433,20 +433,24 @@ pub(super) async fn execute_with_cold(
     engine: &chronik_columnar::ColumnarQueryEngine,
     sql: &str,
 ) -> anyhow::Result<Vec<chronik_columnar::datafusion::arrow::record_batch::RecordBatch>> {
-    let (batches, view) = engine.execute_sql_with_view(sql).await?;
-    let mut missing_cold = false;
-    for topic in view.flushed_topics().await {
-        let cold = format!("{}_cold", SqlHandler::sanitize_table_name(&topic));
-        if !engine.table_exists(&cold).await {
-            missing_cold = true;
+    let mut attempt = 0;
+    loop {
+        let planned_at = std::time::Instant::now();
+        let (batches, view) = engine.execute_sql_with_view(sql).await?;
+        // The view must have included Parquet when this query was planned:
+        // that the cold table exists by now says nothing about it.
+        let missing_cold = view
+            .flushed_topics()
+            .await
+            .iter()
+            .any(|topic| !state.sql_tables.view_had_cold_at(topic, planned_at));
+        if !missing_cold || attempt == 2 {
+            return Ok(batches);
         }
+        attempt += 1;
+        debug!("A query read a topic flushed before its view included Parquet: registering it and running again");
+        SqlHandler::ensure_topics_registered(state, engine).await;
     }
-    if !missing_cold {
-        return Ok(batches);
-    }
-    debug!("A query read a topic flushed before its cold table existed: registering it and running again");
-    SqlHandler::ensure_topics_registered(state, engine).await;
-    engine.execute_sql(sql).await
 }
 
 /// The Parquet segments of `topic` this node answers for, with their time and
@@ -893,6 +897,13 @@ pub struct SqlTableRegistry {
     /// provisional list (inferred from its hot rows) was last computed, and
     /// the list, in the config's `columnar.json_schema` form (#218).
     provisional: dashmap::DashMap<String, (u64, Option<String>)>,
+    /// When each topic's view first included its Parquet files.
+    cold_in_view: dashmap::DashMap<String, std::time::Instant>,
+    /// Held while tables are registered. Queries register what they find
+    /// missing, so several do it at once for a new topic or at its first
+    /// Parquet write; interleaved, one's older reading of the topic replaced
+    /// another's view (#236, #239).
+    registering: tokio::sync::Mutex<()>,
 }
 
 /// What a topic's registered view is built from: enough to build the same view
@@ -921,6 +932,12 @@ impl SqlTableRegistry {
             .iter()
             .find(|e| e.value().base_table.eq_ignore_ascii_case(base_table))
             .map(|e| e.value().clone())
+    }
+
+    /// Whether a query planned at `at` read `topic` through a view that
+    /// included its Parquet files.
+    fn view_had_cold_at(&self, topic: &str, at: std::time::Instant) -> bool {
+        self.cold_in_view.get(topic).is_some_and(|since| *since <= at)
     }
 
     fn now_ms() -> u64 {
@@ -1029,9 +1046,7 @@ impl SqlHandler {
         state: &UnifiedApiState,
         engine: &chronik_columnar::ColumnarQueryEngine,
     ) {
-        // Get list of already registered tables
-        let registered = engine.list_tables().unwrap_or_default();
-        let registered_set: HashSet<_> = registered.into_iter().collect();
+        let registered: HashSet<String> = engine.list_tables().unwrap_or_default().into_iter().collect();
 
         // List all topics from metadata store
         let topics = match state.metadata_store.list_topics().await {
@@ -1044,284 +1059,260 @@ impl SqlHandler {
 
         let probe_interval = cold_probe_interval_ms();
 
-        // For each topic, register hot and cold tables
         for topic_meta in topics {
-            let topic = &topic_meta.name;
-            let base_table_name = Self::sanitize_table_name(topic);
-            let cold_table_name = format!("{}_cold", base_table_name);
-            let hot_table_name = format!("{}_hot", base_table_name);
-
-            // The typed columns this topic projects (issue #73), from its config,
-            // or provisional ones until its first Parquet file stores them.
-            let provisional = provisional_config(state, topic, &topic_meta.config.config, probe_interval).await;
-            let (projected, _) = chronik_columnar::projection::effective_columns(
-                provisional.as_ref().unwrap_or(&topic_meta.config.config),
-            );
-            let projection_fp = chronik_columnar::projection::fingerprint(&projected);
-
-            // ============================================================
-            // Register COLD table (live Parquet listing)
-            // ============================================================
-            let mut has_cold = registered_set.contains(&cold_table_name);
-            // Registered with another projection: register it again, so the new
-            // or changed columns are part of its schema.
-            let reproject = has_cold
-                && state.sql_tables.cold_projection.get(topic).map(|v| *v) != Some(projection_fp);
-            if reproject {
-                has_cold = false;
+            if Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, false).await {
+                continue;
             }
-
-            // Only probe while the topic has no cold table yet: afterwards the
-            // provider keeps itself current and this scan would be wasted work.
-            // At once, not throttled, once the hot buffer has moved past a
-            // flush: it serves those records no more, and until the cold table
-            // exists a query reads them nowhere (#201).
-            let flushed = state.hot_buffer.as_ref().is_some_and(|h| h.flush_generation(topic) > 0);
-            if !has_cold && (reproject || flushed || state.sql_tables.should_probe_cold(topic, probe_interval)) {
-                let paths = resolve_parquet_paths(state.metadata_store.as_ref(), state.wal_indexer.as_deref(), topic).await;
-
-                if let Some(sample) = paths.first() {
-                    let source = std::sync::Arc::new(TopicParquetSource::new(state, topic));
-
-                    match engine
-                        .register_live_parquet_table(
-                            &cold_table_name,
-                            source,
-                            &sample.readable,
-                            chronik_columnar::DEFAULT_PARQUET_REFRESH_MS,
-                            &projected,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            state.sql_tables.cold_projection.insert(topic.clone(), projection_fp);
-                            info!(
-                                topic = %topic,
-                                table_name = %cold_table_name,
-                                num_files = paths.len(),
-                                "Registered cold (Parquet) table"
-                            );
-                            has_cold = true;
-                        }
-                        Err(e) => {
-                            warn!("Failed to register cold table '{}': {}", cold_table_name, e)
-                        }
-                    }
+            // Something is missing: register it alone, from the topic and the
+            // tables as they are now (another query may have just done it).
+            let _registering = state.sql_tables.registering.lock().await;
+            let topic_meta = match state.metadata_store.get_topic(&topic_meta.name).await {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!("Failed to read topic '{}' for SQL registration: {}", topic_meta.name, e);
+                    continue;
                 }
-            }
-
-            // A failed re-registration leaves the previous cold table in place
-            // (the old provider is only replaced once the new one is built): keep
-            // serving it rather than dropping cold data from the view.
-            if reproject && !has_cold {
-                has_cold = true;
-            }
-
-            // ============================================================
-            // Register HOT table (live view of the WAL hot buffer)
-            // ============================================================
-            let mut has_hot = registered_set.contains(&hot_table_name);
-
-            if !has_hot {
-                if let Some(hot_buffer) = &state.hot_buffer {
-                    if hot_buffer.is_enabled() {
-                        // The hot table needs the same ownership rule as the cold
-                        // one. Without it, every replica would serve every
-                        // partition's un-flushed records and the fan-out would
-                        // count them once per replica.
-                        let provider = std::sync::Arc::new(match query_ownership(state) {
-                            Some(ownership) => {
-                                chronik_columnar::LiveHotTableProvider::with_ownership(
-                                    hot_buffer.clone(),
-                                    topic.clone(),
-                                    ownership,
-                                )
-                            }
-                            None => chronik_columnar::LiveHotTableProvider::new(
-                                hot_buffer.clone(),
-                                topic.clone(),
-                            ),
-                        });
-                        match engine.register_table_provider(&hot_table_name, provider) {
-                            Ok(()) => {
-                                info!(
-                                    topic = %topic,
-                                    table_name = %hot_table_name,
-                                    "Registered hot (WAL) table"
-                                );
-                                has_hot = true;
-                            }
-                            Err(e) => {
-                                debug!("Failed to register hot table '{}': {}", hot_table_name, e)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ============================================================
-            // Create unified VIEW (hot UNION ALL cold)
-            // ============================================================
-            // Restore the "hot serves only what cold does not" invariant before
-            // anything reads the view: seed the hot buffer's flushed offset from
-            // cold. After this, hot/cold no longer overlap, so the post-restart
-            // double-count is gone at the source rather than papered over by the
-            // dedup below.
-            if has_hot && has_cold {
-                seed_hot_flushed_from_cold(state, topic).await;
-            }
-
-            // A topic still needs a de-duplicating view when the same
-            // (_partition, _offset) can appear more than once. With the seed
-            // above, that is now only genuinely overlapping cold Parquet segments
-            // — e.g. legacy data written before the indexer became idempotent —
-            // and the transient window before the seed takes effect. A clean
-            // topic keeps the cheap plain-UNION view.
-            let cold_dedup = has_cold
-                && (cold_segments_overlap(state.metadata_store.as_ref(), topic).await
-                    || (has_hot && hot_cold_overlap(state, topic).await));
-
-            // The message columns, named one by one by the view: the projected
-            // columns from the topic's config, plus any column a cold segment
-            // carries that the config no longer names (segments written under an
-            // earlier projection). Without this they would be written to Parquet
-            // and dropped by the one table callers actually query.
-            let cold_schema = if has_cold {
-                match engine.get_table_schema(&cold_table_name).await {
-                    Ok(schema) => Some(schema),
-                    Err(e) => {
-                        debug!(
-                            topic = %topic,
-                            error = %e,
-                            "Could not read cold schema; unified view will carry the projected columns only"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
             };
-            let view_cols = view_columns(&projected, cold_schema.as_deref());
-            let composition = ViewComposition {
-                has_hot,
-                has_cold,
-                cold_dedup,
-                json_cols: view_columns_fingerprint(&view_cols),
-            };
-            let current = state.sql_tables.topics.get(topic).map(|c| *c);
-            let view_exists =
-                registered_set.contains(&base_table_name) && current == Some(composition);
-
-            if !view_exists && (has_hot || has_cold) {
-                let view_sql = unified_view_sql(&view_cols, has_hot, has_cold, cold_dedup, &hot_table_name, &cold_table_name);
-
-                if let Err(e) = engine.register_view(&base_table_name, &view_sql).await {
-                    warn!(
-                        "Failed to register unified view '{}': {} (falling back to a single source)",
-                        base_table_name, e
-                    );
-                    // Backward compatibility: the base name must still resolve
-                    // to something queryable. Bind it to whichever single
-                    // source exists (hot wins — it is always registrable).
-                    Self::register_single_source_fallback(
-                        state,
-                        engine,
-                        topic,
-                        &base_table_name,
-                        &cold_table_name,
-                        has_hot,
-                        has_cold,
-                    )
-                    .await;
-                } else {
-                    state.sql_tables.topics.insert(topic.clone(), composition);
-                    state.sql_tables.shapes.insert(
-                        topic.clone(),
-                        std::sync::Arc::new(TopicSqlShape {
-                            topic: topic.clone(),
-                            base_table: base_table_name.clone(),
-                            has_hot,
-                            has_cold,
-                            cold_dedup,
-                            view_cols: view_cols.clone(),
-                            projected: projected.clone(),
-                            cold_schema: cold_schema.clone(),
-                        }),
-                    );
-                    info!(
-                        topic = %topic,
-                        view_name = %base_table_name,
-                        has_hot = has_hot,
-                        has_cold = has_cold,
-                        cold_dedup = cold_dedup,
-                        "Registered unified hot/cold view"
-                    );
-                }
-            }
+            let registered = engine.list_tables().unwrap_or_default().into_iter().collect();
+            Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, true).await;
         }
     }
 
-    /// Bind `base_table_name` directly to a single live source.
-    ///
-    /// Only reached when the hot ∪ cold view cannot be created (e.g. the two
-    /// schemas refuse to unify). Registering a second live provider under the
-    /// base name keeps `SELECT ... FROM {topic}` working — and keeps it live —
-    /// at the cost of covering one tier instead of both.
-    async fn register_single_source_fallback(
+    /// Register what `topic_meta`'s SQL tables lack, given the tables already
+    /// `registered`. Changes the catalog only with `write`, whose caller holds
+    /// [`SqlTableRegistry::registering`]; without it, returns `false` as soon
+    /// as it finds something to change.
+    async fn register_topic(
         state: &UnifiedApiState,
         engine: &chronik_columnar::ColumnarQueryEngine,
-        topic: &str,
-        base_table_name: &str,
-        cold_table_name: &str,
-        has_hot: bool,
-        has_cold: bool,
-    ) {
-        if has_hot {
-            if let Some(hot_buffer) = &state.hot_buffer {
-                let provider = std::sync::Arc::new(chronik_columnar::LiveHotTableProvider::new(
-                    hot_buffer.clone(),
-                    topic.to_string(),
-                ));
-                if let Err(e) = engine.register_table_provider(base_table_name, provider) {
-                    warn!(
-                        "Fallback registration of '{}' failed: {}",
-                        base_table_name, e
-                    );
-                }
-            }
-            return;
+        topic_meta: &chronik_common::metadata::traits::TopicMetadata,
+        registered: &HashSet<String>,
+        probe_interval: u64,
+        write: bool,
+    ) -> bool {
+        let topic = &topic_meta.name;
+        let base_table_name = Self::sanitize_table_name(topic);
+        let cold_table_name = format!("{}_cold", base_table_name);
+        let hot_table_name = format!("{}_hot", base_table_name);
+
+        // The typed columns this topic projects (issue #73), from its config,
+        // or provisional ones until its first Parquet file stores them.
+        let provisional = provisional_config(state, topic, &topic_meta.config.config, probe_interval).await;
+        let (projected, _) = chronik_columnar::projection::effective_columns(
+            provisional.as_ref().unwrap_or(&topic_meta.config.config),
+        );
+        let projection_fp = chronik_columnar::projection::fingerprint(&projected);
+
+        // ============================================================
+        // Register COLD table (live Parquet listing)
+        // ============================================================
+        let mut has_cold = registered.contains(&cold_table_name);
+        // Registered with another projection: register it again, so the new
+        // or changed columns are part of its schema.
+        let reproject = has_cold
+            && state.sql_tables.cold_projection.get(topic).map(|v| *v) != Some(projection_fp);
+        if reproject {
+            has_cold = false;
         }
 
-        if has_cold {
+        // Only probe while the topic has no cold table yet: afterwards the
+        // provider keeps itself current and this scan would be wasted work.
+        // At once, not throttled, once the hot buffer has moved past a
+        // flush: it serves those records no more, and until the cold table
+        // exists a query reads them nowhere (#201).
+        let flushed = state.hot_buffer.as_ref().is_some_and(|h| h.flush_generation(topic) > 0);
+        if !has_cold && (write || reproject || flushed || state.sql_tables.should_probe_cold(topic, probe_interval)) {
             let paths = resolve_parquet_paths(state.metadata_store.as_ref(), state.wal_indexer.as_deref(), topic).await;
+
             if let Some(sample) = paths.first() {
+                if !write {
+                    return false;
+                }
                 let source = std::sync::Arc::new(TopicParquetSource::new(state, topic));
-                if let Err(e) = engine
+
+                match engine
                     .register_live_parquet_table(
-                        base_table_name,
+                        &cold_table_name,
                         source,
                         &sample.readable,
                         chronik_columnar::DEFAULT_PARQUET_REFRESH_MS,
-                        &[],
+                        &projected,
                     )
                     .await
                 {
-                    warn!(
-                        "Fallback registration of '{}' from '{}' failed: {}",
-                        base_table_name, cold_table_name, e
-                    );
+                    Ok(()) => {
+                        state.sql_tables.cold_projection.insert(topic.clone(), projection_fp);
+                        info!(
+                            topic = %topic,
+                            table_name = %cold_table_name,
+                            num_files = paths.len(),
+                            "Registered cold (Parquet) table"
+                        );
+                        has_cold = true;
+                    }
+                    Err(e) => {
+                        warn!("Failed to register cold table '{}': {}", cold_table_name, e)
+                    }
                 }
             }
         }
+
+        // A failed re-registration leaves the previous cold table in place
+        // (the old provider is only replaced once the new one is built): keep
+        // serving it rather than dropping cold data from the view.
+        if reproject && !has_cold {
+            has_cold = true;
+        }
+
+        // ============================================================
+        // Register HOT table (live view of the WAL hot buffer)
+        // ============================================================
+        let mut has_hot = registered.contains(&hot_table_name);
+
+        if !has_hot {
+            if let Some(hot_buffer) = &state.hot_buffer {
+                if hot_buffer.is_enabled() {
+                    if !write {
+                        return false;
+                    }
+                    // The hot table needs the same ownership rule as the cold
+                    // one. Without it, every replica would serve every
+                    // partition's un-flushed records and the fan-out would
+                    // count them once per replica.
+                    let provider = std::sync::Arc::new(match query_ownership(state) {
+                        Some(ownership) => {
+                            chronik_columnar::LiveHotTableProvider::with_ownership(
+                                hot_buffer.clone(),
+                                topic.clone(),
+                                ownership,
+                            )
+                        }
+                        None => chronik_columnar::LiveHotTableProvider::new(
+                            hot_buffer.clone(),
+                            topic.clone(),
+                        ),
+                    });
+                    match engine.register_table_provider(&hot_table_name, provider) {
+                        Ok(()) => {
+                            info!(
+                                topic = %topic,
+                                table_name = %hot_table_name,
+                                "Registered hot (WAL) table"
+                            );
+                            has_hot = true;
+                        }
+                        Err(e) => {
+                            debug!("Failed to register hot table '{}': {}", hot_table_name, e)
+                        }
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // Create unified VIEW (hot UNION ALL cold)
+        // ============================================================
+        // Restore the "hot serves only what cold does not" invariant before
+        // anything reads the view: seed the hot buffer's flushed offset from
+        // cold. After this, hot/cold no longer overlap, so the post-restart
+        // double-count is gone at the source rather than papered over by the
+        // dedup below.
+        if has_hot && has_cold {
+            seed_hot_flushed_from_cold(state, topic).await;
+        }
+
+        // A topic still needs a de-duplicating view when the same
+        // (_partition, _offset) can appear more than once. With the seed
+        // above, that is now only genuinely overlapping cold Parquet segments
+        // — e.g. legacy data written before the indexer became idempotent —
+        // and the transient window before the seed takes effect. A clean
+        // topic keeps the cheap plain-UNION view.
+        let cold_dedup = has_cold
+            && (cold_segments_overlap(state.metadata_store.as_ref(), topic).await
+                || (has_hot && hot_cold_overlap(state, topic).await));
+
+        // The message columns, named one by one by the view: the projected
+        // columns from the topic's config, plus any column a cold segment
+        // carries that the config no longer names (segments written under an
+        // earlier projection). Without this they would be written to Parquet
+        // and dropped by the one table callers actually query.
+        let cold_schema = if has_cold {
+            match engine.get_table_schema(&cold_table_name).await {
+                Ok(schema) => Some(schema),
+                Err(e) => {
+                    debug!(
+                        topic = %topic,
+                        error = %e,
+                        "Could not read cold schema; unified view will carry the projected columns only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let view_cols = view_columns(&projected, cold_schema.as_deref());
+        let composition = ViewComposition {
+            has_hot,
+            has_cold,
+            cold_dedup,
+            json_cols: view_columns_fingerprint(&view_cols),
+        };
+        let current = state.sql_tables.topics.get(topic).map(|c| *c);
+        let view_exists =
+            registered.contains(&base_table_name) && current == Some(composition);
+
+        if !view_exists && (has_hot || has_cold) {
+            if !write {
+                return false;
+            }
+            let view_sql = unified_view_sql(&view_cols, has_hot, has_cold, cold_dedup, &hot_table_name, &cold_table_name);
+
+            if let Err(e) = engine.register_view(&base_table_name, &view_sql).await {
+                // The previous view, if any, stays; the next query tries
+                // again. Nothing stands in for it: the hot rows alone under
+                // the topic's name answered with wrong counts (#236).
+                warn!("Failed to register unified view '{}': {}", base_table_name, e);
+            } else {
+                if has_cold {
+                    state.sql_tables.cold_in_view.entry(topic.clone()).or_insert_with(std::time::Instant::now);
+                }
+                state.sql_tables.topics.insert(topic.clone(), composition);
+                state.sql_tables.shapes.insert(
+                    topic.clone(),
+                    std::sync::Arc::new(TopicSqlShape {
+                        topic: topic.clone(),
+                        base_table: base_table_name.clone(),
+                        has_hot,
+                        has_cold,
+                        cold_dedup,
+                        view_cols: view_cols.clone(),
+                        projected: projected.clone(),
+                        cold_schema: cold_schema.clone(),
+                    }),
+                );
+                info!(
+                    topic = %topic,
+                    view_name = %base_table_name,
+                    has_hot = has_hot,
+                    has_cold = has_cold,
+                    cold_dedup = cold_dedup,
+                    "Registered unified hot/cold view"
+                );
+            }
+        }
+        true
     }
 
-    /// Sanitize topic name to be a valid SQL table name
+    /// The SQL table name of a topic: characters SQL does not take in a bare
+    /// name become `_`, and letters are lowercase, as SQL reads bare names.
     pub fn sanitize_table_name(topic: &str) -> String {
         topic
             .chars()
             .map(|c| {
                 if c.is_alphanumeric() || c == '_' {
-                    c
+                    c.to_ascii_lowercase()
                 } else {
                     '_'
                 }
@@ -2986,6 +2977,8 @@ pub(super) fn unified_view_sql(
     hot_table_name: &str,
     cold_table_name: &str,
 ) -> String {
+        // Quoted: a topic's name may start with a digit.
+        let (hot_table_name, cold_table_name) = (&format!("\"{hot_table_name}\""), &format!("\"{cold_table_name}\""));
         // v2.2.23: Use explicit columns for UNION to handle schema differences
         // Hot buffer (MemTable) and cold (Parquet) may have different schemas:
         // - Hot: Utf8, Binary types without _headers

@@ -14,6 +14,12 @@ use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTable
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::catalog::{SchemaProvider, TableProvider};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::TableReference;
+use datafusion::datasource::ViewTable;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
+use datafusion::optimizer::analyzer::Analyzer;
 use datafusion::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
@@ -42,6 +48,48 @@ impl Default for QueryEngineConfig {
             target_partitions: num_cpus::get(),
         }
     }
+}
+
+/// The tables by name, where registering a name again replaces its table in
+/// one step. DataFusion's own refuses a name in use, and dropping it first
+/// left queries in between without the table, and two writers of one name
+/// failing each other (#239).
+#[derive(Debug, Default)]
+struct ReplacingSchema {
+    tables: dashmap::DashMap<String, Arc<dyn TableProvider>>,
+}
+
+#[async_trait::async_trait]
+impl SchemaProvider for ReplacingSchema {
+    fn table_names(&self) -> Vec<String> {
+        self.tables.iter().map(|t| t.key().clone()).collect()
+    }
+
+    async fn table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        Ok(self.tables.get(name).map(|t| t.value().clone()))
+    }
+
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        Ok(self.tables.insert(name, table))
+    }
+
+    fn deregister_table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        Ok(self.tables.remove(name).map(|(_, t)| t))
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.tables.contains_key(name)
+    }
+}
+
+/// `name` as SQL reads it bare: lowercase, and one name, never parsed (a name
+/// that starts with a digit does not parse as one).
+fn table_ref(name: &str) -> TableReference {
+    TableReference::bare(name.to_ascii_lowercase())
 }
 
 /// SQL query engine for columnar data.
@@ -74,6 +122,11 @@ impl ColumnarQueryEngine {
             .with_collect_statistics(false);
 
         let ctx = SessionContext::new_with_config(session_config);
+        if let Some(catalog) = ctx.catalog("datafusion") {
+            if let Err(e) = catalog.register_schema("public", Arc::new(ReplacingSchema::default())) {
+                tracing::error!("Failed to install the SQL schema: {}", e);
+            }
+        }
 
         // Register custom UDFs (json_extract_int, decode_utf8, etc.)
         if let Err(e) = crate::udfs::register_udfs(&ctx) {
@@ -254,12 +307,8 @@ impl ColumnarQueryEngine {
     ) -> Result<()> {
         debug!("Registering table provider '{}' for hot buffer", table_name);
 
-        // Registering over an existing name is an error in DataFusion's memory
-        // schema provider, so drop the old entry first.
-        let _ = self.ctx.deregister_table(table_name);
-
         self.ctx
-            .register_table(table_name, provider)
+            .register_table(table_ref(table_name), provider)
             .map_err(|e| anyhow!("Failed to register table provider '{}': {}", table_name, e))?;
 
         debug!("Successfully registered table provider '{}'", table_name);
@@ -315,7 +364,7 @@ impl ColumnarQueryEngine {
 
     /// Check if a table is registered (v2.2.23)
     pub async fn table_exists(&self, table_name: &str) -> bool {
-        self.ctx.table_provider(table_name).await.is_ok()
+        self.ctx.table_provider(table_ref(table_name)).await.is_ok()
     }
 
     /// Register a SQL view for unified hot/cold queries (v2.2.23)
@@ -339,17 +388,21 @@ impl ColumnarQueryEngine {
         debug!("Registering view '{}' with SQL: {}", view_name, sql);
 
         // A view captures the table providers resolved at CREATE time, so
-        // replacing a view is the only way to change its composition (e.g. when
-        // a topic's cold Parquet table appears after the hot-only view was
-        // created). Drop any existing entry first — CREATE VIEW alone errors.
-        let _ = self.ctx.deregister_table(view_name);
-
-        // Use CREATE VIEW SQL statement
-        let create_view_sql = format!("CREATE VIEW {} AS {}", view_name, sql);
-        self.ctx
-            .sql(&create_view_sql)
+        // replacing it is the only way to change its composition (e.g. when a
+        // topic's cold Parquet table appears after the hot-only view was
+        // created). Planned first, then put in place in one step: a query sees
+        // the old view or the new one, and a failure leaves the old one.
+        let plan = self
+            .ctx
+            .sql(sql)
             .await
-            .map_err(|e| anyhow!("Failed to create view '{}': {}", view_name, e))?;
+            .map_err(|e| anyhow!("Failed to plan view '{}': {}", view_name, e))?
+            .into_unoptimized_plan();
+        // As CREATE VIEW does.
+        let plan = Analyzer::with_rules(vec![Arc::new(TypeCoercion::new())])
+            .execute_and_check(plan, &ConfigOptions::default(), |_, _| {})
+            .map_err(|e| anyhow!("Failed to plan view '{}': {}", view_name, e))?;
+        self.register_table_provider(view_name, Arc::new(ViewTable::new(plan, Some(sql.to_string()))))?;
 
         debug!("Successfully registered view '{}'", view_name);
         Ok(())
@@ -615,7 +668,7 @@ impl ColumnarQueryEngine {
     ) -> Result<Arc<datafusion::arrow::datatypes::Schema>> {
         let table_ref = self
             .ctx
-            .table(table)
+            .table(table_ref(table))
             .await
             .map_err(|e| anyhow!("Table not found: {}", e))?;
 

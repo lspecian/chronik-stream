@@ -43,7 +43,7 @@ impl TableTopicMap {
         for topic in topics {
             let topic = topic.as_ref();
             by_table
-                .entry(sanitize_table_name(topic))
+                .entry(super::sql_handler::SqlHandler::sanitize_table_name(topic))
                 .or_default()
                 .push(topic.to_string());
         }
@@ -59,10 +59,11 @@ impl TableTopicMap {
     /// so there is nothing to authorize; the query fails on its own if the table
     /// does not exist.
     pub fn topics_for(&self, table: &str) -> &[String] {
+        let table = &table.to_ascii_lowercase();
         let base = table
             .strip_suffix("_hot")
             .or_else(|| table.strip_suffix("_cold"))
-            .unwrap_or(table);
+            .unwrap_or(table.as_str());
 
         // Check the unstripped name first: a topic could legitimately be called
         // "orders_cold", and it must not be mistaken for the cold view of
@@ -73,23 +74,6 @@ impl TableTopicMap {
         self.by_table.get(base).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-}
-
-/// Mirror of the SQL layer's topic→table sanitiser.
-///
-/// Kept in step with `SqlHandler::sanitize_table_name`; a test below pins them
-/// together, because a divergence would silently authorize the wrong topic.
-pub fn sanitize_table_name(topic: &str) -> String {
-    topic
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 /// Resolve the table names a SQL statement reads.
@@ -143,23 +127,16 @@ pub fn required_topics(sql: &str, map: &TableTopicMap) -> Result<Vec<String>, St
 mod tests {
     use super::*;
 
+    /// SQL reads a bare name in lowercase, and the table of a topic is
+    /// registered so: a mixed-case topic must not escape authorization.
     #[test]
-    fn sanitiser_matches_the_sql_layer() {
-        // Pinned against crate::unified_api::sql_handler::SqlHandler::sanitize_table_name.
-        // If that changes and this does not, authorization silently targets the
-        // wrong topic.
-        for topic in [
-            "orders",
-            "mem.raw.orders",
-            "mem-raw-orders",
-            "a.b-c_d",
-            "UPPER.Case",
-        ] {
+    fn a_mixed_case_topic_is_authorized_under_every_spelling() {
+        let map = TableTopicMap::from_topics(["UPPER.Case"]);
+        for table in ["upper_case", "UPPER_Case", "\"upper_case\"", "\"UPPER_Case\"", "upper_case_hot"] {
             assert_eq!(
-                sanitize_table_name(topic),
-                crate::unified_api::sql_handler::SqlHandler::sanitize_table_name(topic),
-                "sanitiser diverged for {}",
-                topic
+                required_topics(&format!("SELECT * FROM {table}"), &map).unwrap(),
+                vec!["UPPER.Case"],
+                "{table}"
             );
         }
     }
