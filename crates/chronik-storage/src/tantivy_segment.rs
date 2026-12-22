@@ -56,7 +56,14 @@ impl SchemaFields {
         let mut schema_builder = Schema::builder();
 
         let offset = schema_builder.add_i64_field("_offset", INDEXED | STORED | FAST);
-        let timestamp = schema_builder.add_date_field("_ts", INDEXED | STORED | FAST);
+        // In milliseconds, as records carry it: Tantivy's default is the
+        // second, and a range then took or left whole seconds, so its counts
+        // differed from /_sql's (#230).
+        let timestamp = schema_builder.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | STORED | FAST)
+                .set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let key = schema_builder.add_bytes_field("_key", STORED);
         let value = schema_builder.add_bytes_field("_value", STORED);
         let headers_json = schema_builder.add_text_field("_headers", TEXT | STORED);
