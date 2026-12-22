@@ -36,7 +36,7 @@ pub const CATALOG_FORMAT_VERSION: u8 = 2;
 
 /// Encoding version of snapshots; it moves whenever the state's fields do.
 /// Only this version is read.
-pub const CATALOG_SNAPSHOT_VERSION: u8 = 4;
+pub const CATALOG_SNAPSHOT_VERSION: u8 = 5;
 
 /// A committed consumer-group offset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +81,45 @@ pub struct AssignmentChange {
     /// decision made from an older view of the catalog is refused instead of
     /// undoing whatever changed since.
     pub expected_epoch: Option<i32>,
+}
+
+/// One partition of a [`CatalogCommand::Reassign`]: move it to `target`
+/// (preferred leader first), or with `None` cancel the move in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReassignItem {
+    pub topic: String,
+    pub partition: u32,
+    pub target: Option<Vec<u64>>,
+}
+
+/// A partition being moved, as Kafka's reassignments (KIP-455): while it
+/// lasts the partition is replicated by `target` and the `original` replicas
+/// that are leaving, so the new ones copy the log from the leader; it ends
+/// in the state machine as soon as every target replica is in the ISR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reassignment {
+    pub target: Vec<u64>,
+    /// The replicas before the move, for a cancel to return to.
+    pub original: Vec<u64>,
+}
+
+impl Reassignment {
+    /// Replicas joining: in the target, not in the original.
+    pub fn adding(&self) -> Vec<u64> {
+        self.target.iter().copied().filter(|r| !self.original.contains(r)).collect()
+    }
+
+    /// Replicas leaving: in the original, not in the target.
+    pub fn removing(&self) -> Vec<u64> {
+        self.original.iter().copied().filter(|r| !self.target.contains(r)).collect()
+    }
+
+    /// Replica list while the move lasts: the target, then those leaving.
+    fn replicas(&self) -> Vec<u64> {
+        let mut all = self.target.clone();
+        all.extend(self.removing());
+        all
+    }
 }
 
 /// An ISR report from a partition leader, fenced by its leader epoch.
@@ -137,6 +176,8 @@ pub enum CatalogCommand {
     Txn { op: TxnOp, now_ms: i64 },
     /// Reserve `count` producer ids for one node to hand out.
     AllocateProducerIds { count: u32 },
+    /// Start, change or cancel partition moves (AlterPartitionReassignments).
+    Reassign { items: Vec<ReassignItem> },
 }
 
 impl CatalogCommand {
@@ -175,6 +216,8 @@ pub enum CatalogError {
     Malformed(String),
     /// A transactional request was refused.
     Txn(TxnError),
+    /// A cancel named a partition that is not being moved.
+    NoReassignmentInProgress,
 }
 
 impl std::fmt::Display for CatalogError {
@@ -192,6 +235,7 @@ impl std::fmt::Display for CatalogError {
             CatalogError::NotFound => write!(f, "not found"),
             CatalogError::Malformed(m) => write!(f, "malformed command: {}", m),
             CatalogError::Txn(e) => write!(f, "transaction: {}", e),
+            CatalogError::NoReassignmentInProgress => write!(f, "no reassignment in progress"),
         }
     }
 }
@@ -258,6 +302,8 @@ pub struct CatalogState {
     transactions: BTreeMap<String, TransactionMetadata>,
     /// Next producer id to hand out (transactional ids and reserved blocks).
     next_producer_id: i64,
+    /// Partition moves in progress (see [`Reassignment`]).
+    reassignments: BTreeMap<(String, u32), Reassignment>,
 }
 
 /// `AclBindingRecord` ordered, for a deterministic set.
@@ -351,6 +397,11 @@ impl CatalogState {
 
     pub fn all_assignments(&self) -> impl Iterator<Item = &PartitionAssignment> {
         self.assignments.values()
+    }
+
+    /// Partition moves in progress, by (topic, partition).
+    pub fn reassignments(&self) -> &BTreeMap<(String, u32), Reassignment> {
+        &self.reassignments
     }
 
     pub fn brokers(&self) -> impl Iterator<Item = &BrokerMetadata> {
@@ -500,6 +551,9 @@ impl CatalogState {
                 let first = self.take_producer_ids(count as i64);
                 CatalogResult::ProducerIds { first }
             }
+            CatalogCommand::Reassign { items } => {
+                CatalogResult::Items(items.into_iter().map(|i| self.reassign(i, &mut changes)).collect())
+            }
             CatalogCommand::RemoveNodeAddress { node_id } => {
                 if self.node_addresses.remove(&node_id).is_some() {
                     changes.push(CatalogChange::NodeAddressChanged(node_id));
@@ -572,6 +626,7 @@ impl CatalogState {
         };
         for p in 0..topic.config.partition_count {
             self.assignments.remove(&(name.to_string(), p));
+            self.reassignments.remove(&(name.to_string(), p));
         }
         // A deleted topic's committed offsets go with it: a later topic of the
         // same name must not resume from them.
@@ -773,9 +828,111 @@ impl CatalogState {
             isr,
         };
         if current.as_ref() != Some(&next) {
-            self.assignments.insert(key, next);
+            self.assignments.insert(key.clone(), next);
             changes.push(CatalogChange::AssignmentChanged { topic: c.topic, partition: c.partition });
         }
+        if c.replicas.is_some() {
+            // An explicit replica list (remove-node, an admin placement)
+            // replaces whatever move was in progress.
+            self.reassignments.remove(&key);
+        } else {
+            self.finish_reassignment(&key, changes);
+        }
+        Ok(())
+    }
+
+    // ---- reassignments -------------------------------------------------------
+
+    fn reassign(&mut self, item: ReassignItem, changes: &mut Vec<CatalogChange>) -> Result<(), CatalogError> {
+        let Some(topic) = self.topics.get(&item.topic) else {
+            return Err(CatalogError::UnknownTopic);
+        };
+        if item.partition >= topic.config.partition_count {
+            return Err(CatalogError::UnknownPartition);
+        }
+        let key = (item.topic.clone(), item.partition);
+        let Some(cur) = self.assignments.get(&key).cloned() else {
+            return Err(CatalogError::UnknownPartition);
+        };
+        let Some(target) = item.target else {
+            // Cancel: back to the replicas the move started from.
+            let Some(pending) = self.reassignments.get(&key).cloned() else {
+                return Err(CatalogError::NoReassignmentInProgress);
+            };
+            self.move_replicas(&key, &cur, pending.original)?;
+            self.reassignments.remove(&key);
+            changes.push(CatalogChange::AssignmentChanged { topic: item.topic, partition: item.partition });
+            return Ok(());
+        };
+        let brokers: Vec<u64> = self.brokers.keys().map(|&b| b as u64).collect();
+        validate_replicas(&target, &brokers).map_err(CatalogError::InvalidReplicaAssignment)?;
+        // A new target for a partition already moving keeps its original.
+        let original = match self.reassignments.get(&key) {
+            Some(pending) => pending.original.clone(),
+            None => cur.replicas.clone(),
+        };
+        let replicas = if target == original {
+            // Back where it started: nothing is moving any more.
+            self.reassignments.remove(&key);
+            original
+        } else {
+            let moving = Reassignment { target, original };
+            let replicas = moving.replicas();
+            self.reassignments.insert(key.clone(), moving);
+            replicas
+        };
+        if replicas != cur.replicas {
+            self.move_replicas(&key, &cur, replicas)?;
+            changes.push(CatalogChange::AssignmentChanged { topic: item.topic, partition: item.partition });
+        }
+        self.finish_reassignment(&key, changes);
+        Ok(())
+    }
+
+    /// End the partition's move once every target replica is in the ISR:
+    /// the replicas leaving drop out, and leadership moves to a target
+    /// replica if the leader was one of them.
+    fn finish_reassignment(&mut self, key: &(String, u32), changes: &mut Vec<CatalogChange>) {
+        let (Some(pending), Some(cur)) = (self.reassignments.get(key), self.assignments.get(key)) else {
+            return;
+        };
+        if !pending.target.iter().all(|r| cur.isr.contains(r)) {
+            return;
+        }
+        let (target, cur) = (pending.target.clone(), cur.clone());
+        if self.move_replicas(key, &cur, target).is_ok() {
+            self.reassignments.remove(key);
+            changes.push(CatalogChange::AssignmentChanged { topic: key.0.clone(), partition: key.1 });
+        }
+    }
+
+    /// Set a partition's replicas, keeping its leader if it stays and is in
+    /// sync, else the first new replica in the ISR (the epoch moves with it).
+    /// Refused when no new replica is in sync: there would be no one to lead.
+    fn move_replicas(&mut self, key: &(String, u32), cur: &PartitionAssignment, replicas: Vec<u64>) -> Result<(), CatalogError> {
+        let mut isr: Vec<u64> = replicas.iter().copied().filter(|r| cur.isr.contains(r)).collect();
+        isr.dedup();
+        let leader = if isr.contains(&cur.leader_id) {
+            cur.leader_id
+        } else {
+            *isr.first().ok_or_else(|| {
+                CatalogError::InvalidReplicaAssignment("no replica of the new assignment is in sync".into())
+            })?
+        };
+        let epoch = if leader == cur.leader_id { cur.leader_epoch } else { cur.leader_epoch.saturating_add(1) };
+        self.assignments.insert(
+            key.clone(),
+            PartitionAssignment {
+                topic: key.0.clone(),
+                partition: key.1,
+                broker_id: leader as i32,
+                is_leader: true,
+                replicas,
+                leader_id: leader,
+                leader_epoch: epoch,
+                isr,
+            },
+        );
         Ok(())
     }
 
@@ -805,6 +962,7 @@ impl CatalogState {
         if cur.isr != isr {
             cur.isr = isr;
             changes.push(CatalogChange::AssignmentChanged { topic: u.topic, partition: u.partition });
+            self.finish_reassignment(&key, changes);
         }
         Ok(())
     }
@@ -914,6 +1072,139 @@ mod tests {
         CatalogCommand::CommitOffsets { group_id: group.into(), offsets }
     }
 
+
+    fn reassign(topic: &str, partition: u32, target: Option<Vec<u64>>) -> CatalogCommand {
+        CatalogCommand::Reassign { items: vec![ReassignItem { topic: topic.into(), partition, target }] }
+    }
+
+    fn isr(s: &CatalogState, topic: &str, partition: u32, isr: Vec<u64>) -> CatalogCommand {
+        let a = s.assignment(topic, partition).unwrap();
+        CatalogCommand::UpdateIsr {
+            updates: vec![IsrUpdate {
+                topic: topic.into(),
+                partition,
+                leader_id: a.leader_id,
+                leader_epoch: a.leader_epoch,
+                isr,
+            }],
+        }
+    }
+
+    /// Raising RF 1 -> 3 (#221): the new replicas join out of sync, the move
+    /// ends only when both are in the ISR, the leader stays.
+    #[test]
+    fn a_reassignment_adds_replicas_and_ends_when_they_are_in_sync() {
+        let (mut s, mut i) = with_brokers(3);
+        run(&mut s, &mut i, create("t", 1, 1));
+        let leader = s.assignment("t", 0).unwrap().leader_id;
+        let others: Vec<u64> = (1..=3).filter(|&b| b != leader).collect();
+        let target = vec![leader, others[0], others[1]];
+
+        let r = run(&mut s, &mut i, reassign("t", 0, Some(target.clone())));
+        assert_eq!(r, CatalogResult::Items(vec![Ok(())]));
+        let a = s.assignment("t", 0).unwrap().clone();
+        assert_eq!(a.replicas, target);
+        assert_eq!(a.isr, vec![leader], "new replicas are not in sync yet");
+        let pending = s.reassignments().get(&("t".to_string(), 0)).unwrap();
+        assert_eq!(pending.adding(), others);
+        assert!(pending.removing().is_empty());
+
+        { let c = isr(&s, "t", 0, vec![leader, others[0]]); run(&mut s, &mut i, c); }
+        assert!(s.reassignments().contains_key(&("t".to_string(), 0)), "ended before every target replica was in sync");
+        { let c = isr(&s, "t", 0, target.clone()); run(&mut s, &mut i, c); }
+        assert!(s.reassignments().is_empty(), "did not end with every target replica in sync");
+        let a = s.assignment("t", 0).unwrap();
+        assert_eq!((a.replicas.clone(), a.leader_id, a.leader_epoch), (target, leader, 0));
+    }
+
+    /// Moving a partition off its leader: while it lasts both sets replicate
+    /// (target first), then the old ones leave and a target replica leads.
+    #[test]
+    fn a_move_off_the_leader_hands_leadership_to_a_target_replica() {
+        let (mut s, mut i) = with_brokers(4);
+        run(&mut s, &mut i, CatalogCommand::CreateTopic {
+            name: "t".into(), config: config(1, 2), auto_created: false,
+            replicas: Some(vec![vec![1, 2]]), timestamp_ms: 5_000,
+        });
+        run(&mut s, &mut i, reassign("t", 0, Some(vec![3, 4])));
+        let a = s.assignment("t", 0).unwrap().clone();
+        assert_eq!(a.replicas, vec![3, 4, 1, 2]);
+        assert_eq!(a.leader_id, 1, "leadership must not move to a replica that has no data");
+        { let c = isr(&s, "t", 0, vec![1, 2, 3, 4]); run(&mut s, &mut i, c); }
+        let a = s.assignment("t", 0).unwrap();
+        assert_eq!((a.replicas.clone(), a.isr.clone(), a.leader_id, a.leader_epoch), (vec![3, 4], vec![3, 4], 3, 1));
+        assert!(s.reassignments().is_empty());
+    }
+
+    /// Lowering RF needs no copy: it ends at once.
+    #[test]
+    fn dropping_replicas_ends_at_once() {
+        let (mut s, mut i) = with_brokers(3);
+        run(&mut s, &mut i, CatalogCommand::CreateTopic {
+            name: "t".into(), config: config(1, 3), auto_created: false,
+            replicas: Some(vec![vec![1, 2, 3]]), timestamp_ms: 5_000,
+        });
+        run(&mut s, &mut i, reassign("t", 0, Some(vec![2])));
+        let a = s.assignment("t", 0).unwrap();
+        assert_eq!((a.replicas.clone(), a.isr.clone(), a.leader_id, a.leader_epoch), (vec![2], vec![2], 2, 1));
+        assert!(s.reassignments().is_empty());
+    }
+
+    /// Cancel returns to the original replicas; a cancel with nothing
+    /// moving is refused; a new target keeps the original to return to.
+    #[test]
+    fn a_cancel_returns_to_the_original_replicas() {
+        let (mut s, mut i) = with_brokers(4);
+        run(&mut s, &mut i, CatalogCommand::CreateTopic {
+            name: "t".into(), config: config(1, 1), auto_created: false,
+            replicas: Some(vec![vec![1]]), timestamp_ms: 5_000,
+        });
+        let r = run(&mut s, &mut i, reassign("t", 0, None));
+        assert_eq!(r, CatalogResult::Items(vec![Err(CatalogError::NoReassignmentInProgress)]));
+        run(&mut s, &mut i, reassign("t", 0, Some(vec![1, 2])));
+        run(&mut s, &mut i, reassign("t", 0, Some(vec![1, 3, 4])));
+        assert_eq!(s.reassignments().get(&("t".to_string(), 0)).unwrap().original, vec![1]);
+        assert_eq!(s.assignment("t", 0).unwrap().replicas, vec![1, 3, 4]);
+        let r = run(&mut s, &mut i, reassign("t", 0, None));
+        assert_eq!(r, CatalogResult::Items(vec![Ok(())]));
+        let a = s.assignment("t", 0).unwrap();
+        assert_eq!((a.replicas.clone(), a.isr.clone(), a.leader_id), (vec![1], vec![1], 1));
+        assert!(s.reassignments().is_empty());
+    }
+
+    /// Bad targets are refused; an explicit replica list replaces a move;
+    /// deleting the topic drops it; a move survives a snapshot.
+    #[test]
+    fn reassignments_are_validated_replaced_and_snapshotted() {
+        let (mut s, mut i) = with_brokers(3);
+        run(&mut s, &mut i, CatalogCommand::CreateTopic {
+            name: "t".into(), config: config(2, 1), auto_created: false,
+            replicas: Some(vec![vec![1], vec![2]]), timestamp_ms: 5_000,
+        });
+        let r = run(&mut s, &mut i, CatalogCommand::Reassign { items: vec![
+            ReassignItem { topic: "t".into(), partition: 0, target: Some(vec![1, 9]) },
+            ReassignItem { topic: "t".into(), partition: 0, target: Some(vec![1, 1]) },
+            ReassignItem { topic: "t".into(), partition: 5, target: Some(vec![1]) },
+            ReassignItem { topic: "nope".into(), partition: 0, target: Some(vec![1]) },
+        ]});
+        let CatalogResult::Items(items) = r else { panic!() };
+        assert!(matches!(items[0], Err(CatalogError::InvalidReplicaAssignment(_))));
+        assert!(matches!(items[1], Err(CatalogError::InvalidReplicaAssignment(_))));
+        assert_eq!(items[2], Err(CatalogError::UnknownPartition));
+        assert_eq!(items[3], Err(CatalogError::UnknownTopic));
+
+        run(&mut s, &mut i, reassign("t", 0, Some(vec![1, 2, 3])));
+        run(&mut s, &mut i, reassign("t", 1, Some(vec![2, 3])));
+        let copy = CatalogState::from_snapshot(&s.to_snapshot()).unwrap();
+        assert_eq!(copy.reassignments(), s.reassignments());
+
+        run(&mut s, &mut i, CatalogCommand::SetAssignments { changes: vec![AssignmentChange {
+            topic: "t".into(), partition: 0, replicas: Some(vec![1, 3]), leader: None, isr: None, expected_epoch: None,
+        }]});
+        assert!(!s.reassignments().contains_key(&("t".to_string(), 0)), "an explicit placement left the move pending");
+        run(&mut s, &mut i, CatalogCommand::DeleteTopic { name: "t".into() });
+        assert!(s.reassignments().is_empty());
+    }
     /// Offsets are replicated state: unknown partitions refused, a later
     /// commit replaces an earlier one, deleting the topic or the group
     /// removes them.

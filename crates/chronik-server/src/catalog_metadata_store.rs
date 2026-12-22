@@ -17,10 +17,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chronik_common::metadata::catalog::{
     AssignmentChange, CatalogChange, CatalogCommand, CatalogError, CatalogResult, ConfigChange, GroupOffset,
-    IsrUpdate, OffsetCommitEntry,
+    IsrUpdate, OffsetCommitEntry, ReassignItem,
 };
 use chronik_common::metadata::{
-    AclBindingRecord, BrokerMetadata, BrokerStatus, ConsumerGroupMetadata, ConsumerOffset, MetadataError, MetadataStore, ParquetSegmentMetadata, PartitionAssignment, Result, ScramCredentialRecord,
+    AclBindingRecord, BrokerMetadata, BrokerStatus, ConsumerGroupMetadata, ConsumerOffset, MetadataError, MetadataStore, ParquetSegmentMetadata, PartitionAssignment, PartitionReassignmentStatus, Result, ScramCredentialRecord,
     SegmentMetadata, TopicConfig, TopicMetadata, TransactionMetadata, WalMetadataStore,
 };
 use chronik_common::metadata::transaction::{TxnError, TxnOp, TxnOutcome};
@@ -405,6 +405,35 @@ impl MetadataStore for CatalogMetadataStore {
 
     async fn list_scram_credentials(&self) -> Result<Vec<ScramCredentialRecord>> {
         Ok(self.catalog.read().scram_credentials())
+    }
+
+    // ---- partition reassignment ----------------------------------------------
+
+    async fn reassign_partitions(
+        &self,
+        items: Vec<ReassignItem>,
+    ) -> Result<Vec<std::result::Result<(), CatalogError>>> {
+        let n = items.len();
+        match self.catalog.execute(CatalogCommand::Reassign { items }).await? {
+            CatalogResult::Items(outcomes) => Ok(outcomes),
+            CatalogResult::Err(e) => Ok(vec![Err(e); n]),
+            other => Err(MetadataError::StorageError(format!("reassignment: {:?}", other))),
+        }
+    }
+
+    async fn list_partition_reassignments(&self) -> Result<Vec<PartitionReassignmentStatus>> {
+        let state = self.catalog.read();
+        Ok(state
+            .reassignments()
+            .iter()
+            .map(|((topic, partition), r)| PartitionReassignmentStatus {
+                topic: topic.clone(),
+                partition: *partition,
+                replicas: state.assignment(topic, *partition).map(|a| a.replicas.clone()).unwrap_or_default(),
+                adding: r.adding(),
+                removing: r.removing(),
+            })
+            .collect())
     }
 
     // ---- local state ---------------------------------------------------------
