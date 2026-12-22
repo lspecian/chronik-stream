@@ -362,7 +362,9 @@ impl ColumnarQueryEngine {
         SessionContext::new_with_state(state)
     }
 
-    /// Execute a SQL query and return results as RecordBatches.
+    /// Execute a SQL query and return results as RecordBatches: at most
+    /// `max_rows + 1` rows, the one past the cap only so a caller can tell a
+    /// result the cap cut from one that fits it (#225).
     pub async fn execute_sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
         Ok(self.execute_sql_with_view(sql).await?.0)
     }
@@ -382,8 +384,10 @@ impl ColumnarQueryEngine {
             .await
             .map_err(|e| anyhow!("SQL parse error: {}", e))?;
 
-        // Apply row limit
-        let df = df.limit(0, Some(self.config.max_rows))?;
+        // The cap, plus one row: given exactly `max_rows` a caller could not
+        // tell "all of it" from "cut here", and reported a cut result as
+        // complete (#225).
+        let df = df.limit(0, Some(self.config.max_rows.saturating_add(1)))?;
 
         // Execute query
         let batches = df
@@ -908,6 +912,24 @@ mod tests {
 
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 25);
+    }
+
+    /// #225: the engine returns one row past its cap, so a caller can tell a
+    /// cut result (cap + 1 rows) from one that fits (cap rows or fewer).
+    #[tokio::test]
+    async fn a_result_past_the_row_cap_shows_one_row_more() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.parquet");
+        write_test_file(&path, 25);
+        let engine = ColumnarQueryEngine::with_config(QueryEngineConfig { max_rows: 10, ..Default::default() });
+        engine.register_file("messages", &path).await.unwrap();
+        let rows = |sql: &'static str| {
+            let engine = &engine;
+            async move { engine.execute_sql(sql).await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>() }
+        };
+        assert_eq!(rows("SELECT _offset FROM messages").await, 11, "cut: one past the cap");
+        assert_eq!(rows("SELECT _offset FROM messages LIMIT 10").await, 10, "fits the cap exactly");
+        assert_eq!(rows("SELECT _offset FROM messages LIMIT 4").await, 4);
     }
 
     #[tokio::test]

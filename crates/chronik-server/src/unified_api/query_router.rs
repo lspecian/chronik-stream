@@ -880,6 +880,9 @@ pub fn merge_sql_responses(
     // always describes its rows, instead of `columns: []` with populated `rows`.
     let mut columns = local.columns.clone();
     let execution_time_ms = local.execution_time_ms;
+    // A node whose own answer the row cap cut leaves rows out of the union
+    // whatever its size (#225).
+    let cut_on_a_node = local.truncated || peers.iter().any(|p| p.truncated);
     let mut all_rows = local.rows;
 
     for peer_resp in peers {
@@ -894,7 +897,7 @@ pub fn merge_sql_responses(
     // clauses actually get applied (#55).
     finish_rows(&mut columns, &mut all_rows, post);
 
-    let truncated = all_rows.len() > limit;
+    let truncated = cut_on_a_node || all_rows.len() > limit;
     all_rows.truncate(limit);
     let row_count = all_rows.len();
 
@@ -3837,6 +3840,8 @@ pub fn merge_grouped_aggregate(
     // matched no rows describes no columns, so adopt the first peer's schema.
     let mut columns = local.columns.clone();
     let execution_time_ms = local.execution_time_ms;
+    // A node the row cap cut is missing groups, or parts of them (#225).
+    let cut_on_a_node = local.truncated || peers.iter().any(|p| p.truncated);
 
     let mut all_rows = local.rows;
     for peer in peers {
@@ -3908,7 +3913,7 @@ pub fn merge_grouped_aggregate(
     // any one node's partial view of them.
     finish_rows(&mut columns, &mut rows, post);
 
-    let truncated = rows.len() > limit;
+    let truncated = cut_on_a_node || rows.len() > limit;
     rows.truncate(limit);
     let row_count = rows.len();
 
@@ -4389,6 +4394,28 @@ mod tests {
         let merged = merge_sql_responses(local, vec![peer], 2, &MergePlan::default()); // limit=2
         assert_eq!(merged.row_count, 2);
         assert!(merged.truncated);
+    }
+
+    /// #225: a node the row cap cut leaves rows out even when the union fits
+    /// the limit, so the merge stays truncated.
+    #[test]
+    fn a_node_cut_by_the_row_cap_keeps_the_merge_truncated() {
+        let response = |ids: &[i64], truncated: bool| SqlResponse {
+            columns: vec!["id".to_string()],
+            rows: ids.iter().map(|i| HashMap::from([("id".to_string(), serde_json::json!(i))])).collect(),
+            row_count: ids.len(),
+            execution_time_ms: 1,
+            truncated,
+            partial: false,
+            incomplete_nodes: Vec::new(),
+        };
+        let merged = merge_sql_responses(response(&[1, 2], true), vec![response(&[], false)], 2, &MergePlan::default());
+        assert_eq!(merged.row_count, 2);
+        assert!(merged.truncated, "the coordinator's own answer was cut");
+        let merged = merge_sql_responses(response(&[], false), vec![response(&[1], true)], 2, &MergePlan::default());
+        assert!(merged.truncated, "a peer's answer was cut");
+        let merged = merge_sql_responses(response(&[1], false), vec![response(&[2], false)], 2, &MergePlan::default());
+        assert!(!merged.truncated, "nothing cut anywhere");
     }
 
     #[tokio::test]
