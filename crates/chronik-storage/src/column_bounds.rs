@@ -15,22 +15,21 @@
 //! not hold, is bounded by reading it as before.
 //!
 //! Values are as searches compare them: integers and floats as `f64`, dates
-//! in whole seconds (as milliseconds), booleans as 0 and 1. A float column
+//! in milliseconds, booleans as 0 and 1. A float column
 //! holding NaN is left out (NaN sorts above every number, so it has no useful
 //! bound).
 //!
 //! Layout (little endian), followed by Tantivy's file footer:
 //! ```text
-//! "CKB2" | max doc u32 | columns u32 | directory bytes u32
+//! "CKB3" | max doc u32 | columns u32 | directory bytes u32
 //! directory, per column: name length u32 | name | column type code u8
 //!                        | blocks u32 | data offset u64 (from the file's start)
 //! data, per column: per block: lowest f64 | highest f64
 //! ```
 //!
 //! A search needs one column's bounds: it reads the head and the directory,
-//! then that column's data alone. Without the directory (`CKB1`, up to this
-//! version) a column was found by reading the file whole: six columns of
-//! 62M documents, 5.9 MB per archive fetched to use 1 MB of it.
+//! then that column's data alone. A file of another version is not used:
+//! `CKB2` bounded dates by the second, below the newest record of a block.
 
 use chronik_common::Result;
 use tantivy::columnar::{Column, ColumnType, DynamicColumn};
@@ -40,7 +39,7 @@ use tantivy::{DocId, HasLen, SegmentReader};
 pub const EXTENSION: &str = "bounds";
 /// Documents per block.
 pub const BLOCK_SHIFT: u32 = 10;
-const MAGIC: &[u8; 4] = b"CKB2";
+const MAGIC: &[u8; 4] = b"CKB3";
 /// Magic, max doc, columns, directory bytes.
 const HEAD: usize = 16;
 
@@ -111,7 +110,7 @@ pub fn block_extremes(column: &DynamicColumn, max_doc: DocId) -> Option<Vec<(f64
         DynamicColumn::I64(c) => each_value(c, max_doc, |d, v| put(d, v as f64)),
         DynamicColumn::U64(c) => each_value(c, max_doc, |d, v| put(d, v as f64)),
         DynamicColumn::F64(c) => each_value(c, max_doc, &mut put),
-        DynamicColumn::DateTime(c) => each_value(c, max_doc, |d, v| put(d, (v.into_timestamp_secs() * 1000) as f64)),
+        DynamicColumn::DateTime(c) => each_value(c, max_doc, |d, v| put(d, v.into_timestamp_millis() as f64)),
         DynamicColumn::Bool(c) => each_value(c, max_doc, |d, v| put(d, f64::from(u8::from(v)))),
         _ => return None,
     }

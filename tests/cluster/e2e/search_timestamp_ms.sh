@@ -2,7 +2,9 @@
 # #230: a search range on the record timestamp is exact to the millisecond, as
 # /_sql's: the same bounds give the same counts, from the hot index and from
 # archives. Bounds are timestamps of the topic's own records, so they fall
-# inside seconds that hold many.
+# inside seconds that hold many. A sort on it orders by the millisecond too, in
+# both directions, with paging (#238: by the second, so records of one second
+# came back newest first whichever way they were sorted).
 set -u
 BIN=${1:?binary under test}; LABEL=${2:?label}
 K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
@@ -30,6 +32,16 @@ check() { # <phase>
     want=$(awk -v a="$a" -v b="$b" '$1>=a && $1<=b' <<<"$stamps" | wc -l); got=$(search $a $b); s=$(sql $a $b)
     if [ "$got" = "$want" ] && [ "$s" = "$want" ]; then echo "  ok   $1: records $2 to $3: $got"
     else echo "  FAIL $1: records $2 to $3: search $got, /_sql $s, true count $want"; fail=1; fi
+  done
+  # Every record, in pages of 700, by timestamp and offset.
+  for dir in asc desc; do
+    got=$(for from in 0 700 1400; do
+      curl -s $API/$T/_search -H 'Content-Type: application/json' \
+        -d "{\"from\":$from,\"size\":700,\"sort\":[{\"timestamp\":\"$dir\"},{\"offset\":\"$dir\"}]}" | jq -r '.hits.hits[] | "\(.sort[0]) \(._source.offset)"'
+    done)
+    want=$(awk '{print $1, NR-1}' <<<"$stamps" | if [ $dir = asc ]; then sort -n -k1,1 -k2,2; else sort -nr -k1,1 -k2,2; fi)
+    if [ "$got" = "$want" ]; then echo "  ok   $1: sorted by timestamp $dir, all $(wc -l <<<"$got") records"
+    else echo "  FAIL $1: sort by timestamp $dir: $(diff <(echo "$got") <(echo "$want") | grep -c '^<') of $(wc -l <<<"$got") out of place; first $(head -1 <<<"$got"), want $(head -1 <<<"$want")"; fail=1; fi
   done
 }
 [ "$(wc -l <<<"$stamps")" = 2000 ] || { echo "FAIL: read $(wc -l <<<"$stamps") records of 2000"; exit 1; }
