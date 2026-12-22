@@ -96,6 +96,9 @@ pub struct IntegratedKafkaServer {
     /// after the embedder is built from env vars.
     hot_vector_batcher_slot:
         Option<Arc<std::sync::OnceLock<chronik_columnar::hot_vector_batcher::MicroBatcherHandle>>>,
+    /// Disaster-recovery images (remote object stores only): uploaded a last
+    /// time at shutdown.
+    dr_uploader: Option<Arc<crate::metadata_dr::Uploader>>,
 }
 
 impl Clone for IntegratedKafkaServer {
@@ -109,6 +112,7 @@ impl Clone for IntegratedKafkaServer {
             hot_text_index: self.hot_text_index.clone(),
             hot_vector_index: self.hot_vector_index.clone(),
             hot_vector_batcher_slot: self.hot_vector_batcher_slot.clone(),
+            dr_uploader: self.dr_uploader.clone(),
         }
     }
 }
@@ -128,6 +132,7 @@ impl IntegratedKafkaServer {
         hot_vector_batcher_slot: Option<
             Arc<std::sync::OnceLock<chronik_columnar::hot_vector_batcher::MicroBatcherHandle>>,
         >,
+        dr_uploader: Option<Arc<crate::metadata_dr::Uploader>>,
     ) -> Self {
         Self {
             config,
@@ -138,6 +143,7 @@ impl IntegratedKafkaServer {
             hot_text_index,
             hot_vector_index,
             hot_vector_batcher_slot,
+            dr_uploader,
         }
     }
 
@@ -194,6 +200,12 @@ impl IntegratedKafkaServer {
             Err(e) => {
                 error!("WalIndexer run failed: {}", e);
             }
+        }
+
+        // Step 3: the metadata of what was just archived, or a restore would
+        // start from an image older than it.
+        if let Some(uploader) = &self.dr_uploader {
+            uploader.upload_changes().await;
         }
 
         info!("IntegratedKafkaServer shutdown complete");

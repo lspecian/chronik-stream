@@ -64,6 +64,7 @@ pub struct IntegratedKafkaServerBuilder {
     /// images). Equal to `object_store` except for cluster nodes on a remote store,
     /// whose data lives in their own namespace (`object_store_layout`).
     dr_object_store: Option<Arc<dyn chronik_storage::ObjectStoreTrait>>,
+    dr_uploader: Option<Arc<crate::metadata_dr::Uploader>>,
     storage_config: Option<IngestStorageConfig>,
     wal_manager: Option<Arc<WalManager>>,
     produce_handler_base: Option<Arc<ProduceHandler>>,
@@ -117,6 +118,7 @@ impl IntegratedKafkaServerBuilder {
             metadata_store: None,
             object_store: None,
             dr_object_store: None,
+            dr_uploader: None,
             storage_config: None,
             wal_manager: None,
             produce_handler_base: None,
@@ -574,7 +576,7 @@ impl IntegratedKafkaServerBuilder {
         if let (Some(data_dir), Some(metadata), Some(store)) =
             (self.data_dir.as_ref(), self.metadata_store.as_ref(), self.object_store.as_ref())
         {
-            crate::metadata_dr::reconcile_after_restore(data_dir, metadata.as_ref(), store.as_ref())
+            crate::metadata_dr::reconcile_after_restore(data_dir, metadata.as_ref(), store)
                 .await
                 .context("reconciling restored metadata")?;
         }
@@ -1591,10 +1593,10 @@ impl IntegratedKafkaServerBuilder {
             // A relative key: the data directory used to be prefixed, which put
             // this node's local path into every archive key (in a bucket too,
             // and nested under the local segments root).
-            index_base_path: "tantivy_indexes".to_string(),
+            index_base_path: crate::metadata_dr::SEARCH_ARCHIVES.to_string(),
             parallel_indexing: false, // Start with serial processing
             max_concurrent_tasks: 4,
-            segment_index_path: Some(PathBuf::from(format!("{}/segment_index.json", self.config.data_dir))),
+            segment_index_path: Some(PathBuf::from(&self.config.data_dir).join(crate::metadata_dr::SEARCH_CATALOGUE_FILE)),
             segment_index_auto_save: true,
             stale_segment_seal_secs: 30, // v2.2.16: Seal stale segments after 30s idle
             columnar_base_path: format!("{}/columnar", self.config.data_dir), // v2.2.21: Parquet files
@@ -1720,7 +1722,8 @@ impl IntegratedKafkaServerBuilder {
         let interval = std::time::Duration::from_secs(self.config.metadata_upload_interval_secs.max(1));
         let data_dir = self.data_dir.as_ref().context("data_dir not initialized")?;
         let incarnation = crate::metadata_dr::incarnation(data_dir).context("disaster-recovery incarnation")?;
-        crate::metadata_dr::spawn_uploader(object_store, catalog, local, self.config.node_id as u64, incarnation, interval);
+        self.dr_uploader =
+            Some(crate::metadata_dr::spawn_uploader(object_store, catalog, local, self.config.node_id as u64, incarnation, interval));
         info!(
             "Disaster-recovery uploads every {}s to dr/catalog/ and dr/local/ in the object store",
             interval.as_secs()
@@ -2107,6 +2110,7 @@ impl IntegratedKafkaServerBuilder {
         let hot_text_index = self.hot_text_index;
         let hot_vector_index = self.hot_vector_index;
         let hot_vector_batcher_slot = self.hot_vector_batcher_slot;
+        let dr_uploader = self.dr_uploader;
 
         let server = IntegratedKafkaServer::new_from_components(
             self.config,
@@ -2117,6 +2121,7 @@ impl IntegratedKafkaServerBuilder {
             hot_text_index,
             hot_vector_index,
             hot_vector_batcher_slot,
+            dr_uploader,
         );
 
         info!("🎉 IntegratedKafkaServer build complete!");
