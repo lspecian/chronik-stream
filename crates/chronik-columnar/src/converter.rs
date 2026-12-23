@@ -243,12 +243,19 @@ impl RecordBatchConverter {
     /// Build the headers array as a Map type.
     fn build_headers_array(&self, records: &[KafkaRecord]) -> Result<ArrayRef> {
         use arrow_array::builder::{
-            BinaryBuilder, MapBuilder, StringBuilder,
+            BinaryBuilder, MapBuilder, MapFieldNames, StringBuilder,
         };
 
         let key_builder = StringBuilder::new();
         let value_builder = BinaryBuilder::new();
-        let mut map_builder = MapBuilder::new(None, key_builder, value_builder);
+        // The names `kafka_message_schema` gives them; arrow's defaults differ.
+        let names = MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        };
+        let mut map_builder = MapBuilder::new(Some(names), key_builder, value_builder);
+
 
         for record in records {
             if record.headers.is_empty() {

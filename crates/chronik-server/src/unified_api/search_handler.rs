@@ -201,7 +201,7 @@ where
     F: std::future::Future<Output = chronik_search::handlers::SearchResult>,
 {
     let (from, size) = (request.from, request.size);
-    let sort = chronik_search::sort::SortSpec::of(request.sort.as_deref());
+    let sort = chronik_search::sort::SortSpec::of_request(&request);
     let shard = shard_request(&request);
     let peers = state.query_router.all_peers();
     let (local, fan_out) = tokio::join!(local_search_response_of(local), async {

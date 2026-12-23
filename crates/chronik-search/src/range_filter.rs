@@ -11,8 +11,9 @@
 //! - every value of the segment inside the range, in the only column at that
 //!   path, which every document has a value in (one byte read: the column's
 //!   cardinality): the range matches every document;
-//! - every value outside it, and no column of another type at that path (a
-//!   date range also matches dates held as text): it matches none;
+//! - every value outside it, no document with several values there (the bounds
+//!   hold first values), and no column of another type at that path (a date
+//!   range also matches dates held as text): it matches none;
 //! - otherwise, or without bounds (the hot index), the range runs as before.
 
 use std::ops::Bound;
@@ -57,7 +58,7 @@ const EXACT: f64 = (1u64 << 53) as f64;
 /// The clause's bounds as numbers: numbers as given, dates as epoch
 /// milliseconds (as the range itself matches numbers). `None` when a bound is
 /// neither, or not exact as `f64`.
-fn numeric_bounds(clause: &crate::api::RangeClause) -> Option<(Bound<f64>, Bound<f64>)> {
+pub(crate) fn numeric_bounds(clause: &crate::api::RangeClause) -> Option<(Bound<f64>, Bound<f64>)> {
     let value = |v: &serde_json::Value| {
         v.as_f64()
             .or_else(|| v.as_str().and_then(crate::handlers::parse_es_date_millis).map(|ms| ms as f64))
@@ -205,23 +206,29 @@ impl Window {
             return Decision::Run;
         }
         if lo > hi || !self.below_upper(lo) || !self.above_lower(hi) {
-            return Decision::None;
+            // The bounds hold each document's first value: another value of
+            // an array may be inside the range.
+            let arrays = handles.iter().any(|h| cardinality(h) != Some(FULL) && cardinality(h) != Some(OPTIONAL));
+            return if arrays { Decision::Run } else { Decision::None };
         }
         if lo.abs() >= EXACT || hi.abs() >= EXACT {
             return Decision::Run;
         }
-        if handles.len() == 1 && self.above_lower(lo) && self.below_upper(hi) && every_document_has_one(&handles[0]) {
+        if handles.len() == 1 && self.above_lower(lo) && self.below_upper(hi) && cardinality(&handles[0]) == Some(FULL) {
             return Decision::All;
         }
         Decision::Run
     }
 }
 
-/// Whether every document of the segment has a value in the column: its
-/// cardinality, the column's first byte (Tantivy's `Cardinality::Full` is 0),
-/// read alone instead of the column.
-fn every_document_has_one(handle: &tantivy::columnar::DynamicColumnHandle) -> bool {
-    handle.file_slice().read_bytes_slice(0..1).is_ok_and(|b| b.as_slice() == [0])
+/// Tantivy's `Cardinality::Full` (every document has one value) and
+/// `Cardinality::Optional` (at most one) as columns store them.
+const FULL: u8 = 0;
+const OPTIONAL: u8 = 1;
+
+/// The column's cardinality: its first byte, read alone instead of the column.
+fn cardinality(handle: &tantivy::columnar::DynamicColumnHandle) -> Option<u8> {
+    handle.file_slice().read_bytes_slice(0..1).ok().map(|b| b.as_slice()[0])
 }
 
 impl Weight for BoundedWeight {
@@ -268,6 +275,7 @@ mod tests {
             if o % 2 == 0 {
                 v["sometimes"] = serde_json::json!(o);
             }
+            v["codes"] = serde_json::json!([200, if o % 100 == 0 { 503 } else { 204 }]);
             v
         });
         let searcher = readers[0].searcher();
@@ -295,11 +303,15 @@ mod tests {
         let (n, d) = count(&range("sometimes", 0.into(), per.into()));
         assert_eq!(n, (per / 2) as usize);
         assert!(d.iter().all(|x| *x == Decision::Run), "{:?}", d);
+        // The bounds hold each document's first value: an array's other
+        // values may match where no first one does.
+        let (n, _) = count(&range("codes", 500.into(), 599.into()));
+        assert_eq!(n, (per / 100) as usize);
         // Cardinality, as Tantivy reads it.
         for r in searcher.segment_readers() {
             for (path, full) in [("_json.Timestamp", true), ("_json.sometimes", false)] {
                 let h = &r.fast_fields().dynamic_column_handles(path).unwrap()[0];
-                assert_eq!(every_document_has_one(h), full, "{path}");
+                assert_eq!(cardinality(h), Some(if full { FULL } else { OPTIONAL }), "{path}");
                 let opened = match h.open().unwrap() {
                     tantivy::columnar::DynamicColumn::I64(c) => c.get_cardinality(),
                     tantivy::columnar::DynamicColumn::U64(c) => c.get_cardinality(),
