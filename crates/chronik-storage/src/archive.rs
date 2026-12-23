@@ -237,6 +237,20 @@ pub async fn read_raw_segment(store: &dyn ObjectStore, key: &str) -> chronik_com
     }
 }
 
+/// What is wrong with a raw segment's file, judged by its length: `None` when
+/// it is as long as its index says (its chunks are not read). A file that has
+/// gone meanwhile has nothing wrong with it.
+pub async fn raw_segment_fault(store: &dyn ObjectStore, segment: &ArchivedSegment) -> Option<String> {
+    match read_raw_segment(store, &segment.object_key).await {
+        Ok(read) => {
+            let end = read.data_start + read.chunks.iter().map(|c| c.offset + c.len).max().unwrap_or(0);
+            (segment.size_bytes < end).then(|| format!("{} bytes of {end}", segment.size_bytes))
+        }
+        Err(_) if !store.exists(&segment.object_key).await.unwrap_or(true) => None,
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 /// One raw segment in the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedSegment {

@@ -147,6 +147,13 @@ pub fn spawn(indexer: Arc<WalIndexer>) {
     let secs = |name: &str, default: u64| env(name).and_then(|v| v.parse().ok()).unwrap_or(default);
     let grace = Duration::from_secs(secs("CHRONIK_ARCHIVE_MERGE_GRACE_SECS", 60));
     let repair_every = Duration::from_secs(secs("CHRONIK_ARCHIVE_REPAIR_INTERVAL_SECS", 60).max(1));
+    let checked = indexer.clone();
+    let check_after = Duration::from_secs(secs("CHRONIK_FILE_CHECK_DELAY_SECS", 20));
+    tokio::spawn(async move {
+        // Once the catalog has been read back.
+        tokio::time::sleep(check_after).await;
+        crate::file_check::run(checked.metadata_store().as_ref(), checked.object_store().as_ref()).await;
+    });
     let repairer = indexer.clone();
     tokio::spawn(async move {
         loop {

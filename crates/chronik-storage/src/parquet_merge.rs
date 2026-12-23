@@ -280,7 +280,14 @@ async fn merge_run(
         }
     };
     if local {
-        tokio::fs::rename(&tmp, &key).await.map_err(|e| Error::Internal(format!("renaming {key}: {e}")))?;
+        // On disk before its sources go.
+        let to = PathBuf::from(&key);
+        tokio::task::spawn_blocking(move || chronik_common::durable::rename(&tmp, &to))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r)
+            .map_err(|e| Error::Internal(format!("renaming {key}: {e}")))?;
+
     } else {
         store.put_file(&key, &tmp).await.map_err(|e| Error::Internal(format!("upload {key}: {e}")))?;
     }

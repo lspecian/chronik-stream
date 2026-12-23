@@ -1770,7 +1770,7 @@ impl VectorIndexManager {
         let data = bincode::serialize(&snapshot)
             .map_err(|e| anyhow!("Failed to serialize index: {}", e))?;
 
-        fs::write(&path, &data).await?;
+        chronik_common::durable::write_async(&path, data.into()).await?;
         info!(
             topic = topic,
             partition = partition,

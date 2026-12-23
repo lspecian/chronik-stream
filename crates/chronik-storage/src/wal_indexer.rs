@@ -2944,11 +2944,9 @@ impl WalIndexer {
         // Write to local filesystem if needed
         if write_local {
             let path = std::path::Path::new(&local_file_path);
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await
-                    .map_err(|e| Error::Internal(format!("Failed to create Parquet directory: {}", e)))?;
-            }
-            tokio::fs::write(&local_file_path, &parquet_bytes).await
+            // On disk before it is registered and the hot buffer moves past it.
+            chronik_common::durable::write_async(path, parquet_bytes.clone().into())
+                .await
                 .map_err(|e| Error::Internal(format!("Failed to write Parquet file: {}", e)))?;
 
             debug!(
