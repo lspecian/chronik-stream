@@ -185,6 +185,10 @@ pub struct UnifiedMetrics {
     pub sql_result_cache_hits: AtomicU64,      // SQL aggregate partials served from the result cache
     pub sql_result_cache_misses: AtomicU64,    // SQL aggregate partials computed (then cached when admitted)
     pub sql_result_cache_bytes: AtomicU64,     // Memory held by the SQL result cache
+    pub sql_hot_bytes: AtomicU64,              // Memory held by SQL hot rows
+    pub sql_hot_held_back: AtomicU64,          // Refreshes that left the newest records out (hot buffer full)
+    pub sql_hot_waiting: AtomicU64,            // Records the last such refresh left out
+    pub sql_early_parquet_files: AtomicU64,    // Parquet files written early for the hot buffer
     pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
     pub search_result_cache_hits: AtomicU64,    // Per-archive (or archive-set) search counts/aggregations served from the result cache
     pub search_result_cache_misses: AtomicU64,  // ... computed because the cache did not hold them
@@ -391,6 +395,10 @@ impl UnifiedMetrics {
             sql_result_cache_hits: AtomicU64::new(0),
             sql_result_cache_misses: AtomicU64::new(0),
             sql_result_cache_bytes: AtomicU64::new(0),
+            sql_hot_bytes: AtomicU64::new(0),
+            sql_hot_held_back: AtomicU64::new(0),
+            sql_hot_waiting: AtomicU64::new(0),
+            sql_early_parquet_files: AtomicU64::new(0),
             sql_result_cache_entries: AtomicU64::new(0),
             search_result_cache_hits: AtomicU64::new(0),
             search_result_cache_misses: AtomicU64::new(0),
@@ -949,6 +957,14 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_sql_result_cache_misses_total SQL aggregate partials computed because the result cache did not hold them\n");
         output.push_str("# TYPE chronik_sql_result_cache_misses_total counter\n");
         output.push_str(&format!("chronik_sql_result_cache_misses_total {}\n", self.sql_result_cache_misses.load(Ordering::Relaxed)));
+        for (name, kind, help, value) in [
+            ("chronik_sql_hot_bytes", "gauge", "Memory held by records /_sql serves before they are in Parquet", &self.sql_hot_bytes),
+            ("chronik_sql_hot_held_back_total", "counter", "Refreshes that left a partition's newest records out of /_sql because the hot buffer was full", &self.sql_hot_held_back),
+            ("chronik_sql_hot_waiting_records", "gauge", "Records the last such refresh left out", &self.sql_hot_waiting),
+            ("chronik_sql_early_parquet_files_total", "counter", "Parquet files written ahead of the indexer to make room in the hot buffer", &self.sql_early_parquet_files),
+        ] {
+            output.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {}\n", value.load(Ordering::Relaxed)));
+        }
         output.push_str("# HELP chronik_sql_result_cache_bytes Memory held by the SQL result cache\n");
         output.push_str("# TYPE chronik_sql_result_cache_bytes gauge\n");
         output.push_str(&format!("chronik_sql_result_cache_bytes {}\n", self.sql_result_cache_bytes.load(Ordering::Relaxed)));
@@ -1508,6 +1524,17 @@ impl MetricsRecorder {
         let m = global_metrics();
         m.sql_result_cache_hits.fetch_add(hits, Ordering::Relaxed);
         m.sql_result_cache_misses.fetch_add(misses, Ordering::Relaxed);
+    }
+    pub fn set_sql_hot_bytes(bytes: u64) {
+        global_metrics().sql_hot_bytes.store(bytes, Ordering::Relaxed);
+    }
+    pub fn record_sql_hot_held_back(waiting: u64) {
+        let m = global_metrics();
+        m.sql_hot_held_back.fetch_add(1, Ordering::Relaxed);
+        m.sql_hot_waiting.store(waiting, Ordering::Relaxed);
+    }
+    pub fn record_sql_early_parquet_file() {
+        global_metrics().sql_early_parquet_files.fetch_add(1, Ordering::Relaxed);
     }
     pub fn set_sql_result_cache_size(entries: u64, bytes: u64) {
         let m = global_metrics();

@@ -68,7 +68,7 @@ pub use vector_index::{
     ScalarQuantizer,
 };
 pub use vector_cache::QueryEmbeddingCache;
-pub use hot_buffer::{HotDataBuffer, HotBufferConfig, WalBatchDecoder, WalBatchRecord, HotBufferStats, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable, TopicHotSnapshot};
+pub use hot_buffer::{HotDataBuffer, EarlyFlush, HotBufferConfig, WalBatchDecoder, WalRow, LiveHotTableProvider, PartitionOwnership, PartitionedMemTable, TopicHotSnapshot};
 pub use hot_cold_view::HotColdView;
 pub use live_parquet::{
     bounded_read, timestamp_bounds_ms, BoundedRead, LiveParquetTableProvider, LogStartSource, ParquetFile, ParquetPathSource, StaticParquetPaths,

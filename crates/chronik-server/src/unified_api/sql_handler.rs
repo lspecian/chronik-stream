@@ -472,6 +472,14 @@ impl chronik_columnar::LogStartSource for MetadataLogStarts {
     async fn log_start(&self, topic: &str, partition: i32) -> i64 {
         log_start_of(self.0.as_ref(), topic, partition).await
     }
+
+    async fn keeps_parquet(&self, topic: &str) -> bool {
+        matches!(self.0.get_topic(topic).await, Ok(Some(t)) if t.config.is_columnar_enabled())
+    }
+
+    async fn parquet_end(&self, topic: &str, partition: i32) -> Option<i64> {
+        chronik_storage::early_parquet::parquet_end(self.0.as_ref(), topic, partition).await.ok()
+    }
 }
 
 /// `buffer`, serving no record below a partition's log start in `store`.
@@ -818,10 +826,12 @@ async fn cold_segments_overlap(
 /// static topic never re-flushes to correct them). This runs at query time,
 /// after recovery is complete, as the reliable backstop. It only advances a
 /// watermark, so it is safe to run repeatedly and never hides un-flushed rows.
-async fn seed_hot_flushed_from_cold(state: &UnifiedApiState, topic: &str) {
+async fn seed_hot_flushed_from_cold(state: &UnifiedApiState, topic: &str, partitions: u32) {
     let Some(hot) = state.hot_buffer.as_ref() else {
         return;
     };
+    // Before the listing: a truncation after it removes files it names.
+    let epochs: Vec<u64> = (0..partitions as i32).map(|p| hot.truncation_epoch(topic, p)).collect();
     let segments = match state
         .metadata_store
         .list_parquet_segments(topic, None)
@@ -838,8 +848,9 @@ async fn seed_hot_flushed_from_cold(state: &UnifiedApiState, topic: &str) {
         }
     }
     for (partition, max) in cold_max {
-        if hot.get_flushed_offset(topic, partition) < max {
-            hot.set_flushed_offset(topic, partition, max);
+        if hot.flushed_offset(topic, partition).is_none_or(|f| f < max) {
+            let epoch = epochs.get(partition as usize).copied().unwrap_or(0);
+            hot.set_flushed_offset_at(topic, partition, max, epoch);
         }
     }
 }
@@ -1253,7 +1264,7 @@ impl SqlHandler {
         // double-count is gone at the source rather than papered over by the
         // dedup below.
         if has_hot && has_cold {
-            seed_hot_flushed_from_cold(state, topic).await;
+            seed_hot_flushed_from_cold(state, topic, topic_meta.config.partition_count).await;
         }
 
         // A topic still needs a de-duplicating view when the same

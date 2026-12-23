@@ -1126,6 +1126,18 @@ mod log_filter_tests {
     }
 }
 
+/// Memory for `/_sql`'s hot rows: `CHRONIK_HOT_BUFFER_MAX_BYTES`, else a
+/// sixteenth of what the process may use, between 128 and 512 MB. More does
+/// not make it faster: at 1M records a second, 512 MB and 2 GB took the same
+/// produce and query times, and the larger one 1.4 GB more memory.
+fn hot_buffer_max_bytes() -> usize {
+    chronik_common::env::bytes("CHRONIK_HOT_BUFFER_MAX_BYTES")
+        .unwrap_or_else(|| {
+            chronik_storage::build_memory::memory_limit()
+                .map_or(chronik_columnar::hot_buffer::DEFAULT_MAX_BYTES as u64, |m| (m / 16).clamp(128 << 20, 512 << 20))
+        }) as usize
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1404,12 +1416,14 @@ async fn run_cluster_mode(
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100_000),
+            max_bytes: hot_buffer_max_bytes(),
             refresh_interval_ms: std::env::var("CHRONIK_HOT_BUFFER_REFRESH_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1000),
         };
-        info!("Creating hot buffer with max_records={}, refresh_interval={}ms",
+        info!("Creating hot buffer with max_bytes={}, max_records={}, refresh_interval={}ms",
+              hot_buffer_config.max_bytes,
               hot_buffer_config.max_records_per_partition,
               hot_buffer_config.refresh_interval_ms);
         Some(unified_api::sql_handler::with_log_starts(
@@ -1694,12 +1708,14 @@ async fn run_single_node_mode(
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(100_000),
+                max_bytes: hot_buffer_max_bytes(),
                 refresh_interval_ms: std::env::var("CHRONIK_HOT_BUFFER_REFRESH_MS")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1000),
             };
-            info!("Creating hot buffer with max_records={}, refresh_interval={}ms",
+            info!("Creating hot buffer with max_bytes={}, max_records={}, refresh_interval={}ms",
+              hot_buffer_config.max_bytes,
                   hot_buffer_config.max_records_per_partition,
                   hot_buffer_config.refresh_interval_ms);
             Some(unified_api::sql_handler::with_log_starts(

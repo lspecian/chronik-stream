@@ -87,6 +87,18 @@ pub trait ParquetPathSource: Send + Sync + fmt::Debug {
 pub trait LogStartSource: Send + Sync {
     /// The partition's log start (0: nothing deleted).
     async fn log_start(&self, topic: &str, partition: i32) -> i64;
+
+    /// Whether the topic's records are written to Parquet, so that what the
+    /// hot buffer holds of it is only what waits for that.
+    async fn keeps_parquet(&self, _topic: &str) -> bool {
+        false
+    }
+
+    /// The highest offset this node's Parquet holds of the partition (-1:
+    /// none), `None` when unknown. Asked after a truncation removed some.
+    async fn parquet_end(&self, _topic: &str, _partition: i32) -> Option<i64> {
+        None
+    }
 }
 
 /// One Parquet file of a topic and, when known, the `_timestamp` range of its

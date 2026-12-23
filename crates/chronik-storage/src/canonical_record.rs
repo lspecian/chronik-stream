@@ -407,24 +407,77 @@ impl CanonicalRecord {
     /// The SQL hot buffer's decoder of WAL payloads (see
     /// [`chronik_columnar::WalBatchDecoder`]).
     pub fn hot_buffer_decoder() -> chronik_columnar::WalBatchDecoder {
-        std::sync::Arc::new(|flags, data| {
+        std::sync::Arc::new(|flags, data, row| Ok(Self::visit_rows(flags, data, row)?))
+    }
+
+    /// Hand each record of a WAL payload to `row`, in the payload's own bytes
+    /// where it is a v2 batch, as nearly all are. [`Self::from_wal_payload`]
+    /// copies a batch several times over: decoding the hot buffer's records
+    /// with it was a third of a busy broker's CPU.
+    fn visit_rows(flags: u8, data: &[u8], row: &mut dyn FnMut(chronik_columnar::WalRow<'_>)) -> Result<()> {
+        const HEADER: usize = 61;
+        let v2 = flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 && data.len() >= HEADER && data[16] == MAGIC_V2 as u8;
+        if !v2 {
             let batch = Self::from_wal_payload(flags, data)?;
-            let timestamp_type = match batch.timestamp_type {
-                TimestampType::CreateTime => 0,
-                TimestampType::LogAppendTime => 1,
-            };
-            Ok(batch
-                .records
-                .into_iter()
-                .map(|e| chronik_columnar::WalBatchRecord {
+            for e in &batch.records {
+                row(chronik_columnar::WalRow {
                     offset: e.offset,
                     timestamp_ms: e.timestamp,
-                    timestamp_type,
-                    key: e.key,
-                    value: e.value.unwrap_or_default(),
-                })
-                .collect())
-        })
+                    timestamp_type: batch.timestamp_type as i8,
+                    key: e.key.as_deref(),
+                    value: e.value.as_deref().unwrap_or_default(),
+                });
+            }
+            return Ok(());
+        }
+        let field = |at: usize| -> i64 { i64::from_be_bytes(data[at..at + 8].try_into().unwrap_or_default()) };
+        let (base_offset, base_timestamp) = (field(0), field(27));
+        let attributes = u16::from_be_bytes([data[21], data[22]]);
+        let length = i32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+        let count = i32::from_be_bytes([data[57], data[58], data[59], data[60]]);
+        let end = usize::try_from(length).ok().map(|l| l + 12).filter(|e| (HEADER..=data.len()).contains(e));
+        let stored = &data[HEADER..end.ok_or_else(|| Error::Protocol("record batch shorter than its length".into()))?];
+        let compression = crate::kafka_records::CompressionType::from_attributes(attributes);
+        let plain = match compression {
+            crate::kafka_records::CompressionType::None => std::borrow::Cow::Borrowed(stored),
+            _ => std::borrow::Cow::Owned(crate::kafka_records::decompress_payload(compression, stored.to_vec(), false)?),
+        };
+        let timestamp_type = TimestampType::from_attributes(attributes) as i8;
+        let mut cursor = Cursor::new(plain.as_ref());
+        let mut read = 0;
+        while (count < 0 || read < count) && (cursor.position() as usize) < plain.len() {
+            let size = read_varint(&mut cursor)?;
+            let start = cursor.position() as usize;
+            let next = usize::try_from(size)
+                .ok()
+                .and_then(|s| start.checked_add(s))
+                .filter(|&n| n <= plain.len())
+                .ok_or_else(|| Error::Protocol("record runs past its batch".into()))?;
+            cursor.set_position(start as u64 + 1); // attributes: none defined
+            let timestamp_delta = read_varlong(&mut cursor)?;
+            let offset_delta = read_varint(&mut cursor)?;
+            let mut bytes = || -> Result<Option<&[u8]>> {
+                let Ok(len) = usize::try_from(read_varint(&mut cursor)?) else { return Ok(None) };
+                let from = cursor.position() as usize;
+                let taken = plain
+                    .get(from..from.saturating_add(len))
+                    .ok_or_else(|| Error::Protocol("record field runs past its batch".into()))?;
+                cursor.set_position((from + len) as u64);
+                Ok(Some(taken))
+            };
+            let key = bytes()?;
+            let value = bytes()?.unwrap_or_default();
+            row(chronik_columnar::WalRow {
+                offset: base_offset + i64::from(offset_delta),
+                timestamp_ms: base_timestamp + timestamp_delta,
+                timestamp_type,
+                key,
+                value,
+            });
+            cursor.set_position(next as u64); // past the headers
+            read += 1;
+        }
+        Ok(())
     }
 
     /// Convert KafkaRecordBatch to CanonicalRecord (internal helper).
@@ -1696,15 +1749,46 @@ mod wal_payload_tests {
         assert_eq!(wire_batch(0, 1, WireCompression::Snappy, 0, false)[22] & 0x30, 0);
     }
 
+    /// The hot buffer's decoder, which reads a v2 batch in place, agrees with
+    /// the full one: every codec, keys, tombstones and headers, and the
+    /// bincode payload.
     #[test]
-    fn hot_buffer_decoder_reads_both_payloads() {
-        let produced = CanonicalRecord::from_kafka_batch(&wire_batch(10, 4, WireCompression::Zstd, 1, false)).unwrap();
+    fn hot_buffer_decoder_agrees_with_the_full_one() {
+        type Row = (i64, i64, i8, Option<Vec<u8>>, Vec<u8>);
         let decode = CanonicalRecord::hot_buffer_decoder();
-        let p = produced.to_wal_payload().unwrap();
-        let new = decode(p.flags, &p.data).unwrap();
-        let old = decode(0, &bincode::serialize(&produced).unwrap()).unwrap();
-        assert_eq!(new.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![10, 11, 12, 13]);
-        assert_eq!(old.iter().map(|r| (&r.value, r.timestamp_ms)).collect::<Vec<_>>(),
-                   new.iter().map(|r| (&r.value, r.timestamp_ms)).collect::<Vec<_>>());
+        let rows = |flags: u8, data: &[u8]| -> anyhow::Result<Vec<Row>> {
+            let mut out = Vec::new();
+            decode(flags, data, &mut |r| {
+                out.push((r.offset, r.timestamp_ms, r.timestamp_type, r.key.map(<[u8]>::to_vec), r.value.to_vec()))
+            })?;
+            Ok(out)
+        };
+        for codec in [WireCompression::None, WireCompression::Gzip, WireCompression::Snappy, WireCompression::Lz4, WireCompression::Zstd] {
+            let mut batch = KafkaRecordBatch::new(10, 1_700_000_000_000, -1, 0, 0, codec, false);
+            let header = crate::kafka_records::RecordHeader { key: "h".into(), value: Some(Bytes::from_static(b"1")) };
+            let value = Bytes::from("v".repeat(300));
+            batch.add_record(Some(Bytes::from_static(b"k")), Some(value.clone()), vec![header.clone(), header.clone()], 1_700_000_000_000);
+            batch.add_record(None, Some(value), vec![], 1_700_000_000_005);
+            batch.add_record(Some(Bytes::from_static(b"gone")), None, vec![header], 1_700_000_000_003);
+            batch.add_record(None, Some(Bytes::new()), vec![], 1_700_000_100_000);
+            let full = CanonicalRecord::from_kafka_batch(&batch.encode().unwrap()).unwrap();
+            let want: Vec<Row> = full
+                .records
+                .iter()
+                .map(|e| (e.offset, e.timestamp, full.timestamp_type as i8, e.key.clone(), e.value.clone().unwrap_or_default()))
+                .collect();
+            assert_eq!(want.len(), 4);
+            let payload = full.to_wal_payload().unwrap();
+            assert_eq!(rows(payload.flags, &payload.data).unwrap(), want, "{codec:?}");
+            assert_eq!(rows(0, &bincode::serialize(&full).unwrap()).unwrap(), want, "bincode, {codec:?}");
+            // Cut or damaged: an error or fewer rows, never a panic.
+            for cut in 0..payload.data.len() {
+                let _ = rows(payload.flags, &payload.data[..cut]);
+                let mut damaged = payload.data.to_vec();
+                damaged[cut] ^= 0xFF;
+                let _ = rows(payload.flags, &damaged);
+            }
+        }
     }
+
 }

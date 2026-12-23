@@ -695,6 +695,14 @@ impl WalIndexer {
         // does. Seeding from the durable cold high-water mark restores the
         // invariant (hot serves only what cold does not) immediately.
         self.seed_hot_flushed_offsets(&buffer).await;
+        crate::early_parquet::EarlyParquet {
+            config: self.config.clone(),
+            object_store: self.object_store.clone(),
+            metadata_store: self.metadata_store.clone(),
+            wal_manager: self.wal_manager.clone(),
+            buffer: buffer.clone(),
+        }
+        .start();
         *self.hot_buffer.write().await = Some(buffer);
         info!("HotDataBuffer wired to WalIndexer for flushed offset notifications");
     }
@@ -2768,7 +2776,7 @@ impl WalIndexer {
     ///
     /// Returns (bytes_written, end of the contiguous run cold now holds).
     #[instrument(skip(config, object_store, metadata_store, canonical_records))]
-    async fn create_parquet_segment(
+    pub(crate) async fn create_parquet_segment(
         config: &WalIndexerConfig,
         object_store: &Arc<dyn ObjectStore>,
         metadata_store: &Arc<dyn MetadataStore>,

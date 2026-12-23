@@ -86,7 +86,7 @@ impl std::fmt::Debug for Budget {
 
 /// The memory this process may use: the machine's, or its cgroup's limit
 /// when lower (a container).
-fn memory_limit() -> Option<u64> {
+pub fn memory_limit() -> Option<u64> {
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
         s.lines()
             .find_map(|l| l.strip_prefix("MemTotal:"))
