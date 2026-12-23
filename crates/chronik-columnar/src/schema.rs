@@ -29,7 +29,7 @@ pub fn kafka_message_schema() -> Schema {
         Field::new("_timestamp_type", DataType::Int8, false),
         Field::new("_key", DataType::Binary, true),
         Field::new("_value", DataType::Binary, false),
-        // Note: Arrow's MapBuilder uses "keys" and "values" (plural) as default field names
+        // Every Parquet file written has these entry names; the converter sets them.
         Field::new(
             "_headers",
             DataType::Map(
@@ -75,7 +75,7 @@ impl KafkaSchemaBuilder {
     /// Add a string column extracted from JSON value.
     pub fn with_json_string_field(mut self, name: &str, json_path: &str, nullable: bool) -> Self {
         let field = Field::new(name, DataType::Utf8, nullable)
-            .with_metadata([("json_path".to_string(), json_path.to_string())].into());
+            .with_metadata([("json_path".to_string(), json_path.to_string())]);
         self.fields.push(field);
         self
     }
@@ -83,7 +83,7 @@ impl KafkaSchemaBuilder {
     /// Add an integer column extracted from JSON value.
     pub fn with_json_int_field(mut self, name: &str, json_path: &str, nullable: bool) -> Self {
         let field = Field::new(name, DataType::Int64, nullable)
-            .with_metadata([("json_path".to_string(), json_path.to_string())].into());
+            .with_metadata([("json_path".to_string(), json_path.to_string())]);
         self.fields.push(field);
         self
     }
@@ -91,7 +91,7 @@ impl KafkaSchemaBuilder {
     /// Add a float column extracted from JSON value.
     pub fn with_json_float_field(mut self, name: &str, json_path: &str, nullable: bool) -> Self {
         let field = Field::new(name, DataType::Float64, nullable)
-            .with_metadata([("json_path".to_string(), json_path.to_string())].into());
+            .with_metadata([("json_path".to_string(), json_path.to_string())]);
         self.fields.push(field);
         self
     }
@@ -99,7 +99,7 @@ impl KafkaSchemaBuilder {
     /// Add a boolean column extracted from JSON value.
     pub fn with_json_bool_field(mut self, name: &str, json_path: &str, nullable: bool) -> Self {
         let field = Field::new(name, DataType::Boolean, nullable)
-            .with_metadata([("json_path".to_string(), json_path.to_string())].into());
+            .with_metadata([("json_path".to_string(), json_path.to_string())]);
         self.fields.push(field);
         self
     }
@@ -133,7 +133,7 @@ impl KafkaSchemaBuilder {
         )
         .with_metadata([
             ("vector_dimensions".to_string(), dimensions.to_string()),
-        ].into());
+        ]);
         self.fields.push(field);
         self
     }

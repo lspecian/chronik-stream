@@ -360,7 +360,7 @@ impl TableProvider for PartitionedMemTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -392,7 +392,7 @@ impl TableProvider for PartitionedMemTable {
         for (i, batch) in batches.into_iter().enumerate() {
             parts[i % shares].push(batch);
         }
-        MemorySourceConfig::try_new_exec(&parts, self.schema.clone(), projection.cloned())
+        MemorySourceConfig::try_new_exec(&parts, self.schema.clone(), projection.map(<[usize]>::to_vec))
             .map(|e| e as Arc<dyn ExecutionPlan>)
     }
 
@@ -489,8 +489,8 @@ impl LiveHotTableProvider {
     }
 
     /// Empty scan result honouring the requested projection.
-    fn empty_scan(&self, projection: Option<&Vec<usize>>) -> DFResult<Arc<dyn ExecutionPlan>> {
-        MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
+    fn empty_scan(&self, projection: Option<&[usize]>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.map(<[usize]>::to_vec))
             .map(|e| e as Arc<dyn ExecutionPlan>)
     }
 }
@@ -512,7 +512,7 @@ impl TableProvider for LiveHotTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {

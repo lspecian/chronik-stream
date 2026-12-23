@@ -173,17 +173,24 @@ pub fn bounded_read(file: &ParquetFile, bounds: &std::collections::HashMap<i32, 
 /// that `filters` (ANDed, as DataFusion pushes them to a scan) allow: `(lo,
 /// hi)`, `None` where unbounded. Comparisons of `_timestamp` (or a cast of it)
 /// with a timestamp literal, `BETWEEN` and conjunctions of them count; anything
-/// else bounds nothing. Rounded outwards (strict comparisons are kept
-/// inclusive), so it never excludes a matching record: the filters themselves
-/// still run on what is scanned.
+/// else bounds nothing. Records are timed in whole milliseconds, so the bounds
+/// are exact; the filters themselves still run on what is scanned.
+
 pub fn timestamp_bounds_ms(filters: &[Expr]) -> (Option<i64>, Option<i64>) {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
     use datafusion::logical_expr::{Between, BinaryExpr, Operator};
 
-    fn is_ts_column(e: &Expr) -> bool {
+    // A cast to seconds cuts the milliseconds off: `<= 06:00:00` then also
+    // matches 06:00:00.500, so it bounds nothing here.
+    fn keeps_ms(to: &DataType) -> bool {
+        matches!(to, DataType::Timestamp(unit, _) if *unit != TimeUnit::Second)
+    }
+    fn is_ts_column
+(e: &Expr) -> bool {
         match e {
             Expr::Column(c) => c.name == "_timestamp",
-            Expr::Cast(c) => is_ts_column(&c.expr),
-            Expr::TryCast(c) => is_ts_column(&c.expr),
+            Expr::Cast(c) => keeps_ms(c.field.data_type()) && is_ts_column(&c.expr),
+            Expr::TryCast(c) => keeps_ms(c.field.data_type()) && is_ts_column(&c.expr),
             _ => false,
         }
     }
@@ -200,7 +207,14 @@ pub fn timestamp_bounds_ms(filters: &[Expr]) -> (Option<i64>, Option<i64>) {
         };
         Some((n.div_euclid(per_ms), n.div_euclid(per_ms) + i64::from(n.rem_euclid(per_ms) != 0)))
     }
-    fn narrow(lo: &mut Option<i64>, hi: &mut Option<i64>, e: &Expr) {
+    fn at_least(lo: &mut Option<i64>, ms: i64) {
+        *lo = Some(lo.map_or(ms, |l| l.max(ms)));
+    }
+    fn at_most(hi: &mut Option<i64>, ms: i64) {
+        *hi = Some(hi.map_or(ms, |h| h.min(ms)));
+    }
+    fn narrow(lo: &mut Option<i64>, hi
+: &mut Option<i64>, e: &Expr) {
         match e {
             Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {
                 narrow(lo, hi, left);
@@ -220,21 +234,23 @@ pub fn timestamp_bounds_ms(filters: &[Expr]) -> (Option<i64>, Option<i64>) {
                 };
                 let Some((floor, ceil)) = literal_ms(lit) else { return };
                 match op {
-                    Operator::Gt | Operator::GtEq => *lo = Some(lo.map_or(floor, |l| l.max(floor))),
-                    Operator::Lt | Operator::LtEq => *hi = Some(hi.map_or(ceil, |h| h.min(ceil))),
+                    Operator::Gt => at_least(lo, floor.saturating_add(1)),
+                    Operator::GtEq => at_least(lo, ceil),
+                    Operator::Lt => at_most(hi, ceil.saturating_sub(1)),
+                    Operator::LtEq => at_most(hi, floor),
                     Operator::Eq => {
-                        *lo = Some(lo.map_or(floor, |l| l.max(floor)));
-                        *hi = Some(hi.map_or(ceil, |h| h.min(ceil)));
+                        at_least(lo, ceil);
+                        at_most(hi, floor);
                     }
                     _ => {}
                 }
             }
             Expr::Between(Between { expr, negated: false, low, high }) if is_ts_column(expr) => {
-                if let Some((floor, _)) = literal_ms(low) {
-                    *lo = Some(lo.map_or(floor, |l| l.max(floor)));
+                if let Some((_, ceil)) = literal_ms(low) {
+                    at_least(lo, ceil);
                 }
-                if let Some((_, ceil)) = literal_ms(high) {
-                    *hi = Some(hi.map_or(ceil, |h| h.min(ceil)));
+                if let Some((floor, _)) = literal_ms(high) {
+                    at_most(hi, floor);
                 }
             }
             _ => {}
@@ -534,7 +550,7 @@ impl TableProvider for LiveParquetTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -556,7 +572,7 @@ impl TableProvider for LiveParquetTableProvider {
 
         let (table, filtered, floors) = self.table_for(filters, bounds, min_generation, generation).await?;
         let Some(table) = table else {
-            return MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.cloned())
+            return MemorySourceConfig::try_new_exec(&[vec![]], self.schema.clone(), projection.map(<[usize]>::to_vec))
                 .map(|e| e as Arc<dyn ExecutionPlan>);
         };
         if !filtered {
@@ -564,7 +580,7 @@ impl TableProvider for LiveParquetTableProvider {
         }
         // Read `_partition` and `_offset` too, filter, project them away; no
         // limit below the filter.
-        let mut columns: Vec<usize> = projection.cloned().unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let mut columns: Vec<usize> = projection.map(<[usize]>::to_vec).unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let wanted = columns.len();
         for name in ["_partition", "_offset"] {
             let index = self.schema.index_of(name)?;
@@ -766,7 +782,29 @@ mod tests {
         assert_eq!(bounded_read(&file(Some((0, 500, 999))), &HashMap::new()), BoundedRead::Whole, "no snapshot");
     }
 
+    #[test]
+    fn time_filters_bound_whole_milliseconds_exactly() {
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::logical_expr::{cast, col, lit};
+        use datafusion::scalar::ScalarValue::*;
+        let ts = || col("_timestamp");
+        let us = |v: i64| lit(TimestampMicrosecond(Some(v), None));
+        assert_eq!(timestamp_bounds_ms(&[ts().gt_eq(us(5_000)), ts().lt(us(9_000))]), (Some(5), Some(8)));
+        assert_eq!(timestamp_bounds_ms(&[ts().gt(us(5_000)), ts().lt_eq(us(9_000))]), (Some(6), Some(9)));
+        // Between two milliseconds, either strictness is the same.
+        assert_eq!(timestamp_bounds_ms(&[ts().gt(us(5_001)), ts().lt(us(9_001))]), (Some(6), Some(9)));
+        assert_eq!(timestamp_bounds_ms(&[ts().gt_eq(us(5_001)), ts().lt_eq(us(9_001))]), (Some(6), Some(9)));
+        assert_eq!(timestamp_bounds_ms(&[ts().between(us(5_000), us(9_000))]), (Some(5), Some(9)));
+        assert_eq!(timestamp_bounds_ms(&[ts().eq(us(5_000))]), (Some(5), Some(5)));
+        let as_unit = |unit| cast(ts(), DataType::Timestamp(unit, None));
+        assert_eq!(timestamp_bounds_ms(&[as_unit(TimeUnit::Microsecond).lt_eq(us(9_000))]), (None, Some(9)));
+        // 9 s cut to seconds is also 9.5 s: a file starting there must be read.
+        let nine = lit(TimestampSecond(Some(9), None));
+        assert_eq!(timestamp_bounds_ms(&[as_unit(TimeUnit::Second).lt_eq(nine)]), (None, None));
+    }
+
     /// #206: records below their partition's log start are deleted.
+
     #[test]
     fn files_below_the_log_start_are_not_read() {
         let at = |offsets, log_start| ParquetFile { log_start, ..file(offsets) };

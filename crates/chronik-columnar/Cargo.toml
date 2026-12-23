@@ -14,18 +14,18 @@ chronik-embeddings = { path = "../chronik-embeddings" }
 chronik-monitoring = { path = "../chronik-monitoring" }
 
 # Arrow ecosystem
-arrow = { version = "59", default-features = false, features = ["ffi", "prettyprint"] }
-arrow-schema = "59"
-arrow-array = "59"
-arrow-buffer = "59"
-arrow-cast = "59"
-arrow-json = "59"
-parquet = { version = "59", features = ["snap", "zstd", "lz4", "async"] }
+arrow = { version = "60", default-features = false, features = ["ffi", "prettyprint"] }
+arrow-schema = "60"
+arrow-array = "60"
+arrow-buffer = "60"
+arrow-cast = "60"
+arrow-json = "60"
+parquet = { version = "60", features = ["snap", "zstd", "lz4", "async"] }
 
 # SQL query engine
-datafusion = "55"
-datafusion-common = "55"
-datafusion-expr = "55"
+datafusion = "56"
+datafusion-common = "56"
+datafusion-expr = "56"
 
 # Serialization
 serde = { workspace = true }
