@@ -27,6 +27,7 @@ pub mod vector_handler;
 pub mod admin_handler;
 pub mod query_handler;
 pub mod query_router;
+mod query_runtime;
 pub mod stats_handler;
 #[cfg(feature = "search")]
 pub mod search_handler;
@@ -610,6 +611,9 @@ pub fn create_router_full(
         .route("/_stats/topics", get(stats_handler::all_topics))
         .route("/_stats/topics/{topic}", get(stats_handler::one_topic));
 
+    // Every query so far computes on threads of its own, not on those that
+    // serve Kafka clients (#248).
+    router = router.route_layer(axum::middleware::from_fn(query_runtime::on_query_threads));
 
     // AM-1.7: Agent Memory endpoints. Registered whenever the `memory` feature
     // is compiled in; the handlers return 503 when memory_registry is None on
