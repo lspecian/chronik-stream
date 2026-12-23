@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.10] - 2026-12-23
+
+### Upgrading
+
+- From v2.23.9 nothing needs converting or reindexing. From earlier versions, see 2.23.9 and below.
+- `/_sql` keeps up to a sixteenth of the memory (128 to 512 MB) for records not yet in Parquet; set `CHRONIK_HOT_BUFFER_MAX_BYTES` where that is too much. `CHRONIK_HOT_BUFFER_MAX_RECORDS` no longer limits topics with `columnar.enabled`.
+- Queries use at most three quarters of the cores unless `CHRONIK_QUERY_THREADS` is set.
+
 ### Fixed
 - **A heavy `/_sql` query stopped the broker from answering producers (#248).** Queries computed on the threads that serve Kafka clients. One over columns declared after most of a topic was written, which parses every message, took all of them: with four at once, 65,544 of 120,000 records sent with `acks=all` timed out. SQL, vector and `/_query` requests now run on threads of their own, at background priority (`CHRONIK_QUERY_THREADS`, default three quarters of the cores); in the same test no record timed out and the slowest acknowledgement was the same as without queries. And a query ends when its client goes away: it used to run on to its end, and a task that parses JSON now gives its thread back after a batch or a few rather than 128. Test: `tests/cluster/e2e/sql_query_isolated.sh`.
 - **`/_sql` missed records of a topic written to quickly (#247).** Of the records not yet in Parquet it served the newest 100,000 per partition; the ones before them were in neither place until the next Parquet write, up to a minute later, so counts were short without an error and a reader following `_offset` skipped records. At 15,000 records a second into one partition, 76 of 83 checks missed some, up to 759,000. Every record is served now, in order: a visible offset means every lower one of its partition is visible. Memory is bounded per node (`CHRONIK_HOT_BUFFER_MAX_BYTES`): a partition filling it is written to Parquet early, and at the limit the newest records wait. Refreshes read only what is new, without copying each record several times: at that load the slowest 5% of counts went from 134 to 9 ms and CPU fell by a third. `CHRONIK_HOT_BUFFER_MAX_RECORDS` now applies to topics without `columnar.enabled` only. Test: `tests/cluster/e2e/sql_offsets_in_order.sh`.
