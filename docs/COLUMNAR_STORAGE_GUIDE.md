@@ -318,8 +318,17 @@ SELECT json_extract_string(_value, '$.order_id') AS order_id FROM orders;
 SELECT count(*) FROM orders WHERE json_extract_float(_value, '$.amount') > 100;
 ```
 
+They read a JSON text column the same way (an object or array field is
+projected as its JSON text):
+
+```sql
+SELECT json_extract_string(attributes, '$["http.method"]') AS method, count(*)
+FROM metrics GROUP BY method;
+```
+
 `json_extract_string`, `json_extract_int`, `json_extract_float` and
-`json_extract` (JSON text) take `$.a.b` paths. `json_project_string`,
+`json_extract` (JSON text) take `$.a.b` paths; `[0]` is an array element and
+`["a.b"]` a key holding a dot. `json_project_string`,
 `json_project_int`, `json_project_float`, `json_project_bool`,
 `json_project_timestamp` and `json_project_json` take a projected column's
 pointer list (`'/resource/service.name'`) and convert exactly as projected
