@@ -12,9 +12,7 @@
 //!   value (`status`, `user.name`; `x.keyword` means `x`). Order defaults to
 //!   ascending, descending for `_score`; a hit without a value sorts last in
 //!   either direction.
-//! - Timestamps compare by the second: archives store them in seconds, so a
-//!   finer order would disagree between the hot index and the archives. The
-//!   reported value is that second in milliseconds.
+//! - Timestamps compare, and are reported, in milliseconds.
 //! - A JSON path holding numbers sorts numerically; one holding only strings
 //!   lexicographically; numbers before strings where a path holds both.
 //! - Equal keys fall back to the usual order (`ranking::hit_order`).
@@ -194,12 +192,11 @@ fn column_name(schema: &tantivy::schema::Schema, name: &str) -> String {
 
 const TIMESTAMP_COLUMNS: [&str; 2] = ["_ts", "timestamp"];
 
-fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &SortKey) -> (Accessor, bool) {
+fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &SortKey) -> Accessor {
     let SortField::Field(name) = &key.field else {
-        return (Accessor::Score, false);
+        return Accessor::Score;
     };
     let column = column_name(schema, name);
-    let is_timestamp = TIMESTAMP_COLUMNS.contains(&column.as_str());
     let handles = segment.fast_fields().dynamic_column_handles(&column).unwrap_or_default();
     // Numbers first, then strings, then booleans.
     let preference = |t: tantivy::columnar::ColumnType| {
@@ -212,9 +209,9 @@ fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &Sor
         }
     };
     let Some(handle) = handles.iter().filter(|h| preference(h.column_type()) < 3).min_by_key(|h| preference(h.column_type())) else {
-        return (Accessor::Missing, is_timestamp);
+        return Accessor::Missing;
     };
-    let acc = match handle.open() {
+    match handle.open() {
         Ok(DynamicColumn::I64(c)) => Accessor::I64(c),
         Ok(DynamicColumn::U64(c)) => Accessor::U64(c),
         Ok(DynamicColumn::F64(c)) => Accessor::F64(c),
@@ -222,8 +219,7 @@ fn accessor(segment: &SegmentReader, schema: &tantivy::schema::Schema, key: &Sor
         Ok(DynamicColumn::Bool(c)) => Accessor::Bool(c),
         Ok(DynamicColumn::Str(c)) => Accessor::Str(c),
         _ => Accessor::Missing,
-    };
-    (acc, is_timestamp)
+    }
 }
 
 struct SortCollector {
@@ -241,8 +237,8 @@ struct SortSegment {
     spec: std::sync::Arc<SortSpec>,
     limit: usize,
     ord: tantivy::SegmentOrdinal,
-    /// Per key: its column, and whether it is the record timestamp.
-    accessors: Vec<(Accessor, bool)>,
+    /// Per key: its column.
+    accessors: Vec<Accessor>,
     held: Vec<(Vec<SegValue>, Score, DocId)>,
     /// Bounds of the first key, when it is numeric ([`KeyBounds`]).
     bounds: Option<std::sync::Arc<KeyBounds>>,
@@ -255,17 +251,13 @@ struct SortSegment {
 
 impl SortSegment {
     fn value(&self, i: usize, doc: DocId, score: Score) -> SegValue {
-        let (acc, is_timestamp) = &self.accessors[i];
         let num = |x: f64| SegValue::Num(x);
-        match acc {
+        match &self.accessors[i] {
             Accessor::Score => num(f64::from(score)),
-            Accessor::I64(c) => c.first(doc).map_or(SegValue::Missing, |v| {
-                // An explicit-mapping index keeps `timestamp` in ms: by the second, as archives.
-                num(if *is_timestamp { (v.div_euclid(1000) * 1000) as f64 } else { v as f64 })
-            }),
+            Accessor::I64(c) => c.first(doc).map_or(SegValue::Missing, |v| num(v as f64)),
             Accessor::U64(c) => c.first(doc).map_or(SegValue::Missing, |v| num(v as f64)),
             Accessor::F64(c) => c.first(doc).map_or(SegValue::Missing, num),
-            Accessor::Date(c) => c.first(doc).map_or(SegValue::Missing, |v| num((v.into_timestamp_secs() * 1000) as f64)),
+            Accessor::Date(c) => c.first(doc).map_or(SegValue::Missing, |v| num(v.into_timestamp_millis() as f64)),
             Accessor::Bool(c) => c.first(doc).map_or(SegValue::Missing, |v| num(f64::from(u8::from(v)))),
             Accessor::Str(c) => c.ords().first(doc).map_or(SegValue::Missing, SegValue::Ord),
             Accessor::Missing => SegValue::Missing,
@@ -322,10 +314,10 @@ impl Collector for SortCollector {
     fn for_segment(&self, ord: tantivy::SegmentOrdinal, segment: &SegmentReader) -> tantivy::Result<Self::Child> {
         // Every segment of an index shares its schema; columns are per segment.
         let schema = segment.schema();
-        let accessors: Vec<(Accessor, bool)> = self.spec.keys.iter().map(|k| accessor(segment, schema, k)).collect();
+        let accessors: Vec<Accessor> = self.spec.keys.iter().map(|k| accessor(segment, schema, k)).collect();
         let bounds = match (&self.spec.keys[0].field, accessors.first()) {
-            (SortField::Field(name), Some((acc, is_timestamp))) => {
-                KeyBounds::of(segment, Some(&self.directory), &column_name(schema, name), acc, *is_timestamp)
+            (SortField::Field(name), Some(acc)) => {
+                KeyBounds::of(segment, Some(&self.directory), &column_name(schema, name), acc)
             }
             _ => None,
         };
@@ -442,7 +434,7 @@ impl SegmentCollector for SortSegment {
                 let values = values
                     .into_iter()
                     .enumerate()
-                    .map(|(i, v)| match (v, &self.accessors[i].0) {
+                    .map(|(i, v)| match (v, &self.accessors[i]) {
                         (SegValue::Num(x), _) => json_number(x),
                         (SegValue::Ord(o), Accessor::Str(c)) => {
                             text.clear();
@@ -485,12 +477,10 @@ struct KeyBounds {
 }
 
 impl KeyBounds {
-    /// From per-block `(lowest, highest)` values. `floor_seconds`: the key
-    /// compares by the second (`SortSegment::value`), which keeps the order.
-    fn from_blocks(blocks: Vec<(f64, f64)>, floor_seconds: bool) -> Self {
-        let floor = |v: f64| if floor_seconds && v.is_finite() { (v / 1000.0).floor() * 1000.0 } else { v };
+    /// From per-block `(lowest, highest)` values.
+    fn from_blocks(blocks: Vec<(f64, f64)>) -> Self {
         Self {
-            blocks: blocks.into_iter().map(|(lo, hi)| (floor(lo), floor(hi))).collect(),
+            blocks: blocks.into(),
             desc_order: Default::default(),
             asc_order: Default::default(),
         }
@@ -542,7 +532,6 @@ impl KeyBounds {
         directory: Option<&tantivy::directory::ManagedDirectory>,
         column: &str,
         acc: &Accessor,
-        is_timestamp: bool,
     ) -> Option<std::sync::Arc<Self>> {
         use std::sync::Arc;
         use tantivy::columnar::DynamicColumn;
@@ -554,7 +543,6 @@ impl KeyBounds {
             Accessor::Bool(c) => DynamicColumn::Bool(c.clone()),
             Accessor::Score | Accessor::Str(_) | Accessor::Missing => return None,
         };
-        let floor_seconds = is_timestamp && matches!(acc, Accessor::I64(_));
         let make = || -> Option<Arc<Self>> {
             let blocks = (segment.max_doc() as usize).div_ceil(1 << BOUND_BLOCK_SHIFT);
             let stored = directory
@@ -571,7 +559,7 @@ impl KeyBounds {
                 tests::STORED_BOUNDS.with(|n| n.set(n.get() + 1));
             }
             let extremes = stored.or_else(|| chronik_storage::column_bounds::block_extremes(&dynamic, segment.max_doc()))?;
-            Some(Arc::new(Self::from_blocks(extremes, floor_seconds)))
+            Some(Arc::new(Self::from_blocks(extremes)))
         };
         if !directory.is_some_and(|d| chronik_storage::segment_files::is_archived(d, segment.segment_id())) {
             // A hot partition's segments are replaced every commit.
@@ -639,7 +627,7 @@ pub fn reads_by_block(spec: &SortSpec, searcher: &Searcher) -> bool {
     let schema = searcher.schema();
     searcher.segment_readers().iter().all(|segment| {
         matches!(
-            accessor(segment, schema, &spec.keys[0]).0,
+            accessor(segment, schema, &spec.keys[0]),
             Accessor::I64(_) | Accessor::U64(_) | Accessor::F64(_) | Accessor::Date(_) | Accessor::Bool(_)
         )
     })
@@ -760,7 +748,10 @@ mod tests {
     fn sorted_collection_matches_sorting_every_document() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};
         let mut sb = Schema::builder();
-        let ts = sb.add_date_field("_ts", INDEXED | STORED | FAST);
+        let ts = sb.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | STORED | FAST).set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let off = sb.add_i64_field("_offset", INDEXED | STORED | FAST);
         let json = sb.add_json_field(chronik_storage::json_index::JSON_FIELD, chronik_storage::json_index::json_field_options());
         let index = tantivy::Index::create_in_ram(sb.build());
@@ -768,13 +759,13 @@ mod tests {
         // Each commit must stay its own segment: a background merge finishing first
         // would leave one and the multi-segment case untested (CI caught it so).
         w.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
-        let mut rows: Vec<(i64, i64, Option<i64>, String)> = Vec::new(); // offset, second, status, level
+        let mut rows: Vec<(i64, i64, Option<i64>, String)> = Vec::new(); // offset, timestamp (ms), status, level
         for o in 0..1_200i64 {
-            let second = 1_000 + (o * 7919) % 97;
+            let stamp = 1_000_000 + (o * 7919) % 97;
             let status = (o % 5 != 0).then_some((o * 31) % 600);
             let level = ["error", "info", "warn", "debug"][(o % 4) as usize].to_string();
             let mut d = tantivy::TantivyDocument::new();
-            d.add_date(ts, tantivy::DateTime::from_timestamp_secs(second));
+            d.add_date(ts, tantivy::DateTime::from_timestamp_millis(stamp));
             d.add_i64(off, o);
             let mut obj = std::collections::BTreeMap::new();
             if let Some(s) = status {
@@ -783,7 +774,7 @@ mod tests {
             obj.insert("level".to_string(), tantivy::schema::OwnedValue::Str(level.clone()));
             d.add_object(json, obj);
             w.add_document(d).unwrap();
-            rows.push((o, second, status, level));
+            rows.push((o, stamp, status, level));
             if o % 300 == 299 {
                 w.commit().unwrap();
             }
@@ -807,7 +798,7 @@ mod tests {
             let value = |r: &(i64, i64, Option<i64>, String), field: &SortField| -> Value {
                 match field {
                     SortField::Field(f) if f == "offset" => json!(r.0),
-                    SortField::Field(f) if f == "timestamp" => json!(r.1 * 1000),
+                    SortField::Field(f) if f == "timestamp" => json!(r.1),
                     SortField::Field(f) if f == "status" => r.2.map_or(Value::Null, |x| json!(x)),
                     SortField::Field(f) if f == "level" => json!(r.3),
                     _ => unreachable!(),
@@ -839,7 +830,10 @@ mod tests {
     fn sorted_collection_stops_where_nothing_later_can_place() {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED};
         let mut sb = Schema::builder();
-        let ts = sb.add_date_field("_ts", INDEXED | STORED | FAST);
+        let ts = sb.add_date_field(
+            "_ts",
+            tantivy::schema::DateOptions::from(INDEXED | STORED | FAST).set_precision(tantivy::schema::DateTimePrecision::Milliseconds),
+        );
         let off = sb.add_i64_field("_offset", INDEXED | STORED | FAST);
         let json = sb.add_json_field(chronik_storage::json_index::JSON_FIELD, chronik_storage::json_index::json_field_options());
         let index = tantivy::Index::create_in_ram(sb.build());
@@ -976,7 +970,7 @@ mod tests {
                 let first: Vec<i64> = got.iter().map(|g| g.0[0].as_i64().unwrap()).collect();
                 let mut want: Vec<i64> = matching
                     .iter()
-                    .map(|&o| if sort[0].get("Timestamp").is_some() { stamp(o) } else { (1_700_000_000_000 + o) / 1000 * 1000 })
+                    .map(|&o| if sort[0].get("Timestamp").is_some() { stamp(o) } else { 1_700_000_000_000 + o })
                     .collect();
                 want.sort_unstable_by(|a, b| if desc { b.cmp(a) } else { a.cmp(b) });
                 want.truncate(100);

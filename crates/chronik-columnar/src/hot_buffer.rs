@@ -217,30 +217,32 @@ impl PartitionedMemTable {
         ids
     }
 
-    /// Up to `max` record values spread evenly over the table's rows
-    /// (partitions in id order). A topic whose columns are inferred from its
-    /// data has none until its first Parquet file; the SQL layer infers a
-    /// provisional list from these meanwhile (#218).
-    pub fn sample_values(&self, max: usize) -> Vec<Vec<u8>> {
-        let total: usize = self.partition_batches.values().map(|b| b.num_rows()).sum();
-        if total == 0 || max == 0 {
-            return Vec::new();
-        }
-        let step = (total / max).max(1);
-        let mut out = Vec::with_capacity(max.min(total));
-        let mut row = 0usize;
+    /// Message values of the rows above the offsets in `seen`, at most `max`,
+    /// and `seen` moved past them: called again and again, every row that stays
+    /// long enough is returned once.
+    pub fn values_after<'a>(&'a self, seen: &mut HashMap<i32, i64>, max: usize) -> Vec<&'a [u8]> {
+        let mut out = Vec::new();
         for p in self.partitions() {
-            let Some(values) = self.partition_batches[&p]
-                .column_by_name("_value")
-                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
-            else {
+            let batch = &self.partition_batches[&p];
+            let column = |name: &str| batch.column_by_name(name).map(|c| c.as_any());
+            let (Some(offsets), Some(values)) = (
+                column("_offset").and_then(|c| c.downcast_ref::<Int64Array>()),
+                column("_value").and_then(|c| c.downcast_ref::<BinaryArray>()),
+            ) else {
                 continue;
             };
-            for i in 0..values.len() {
-                if row % step == 0 && out.len() < max && !values.is_null(i) {
-                    out.push(values.value(i).to_vec());
+            let Some(last) = offsets.len().checked_sub(1).map(|i| offsets.value(i)) else { continue };
+            // Behind what was seen: another topic of this name, from the start.
+            let from = seen.get(&p).copied().filter(|&s| s <= last).unwrap_or(-1);
+            let start = offsets.values().partition_point(|&o| o <= from);
+            for i in start..offsets.len() {
+                if out.len() == max {
+                    return out;
                 }
-                row += 1;
+                if !values.is_null(i) {
+                    out.push(values.value(i));
+                }
+                seen.insert(p, offsets.value(i));
             }
         }
         out

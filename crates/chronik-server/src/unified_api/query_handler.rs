@@ -572,7 +572,9 @@ async fn run_local_query(
     // Ensure SQL tables are registered (same as /_sql handler does)
     // This registers Parquet files + hot buffer as DataFusion tables
     if let Some(engine) = &state.query_engine {
-        super::sql_handler::SqlHandler::ensure_topics_registered(&state, engine).await;
+        let tables: Vec<String> =
+            request.sources.iter().map(|s| super::sql_handler::SqlHandler::sanitize_table_name(&s.topic)).collect();
+        super::sql_handler::SqlHandler::ensure_topics_registered(&state, engine, Some(&tables)).await;
     }
 
     // Per-topic capability detection
@@ -661,7 +663,7 @@ pub async fn handle_capabilities(
 ) -> impl IntoResponse {
     // Ensure SQL tables are registered so capabilities detection works
     if let Some(engine) = &state.query_engine {
-        super::sql_handler::SqlHandler::ensure_topics_registered(&state, engine).await;
+        super::sql_handler::SqlHandler::ensure_topics_registered(&state, engine, Some(&[])).await;
     }
 
     // List topics from metadata store

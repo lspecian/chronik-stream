@@ -449,7 +449,7 @@ pub(super) async fn execute_with_cold(
         }
         attempt += 1;
         debug!("A query read a topic flushed before its view included Parquet: registering it and running again");
-        SqlHandler::ensure_topics_registered(state, engine).await;
+        SqlHandler::ensure_topics_registered(state, engine, referenced_base_tables(sql).as_deref()).await;
     }
 }
 
@@ -606,6 +606,9 @@ enum JsonColKind {
     Bool,
     /// A projected `timestamp` column (UTC, nanoseconds).
     Timestamp,
+    /// A field that was null in every record so far: an untyped NULL, which
+    /// compares with whatever type a query gives it.
+    Null,
 }
 
 impl JsonColKind {
@@ -634,6 +637,7 @@ impl JsonColKind {
             Self::Int => format!("CAST({expr} AS BIGINT)"),
             Self::Float => format!("CAST({expr} AS DOUBLE)"),
             Self::Bool => format!("CAST({expr} AS BOOLEAN)"),
+            Self::Null => "NULL".to_string(),
             // SQL has no spelling for a zoned nanosecond timestamp; DataFusion's
             // `arrow_cast` names the exact type projected columns carry.
             Self::Timestamp => {
@@ -660,7 +664,7 @@ impl JsonColKind {
     /// not, so every aggregate over recent data would come back quietly short.
     fn extract_from_value(self, path_literal: &str) -> String {
         let f = match self {
-            Self::Text | Self::Bool | Self::Timestamp => "json_extract_string",
+            Self::Text | Self::Bool | Self::Timestamp | Self::Null => "json_extract_string",
             Self::Int => "json_extract_int",
             Self::Float => "json_extract_float",
         };
@@ -701,9 +705,11 @@ pub(super) struct ViewColumn {
 
 /// The message columns of a topic's unified view: its projected columns
 /// (issue #73), plus any column the cold schema carries that the projection
-/// does not name — written under an earlier projection, read back by name.
+/// does not name — written under an earlier projection, read back by name —
+/// and the `untyped` fields, seen only as null.
 fn view_columns(
     projected: &[chronik_columnar::projection::ColumnSpec],
+    untyped: &[String],
     cold_schema: Option<&datafusion::arrow::datatypes::Schema>,
 ) -> Vec<ViewColumn> {
     let mut cols: Vec<ViewColumn> = projected
@@ -724,6 +730,11 @@ fn view_columns(
                 let hot_expr = kind.extract_from_value(&sql_escape(&name, '\''));
                 cols.push(ViewColumn { name, kind, hot_expr });
             }
+        }
+    }
+    for name in untyped {
+        if !cols.iter().any(|c| c.name == *name) {
+            cols.push(ViewColumn { name: name.clone(), kind: JsonColKind::Null, hot_expr: "NULL".to_string() });
         }
     }
     cols
@@ -893,10 +904,8 @@ pub struct SqlTableRegistry {
     /// How each topic's current view reads it, for the SQL result cache's
     /// per-segment and hot-only runs (`sql_result_cache`).
     shapes: dashmap::DashMap<String, std::sync::Arc<TopicSqlShape>>,
-    /// Per topic still without a stored inferred column list: when its
-    /// provisional list (inferred from its hot rows) was last computed, and
-    /// the list, in the config's `columnar.json_schema` form (#218).
-    provisional: dashmap::DashMap<String, (u64, Option<String>)>,
+    /// Per columnar topic, the fields its hot rows hold (`provisional_config`).
+    hot_fields: dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<HotFields>>>,
     /// When each topic's view first included its Parquet files.
     cold_in_view: dashmap::DashMap<String, std::time::Instant>,
     /// Held while tables are registered. Queries register what they find
@@ -963,55 +972,73 @@ impl SqlTableRegistry {
     }
 }
 
-/// The config a columnar topic's SQL columns are read from while its own has
-/// no inferred column list yet, or `None` once it has one (or is not such a
-/// topic). In `auto` projection the columns are inferred from the data and
-/// stored in the topic config by the first Parquet write, 30–60 s after the
-/// first records; until then a query named only the envelope columns, and
-/// `SELECT name FROM t` on a new topic failed with "column not found" (#218).
-/// Meanwhile the list is inferred, the same way, from the topic's hot rows on
-/// this node, at most once per `interval_ms`. It is not stored: the first
-/// Parquet write stores its own, and the view is rebuilt when the columns
-/// change (the projection fingerprint).
+/// What a topic's hot rows on this node hold beyond its stored columns.
+#[derive(Debug, Default)]
+struct HotFields {
+    read_at_ms: u64,
+    /// Per partition, the last offset read into `inferred`.
+    seen: std::collections::HashMap<i32, i64>,
+    inferred: Option<chronik_columnar::InferredJsonSchema>,
+}
+
+/// Hot rows read for their fields at most, per topic and interval.
+const HOT_FIELD_ROWS: usize = 20_000;
+
+/// The config a columnar topic's SQL columns are read from when its hot rows
+/// hold more than its stored column list, or `None` when they do not (or it
+/// is not such a topic). In `auto` projection the columns are inferred from
+/// the data and stored in the topic config by each Parquet write, 30-60 s
+/// after the records; until then a query naming a new topic's fields (#218),
+/// or a field its earlier records lacked (#237), failed with "No field named".
+/// Meanwhile the list is widened, the same way, by the hot rows on this node.
+/// It is not stored: the Parquet write stores its own, and the view is
+/// rebuilt when the columns change (the projection fingerprint).
+///
+/// Rows are read once each, and only with `refresh` (the query at hand reads
+/// this topic), at most once per `interval_ms`; else what is known so far
+/// decides, so queries over other topics do not change this one's view back.
 async fn provisional_config(
     state: &UnifiedApiState,
     topic: &str,
     config: &std::collections::HashMap<String, String>,
     interval_ms: u64,
+    refresh: bool,
 ) -> Option<std::collections::HashMap<String, String>> {
     use chronik_columnar::projection::{ProjectionMode, INFERRED_KEY};
-    let tables = &state.sql_tables;
+    use chronik_columnar::InferredJsonSchema;
     let columnar = config.get("columnar.enabled").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    if !columnar
-        || config.contains_key(INFERRED_KEY)
-        || ProjectionMode::of(config).ok() != Some(ProjectionMode::Auto)
-    {
-        tables.provisional.remove(topic);
+    if !columnar || ProjectionMode::of(config).ok() != Some(ProjectionMode::Auto) {
+        state.sql_tables.hot_fields.remove(topic);
         return None;
     }
     let hot = state.hot_buffer.as_ref().filter(|h| h.is_enabled())?;
+    let fields = state.sql_tables.hot_fields.entry(topic.to_string()).or_default().clone();
+    let mut fields = fields.lock().await;
     let now = SqlTableRegistry::now_ms();
-    // Read the entry in its own statement: a DashMap `Ref` held across the
-    // `insert` below would deadlock.
-    let cached = tables.provisional.get(topic).map(|e| e.value().clone());
-    let schema = match cached {
-        Some((at, schema)) if now.saturating_sub(at) < interval_ms => schema,
-        _ => {
-            let values = match hot.snapshot_topic(topic).await {
-                Ok(snapshot) => snapshot.table.map(|t| t.sample_values(1000)).unwrap_or_default(),
-                Err(e) => {
-                    debug!(topic = %topic, error = %e, "hot rows unreadable for provisional SQL columns");
-                    Vec::new()
+    if refresh && now.saturating_sub(fields.read_at_ms) >= interval_ms {
+        match hot.snapshot_topic(topic).await {
+            Ok(snapshot) => {
+                if let Some(table) = snapshot.table {
+                    let values = table.values_after(&mut fields.seen, HOT_FIELD_ROWS);
+                    if let Some(new) = InferredJsonSchema::infer(&values, 64) {
+                        fields.inferred = Some(match fields.inferred.take() {
+                            Some(known) => known.joined(&new, 64),
+                            None => new,
+                        });
+                    }
                 }
-            };
-            let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-            let schema = chronik_columnar::InferredJsonSchema::infer(&refs, 64).map(|s| s.to_config_string());
-            tables.provisional.insert(topic.to_string(), (now, schema.clone()));
-            schema
+            }
+            Err(e) => debug!(topic = %topic, error = %e, "hot rows unreadable for provisional SQL columns"),
         }
+        fields.read_at_ms = now;
+    }
+    let inferred = fields.inferred.as_ref()?;
+    let widened = match config.get(INFERRED_KEY).and_then(|s| InferredJsonSchema::from_config_string(s)) {
+        Some(stored) => stored.widened_by(inferred, 64)?,
+        None => inferred.clone(),
     };
     let mut provisional = config.clone();
-    provisional.insert(INFERRED_KEY.to_string(), schema?);
+    provisional.insert(INFERRED_KEY.to_string(), widened.to_config_string());
     Some(provisional)
 }
 
@@ -1042,9 +1069,14 @@ impl SqlHandler {
     /// it grows. Before this, both were point-in-time snapshots pinned by the
     /// first query after startup, which silently froze `COUNT(*)` (and every
     /// other scan) at whatever the topic held at that instant.
+    ///
+    /// `reads` are the table names (as [`Self::sanitize_table_name`] makes
+    /// them) the query at hand reads, `None` when unknown: only those topics'
+    /// hot rows are looked through for fields not yet stored.
     pub async fn ensure_topics_registered(
         state: &UnifiedApiState,
         engine: &chronik_columnar::ColumnarQueryEngine,
+        reads: Option<&[String]>,
     ) {
         let registered: HashSet<String> = engine.list_tables().unwrap_or_default().into_iter().collect();
 
@@ -1060,7 +1092,8 @@ impl SqlHandler {
         let probe_interval = cold_probe_interval_ms();
 
         for topic_meta in topics {
-            if Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, false).await {
+            let refresh = reads.is_none_or(|r| r.contains(&Self::sanitize_table_name(&topic_meta.name)));
+            if Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, refresh, false).await {
                 continue;
             }
             // Something is missing: register it alone, from the topic and the
@@ -1075,7 +1108,7 @@ impl SqlHandler {
                 }
             };
             let registered = engine.list_tables().unwrap_or_default().into_iter().collect();
-            Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, true).await;
+            Self::register_topic(state, engine, &topic_meta, &registered, probe_interval, refresh, true).await;
         }
     }
 
@@ -1089,6 +1122,7 @@ impl SqlHandler {
         topic_meta: &chronik_common::metadata::traits::TopicMetadata,
         registered: &HashSet<String>,
         probe_interval: u64,
+        refresh: bool,
         write: bool,
     ) -> bool {
         let topic = &topic_meta.name;
@@ -1098,10 +1132,10 @@ impl SqlHandler {
 
         // The typed columns this topic projects (issue #73), from its config,
         // or provisional ones until its first Parquet file stores them.
-        let provisional = provisional_config(state, topic, &topic_meta.config.config, probe_interval).await;
-        let (projected, _) = chronik_columnar::projection::effective_columns(
-            provisional.as_ref().unwrap_or(&topic_meta.config.config),
-        );
+        let provisional = provisional_config(state, topic, &topic_meta.config.config, probe_interval, refresh).await;
+        let column_config = provisional.as_ref().unwrap_or(&topic_meta.config.config);
+        let (projected, _) = chronik_columnar::projection::effective_columns(column_config);
+        let untyped = chronik_columnar::projection::untyped_columns(column_config);
         let projection_fp = chronik_columnar::projection::fingerprint(&projected);
 
         // ============================================================
@@ -1252,7 +1286,7 @@ impl SqlHandler {
         } else {
             None
         };
-        let view_cols = view_columns(&projected, cold_schema.as_deref());
+        let view_cols = view_columns(&projected, &untyped, cold_schema.as_deref());
         let composition = ViewComposition {
             has_hot,
             has_cold,
@@ -1335,7 +1369,7 @@ impl SqlHandler {
 
         // v2.2.22: Dynamically register topics with Parquet data before query execution
         // This ensures all columnar-enabled topics are available as SQL tables
-        Self::ensure_topics_registered(state, engine).await;
+        Self::ensure_topics_registered(state, engine, referenced_base_tables(query).as_deref()).await;
 
         // A repeated aggregate is answered from per-segment parts where it can
         // be (`sql_result_cache`); everything else runs as before.
@@ -2109,7 +2143,7 @@ pub async fn list_tables(State(state): State<UnifiedApiState>) -> impl IntoRespo
     // Tables are registered lazily, by the first query that needs them; without
     // this a node that had not been queried since boot listed no tables at all
     // (signal-stream: `{"tables":[]}` while `SELECT ... FROM default_logs` worked).
-    SqlHandler::ensure_topics_registered(&state, engine).await;
+    SqlHandler::ensure_topics_registered(&state, engine, Some(&[])).await;
     let tables = engine.list_registered_topics().await;
 
     let response = ListTablesResponse {
@@ -2158,7 +2192,9 @@ pub async fn describe_table(
         }
     };
 
-    SqlHandler::ensure_topics_registered(&state, engine).await;
+    let lower = table.to_ascii_lowercase();
+    let base = lower.strip_suffix("_hot").or_else(|| lower.strip_suffix("_cold")).unwrap_or(&lower);
+    SqlHandler::ensure_topics_registered(&state, engine, Some(&[base.to_string()])).await;
     match engine.get_table_schema(&table).await {
         Ok(schema) => {
             let columns: Vec<ColumnInfo> = schema
@@ -2212,7 +2248,8 @@ pub(super) fn arrow_value_to_json(
 ) -> serde_json::Value {
     use chronik_columnar::datafusion::arrow::array::*;
 
-    if column.is_null(row_idx) {
+    // A column of type Null has no validity bits: every row is null.
+    if column.is_null(row_idx) || column.data_type().is_null() {
         return serde_json::Value::Null;
     }
 
@@ -2276,6 +2313,25 @@ pub(super) fn arrow_value_to_json(
         return serde_json::Value::Number(arr.value(row_idx).into());
     }
 
+    // Lists as JSON arrays and structs as objects, their values as above
+    // (#240: they were Arrow's display text, `[502]` for a list of strings).
+    let array_of = |items: ArrayRef| (0..items.len()).map(|i| arrow_value_to_json(&items, i)).collect::<Vec<_>>();
+    let any = column.as_any();
+    let items = any
+        .downcast_ref::<ListArray>()
+        .map(|a| a.value(row_idx))
+        .or_else(|| any.downcast_ref::<LargeListArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<FixedSizeListArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<ListViewArray>().map(|a| a.value(row_idx)))
+        .or_else(|| any.downcast_ref::<LargeListViewArray>().map(|a| a.value(row_idx)));
+    if let Some(items) = items {
+        return serde_json::Value::Array(array_of(items));
+    }
+    if let Some(arr) = any.downcast_ref::<StructArray>() {
+        let fields = arr.column_names().into_iter().zip(arr.columns());
+        return serde_json::Value::Object(fields.map(|(n, c)| (n.to_string(), arrow_value_to_json(c, row_idx))).collect());
+    }
+
     // Fallback: try to use Arrow's display format for the specific row
     use chronik_columnar::datafusion::arrow::util::display::ArrayFormatter;
     if let Ok(formatter) = ArrayFormatter::try_new(column.as_ref(), &Default::default()) {
@@ -2290,6 +2346,38 @@ mod tests {
 
     fn parse_request(json: &str) -> SqlRequest {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// #240: list columns are JSON arrays, whatever they hold.
+    #[tokio::test]
+    async fn lists_and_structs_are_json() {
+        let engine = chronik_columnar::ColumnarQueryEngine::new();
+        for (sql, want) in [
+            (r"regexp_match('code=502','code=(\d+)')", serde_json::json!(["502"])),
+            (r"regexp_match('x','code=(\d+)')", serde_json::json!(null)),
+            ("string_to_array('a,b\"c', ',')", serde_json::json!(["a", "b\"c"])),
+            ("make_array(1, NULL, 3)", serde_json::json!([1, null, 3])),
+            ("make_array(make_array(1.5), make_array(2.0))", serde_json::json!([[1.5], [2.0]])),
+            ("named_struct('a', 1, 'b', make_array('x'))", serde_json::json!({"a": 1, "b": ["x"]})),
+            (r"regexp_matches('a=1, b=22', '(\w)=(\d+)')", serde_json::json!(["a", "1", "b", "22"])),
+            (r"regexp_matches('a=1, b=22', '\d+')", serde_json::json!(["1", "22"])),
+            (r"regexp_matches('Err err', 'ERR', 'gi')", serde_json::json!(["Err", "err"])),
+            (r"regexp_matches('none', '\d+')", serde_json::json!([])),
+            (r"regexp_matches(NULL, '\d+')", serde_json::json!(null)),
+            (r"cardinality(regexp_matches('1 2 3', '\d'))", serde_json::json!(3)),
+            ("NULL", serde_json::json!(null)),
+        ] {
+            let batches = engine.execute_sql(&format!("SELECT {sql} AS v")).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(arrow_value_to_json(batches[0].column(0), 0), want, "{sql}");
+        }
+        assert!(engine.execute_sql("SELECT regexp_matches('a', '(')").await.is_err(), "a bad pattern is an error");
+        // Over a column, a row at a time.
+        let batches = engine
+            .execute_sql(r"SELECT regexp_matches(t, '\d') AS v FROM (VALUES ('1x2'), ('x'), (NULL)) AS s(t)")
+            .await
+            .unwrap();
+        let got: Vec<_> = (0..3).map(|i| arrow_value_to_json(batches[0].column(0), i)).collect();
+        assert_eq!(got, [serde_json::json!(["1", "2"]), serde_json::json!([]), serde_json::json!(null)]);
     }
 
     #[test]
@@ -2792,7 +2880,7 @@ mod cold_json_column_tests {
     #[test]
     fn the_fingerprint_tracks_the_column_set_not_its_order() {
         use chronik_columnar::projection::parse_columns;
-        let fp = |list: &str| view_columns_fingerprint(&view_columns(&parse_columns(list).unwrap(), None));
+        let fp = |list: &str| view_columns_fingerprint(&view_columns(&parse_columns(list).unwrap(), &[], None));
         assert_eq!(fp("sev;n:int64"), fp("n:int64;sev"));
         assert_ne!(fp("sev;n:int64"), fp("sev;n:int64;grp"), "a column gained");
         assert_ne!(fp("sev;n:int64"), fp("sev;n:float64"), "a column retyped");
@@ -2811,7 +2899,7 @@ mod cold_json_column_tests {
             Field::new("svc", DataType::Utf8, true),
             Field::new("legacy", DataType::Int64, true),
         ]);
-        let cols = view_columns(&parse_columns("svc:/resource/service.name;ts:timestamp:/t").unwrap(), Some(&cold));
+        let cols = view_columns(&parse_columns("svc:/resource/service.name;ts:timestamp:/t").unwrap(), &[], Some(&cold));
         let got: Vec<(&str, JsonColKind, &str)> =
             cols.iter().map(|c| (c.name.as_str(), c.kind, c.hot_expr.as_str())).collect();
         assert_eq!(

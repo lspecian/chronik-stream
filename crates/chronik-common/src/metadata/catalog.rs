@@ -63,6 +63,9 @@ pub enum ConfigChange {
     Replace(BTreeMap<String, String>),
     /// IncrementalAlterConfigs: set some keys, remove others.
     Incremental { set: BTreeMap<String, String>, delete: Vec<String> },
+    /// Set one key if it still holds `expected` (`None`: is not set), else
+    /// change nothing. For a value computed from the one it replaces.
+    SetIf { key: String, expected: Option<String>, value: String },
 }
 
 /// One partition's change in a [`CatalogCommand::SetAssignments`] batch.
@@ -680,6 +683,12 @@ impl CatalogState {
                     config.config.remove(&key);
                 }
                 set.into_iter().try_for_each(|(k, v)| set_config(&mut config, k, v))
+            }
+            ConfigChange::SetIf { key, expected, value } => {
+                if config.config.get(&key) != expected.as_ref() {
+                    return CatalogResult::Ok;
+                }
+                set_config(&mut config, key, value)
             }
         };
         if let Err(e) = result {
@@ -1335,6 +1344,24 @@ mod tests {
         let c = &s.topic("t").unwrap().config;
         assert_eq!((c.retention_ms, c.segment_bytes, c.config.len()), (None, 2048, 0));
         assert_eq!(c.partition_count, 1, "structural fields survive a replace");
+    }
+
+    /// A value computed from the one it replaces is refused once that one is
+    /// gone, and leaves the other keys alone.
+    #[test]
+    fn a_config_key_is_set_only_over_the_value_it_was_computed_from() {
+        let (mut s, mut i) = with_brokers(1);
+        run(&mut s, &mut i, create("t", 1, 1));
+        let mut set_if = |s: &mut CatalogState, expected: Option<&str>, value: &str| {
+            let change = ConfigChange::SetIf { key: "k".into(), expected: expected.map(String::from), value: value.into() };
+            let r = run(s, &mut i, CatalogCommand::AlterTopicConfig { name: "t".into(), change, timestamp_ms: 0 });
+            assert_eq!(r, CatalogResult::Ok);
+            s.topic("t").unwrap().config.config.get("k").cloned()
+        };
+        assert_eq!(set_if(&mut s, None, "a").as_deref(), Some("a"));
+        assert_eq!(set_if(&mut s, None, "b").as_deref(), Some("a"), "set meanwhile");
+        assert_eq!(set_if(&mut s, Some("x"), "b").as_deref(), Some("a"));
+        assert_eq!(set_if(&mut s, Some("a"), "b").as_deref(), Some("b"));
     }
 
     #[test]

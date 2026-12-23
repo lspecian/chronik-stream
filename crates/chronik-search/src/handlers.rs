@@ -993,19 +993,18 @@ fn segment_in_window(seg: &chronik_storage::segment_index::SegmentMetadata, (lo,
     seg.max_timestamp <= 0 || (seg.max_timestamp >= lo && seg.min_timestamp <= hi)
 }
 
-/// Whether an archived segment can hold a record whose timestamp, by the
-/// second as sorts compare it (`crate::sort`), ties or beats `floor` (epoch
-/// ms) in a descending (`desc`) or ascending record-time sort. A segment
+/// Whether an archived segment can hold a record whose timestamp ties or
+/// beats `floor` (epoch ms) in a descending (`desc`) or ascending record-time
+/// sort. A segment
 /// whose catalogue entry has no timestamps (0) always can.
 fn archive_can_reach(seg: &chronik_storage::segment_index::SegmentMetadata, floor: f64, desc: bool) -> bool {
     if seg.max_timestamp <= 0 {
         return true;
     }
-    let second = |ms: i64| (ms.div_euclid(1000) * 1000) as f64;
     if desc {
-        second(seg.max_timestamp) >= floor
+        seg.max_timestamp as f64 >= floor
     } else {
-        second(seg.min_timestamp) <= floor
+        seg.min_timestamp as f64 <= floor
     }
 }
 
@@ -4163,13 +4162,12 @@ mod search_limit_tests {
         assert!(!segment_in_window(&seg(100, 199), (0, 99)));
         assert!(segment_in_window(&seg(0, 0), (200, 300)), "unknown timestamps are searched");
 
-        // A record-time sort's floor, by the second: an archive of records
-        // 10.000–10.999 s ties a floor of 10 s either way.
+        // A record-time sort's floor, to the millisecond.
         let s = seg(10_000, 10_999);
-        assert!(archive_can_reach(&s, 10_000.0, true));
+        assert!(archive_can_reach(&s, 10_999.0, true));
         assert!(!archive_can_reach(&s, 11_000.0, true));
         assert!(archive_can_reach(&s, 10_000.0, false));
-        assert!(!archive_can_reach(&s, 9_000.0, false));
+        assert!(!archive_can_reach(&s, 9_999.0, false));
         assert!(archive_can_reach(&seg(0, 0), 1e15, true), "unknown timestamps are searched");
     }
 

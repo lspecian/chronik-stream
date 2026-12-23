@@ -515,6 +515,24 @@ pub trait MetadataStore: Send + Sync {
     async fn get_topic(&self, name: &str) -> Result<Option<TopicMetadata>>;
     async fn list_topics(&self) -> Result<Vec<TopicMetadata>>;
     async fn update_topic(&self, name: &str, config: TopicConfig) -> Result<TopicMetadata>;
+    /// Set one config key of a topic if it still holds `expected` (`None`: is
+    /// not set), leaving every other key as it is. Returns the topic after:
+    /// the caller tells from the key's value whether its own was taken.
+    async fn set_topic_config_if(
+        &self,
+        name: &str,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<TopicMetadata> {
+        let topic = self.get_topic(name).await?.ok_or_else(|| MetadataError::NotFound(name.to_string()))?;
+        if topic.config.config.get(key).map(String::as_str) != expected {
+            return Ok(topic);
+        }
+        let mut config = topic.config;
+        config.config.insert(key.to_string(), value.to_string());
+        self.update_topic(name, config).await
+    }
     async fn delete_topic(&self, name: &str) -> Result<()>;
     
     // Segment operations (Tantivy indexes)

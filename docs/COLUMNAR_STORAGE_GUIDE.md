@@ -243,18 +243,21 @@ Which columns a topic projects is set by topic configs:
 
 - **`auto`** infers the top-level fields of the values (up to 64) and projects
   each as its JSON type; nested objects and arrays become their JSON text. The
-  list is kept in the topic config as `columnar.json_schema` and only grows: a
-  field first seen later is added; a field keeps the type it was first given.
-  A type is decided from every record of the topic's first Parquet write,
-  whatever order they came in: a field that is a number in some records and an
-  object or array in others is numeric (`float64` if any number has a
-  fraction or exponent), its structured values NULL, so a metrics `value`
-  sums whether a gauge or a histogram came first; `null` does not count; any
-  other mix (number and text, boolean and number, ...) is text. Until that
-  first write (30–60 s), the fields are inferred the same way from the
-  records in the hot buffer, so a new topic answers `SELECT name, value` at
-  once. A field whose first records were all objects stays text: declare it
-  (`columnar.columns=value:float64`) for a fixed type.
+  list is kept in the topic config as `columnar.json_schema`. A field first
+  seen later is added, and a known field's type widens to hold what arrives,
+  whichever partition or order it arrives in: a field that is a number in some
+  records and an object or array in others is numeric (`float64` if any number
+  has a fraction or exponent), its structured values NULL, so a metrics
+  `value` sums whether a gauge or a histogram came first. A field that has
+  only been `null` has no type yet: it reads as NULL, compares with anything,
+  and takes the type of its first value. Any other mix (number and text,
+  boolean and number, ...) is text when a topic's first Parquet write holds
+  both; a column already numeric or boolean keeps its type when text arrives
+  later, and reads the text as NULL. Parquet files written under an earlier
+  type answer from the message value, more slowly. Fields not yet stored
+  (each Parquet write stores its own, 30–60 s after the records) are inferred
+  from the hot buffer, so a new topic, or a new field, answers at once.
+  Declare a column (`columnar.columns=value:float64`) for a fixed type.
 - **`otlp-logs`** projects one OpenTelemetry log record per message:
   `timestamp`, `observed_timestamp` (timestamp), `severity`, `severity_text`,
   `severity_number` (int64), `body`, `service_name` (from
@@ -548,6 +551,7 @@ DataFusion provides extensive SQL support:
 - Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, etc.
 - String: `CONCAT`, `LENGTH`, `LOWER`, `UPPER`, `TRIM`, etc.
 - JSON: `json_extract_string`, `json_extract_int`, `json_extract_float`, `json_extract`, `json_project_*` (see Projected Columns)
+- Regular expressions: `regexp_matches(text, pattern [, flags])` returns every match as a list (the capture groups of each, or the whole match when the pattern has none; empty when nothing matches). `regexp_match` returns the first. Lists are JSON arrays in the response.
 - Time: `DATE_TRUNC`, `EXTRACT`, `TO_TIMESTAMP`, etc.
 
 See [DataFusion SQL Reference](https://datafusion.apache.org/user-guide/sql/index.html) for full documentation.
