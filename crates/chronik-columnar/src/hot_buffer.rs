@@ -23,27 +23,29 @@
 //!
 //! ```bash
 //! CHRONIK_HOT_BUFFER_ENABLED=true           # default: true
-//! CHRONIK_HOT_BUFFER_MAX_RECORDS=100000     # default: 100,000 per partition
+//! CHRONIK_HOT_BUFFER_MAX_BYTES=2GB          # per node; default: 1/16 of the memory, at most 512MB
+//! CHRONIK_HOT_BUFFER_MAX_RECORDS=100000     # per partition of a topic without Parquet
 //! CHRONIK_HOT_BUFFER_REFRESH_MS=1000        # default: 1000ms
 //! ```
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 // Use DataFusion's re-exported arrow types to avoid version conflicts
 // DataFusion 44 uses arrow 53.x, while direct arrow deps are 54.x
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, Int32Array, Int64Array, Int8Array, RecordBatch,
-    StringBuilder, TimestampMillisecondBuilder,
+    StringBuilder, TimestampMillisecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
-use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::datasource::{TableProvider, TableType};
 use datafusion::logical_expr::{Operator, TableProviderFilterPushDown};
 use datafusion::error::Result as DFResult;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -56,35 +58,47 @@ use chronik_wal::{WalManager, WalRecord};
 // WAL batch decoding
 // ============================================================================
 
-/// One record of a WAL batch, as the hot buffer needs it.
-#[derive(Debug, Clone)]
-pub struct WalBatchRecord {
+/// One record of a WAL batch, as the hot buffer needs it, in the batch's own
+/// bytes: it is copied once, into its column.
+#[derive(Debug, Clone, Copy)]
+pub struct WalRow<'a> {
     pub offset: i64,
     pub timestamp_ms: i64,
     /// 0 = CreateTime, 1 = LogAppendTime.
     pub timestamp_type: i8,
-    pub key: Option<Vec<u8>>,
-    pub value: Vec<u8>,
+    pub key: Option<&'a [u8]>,
+    pub value: &'a [u8],
 }
 
-/// Decodes a V2 WAL payload (`flags`, `canonical_data`) into its records.
+/// Hands each record of a V2 WAL payload (`flags`, `canonical_data`) to the
+/// function given, in offset order.
 ///
 /// The payload is a Kafka batch or a bincode `CanonicalRecord`
 /// (`chronik_wal::WAL_FLAG_KAFKA_BATCH`); decoding either needs
 /// chronik-storage, which depends on this crate, so the server passes
 /// chronik-storage's decoder in.
 pub type WalBatchDecoder =
-    Arc<dyn Fn(u8, &[u8]) -> Result<Vec<WalBatchRecord>> + Send + Sync>;
+    Arc<dyn Fn(u8, &[u8], &mut dyn FnMut(WalRow<'_>)) -> Result<()> + Send + Sync>;
+
+/// Hot rows' memory when nothing says otherwise; the server passes a share of
+/// the memory it may use.
+pub const DEFAULT_MAX_BYTES: usize = 512 << 20;
 
 /// Configuration for the hot buffer
 #[derive(Debug, Clone)]
 pub struct HotBufferConfig {
     /// Whether hot buffer is enabled
     pub enabled: bool,
-    /// Maximum individual Kafka messages to include in hot buffer per partition.
-    /// Each WAL batch may contain 100-2000 messages. This limit applies to
-    /// the total message count, not the number of WAL batches.
+    /// Newest messages kept per partition of a topic that is not written to
+    /// Parquet: the hot buffer is all `/_sql` has of it. A topic that is
+    /// (`columnar.enabled`) keeps every record waiting for Parquet, within
+    /// `max_bytes`. 0 keeps nothing of either.
     pub max_records_per_partition: usize,
+    /// Memory for hot rows on this node, over every topic queried lately. A
+    /// partition nearing it is written to Parquet early ([`EarlyFlush`]); at
+    /// it, a partition's newest records wait until that has made room, so what
+    /// a query sees of a partition has no holes (#247).
+    pub max_bytes: usize,
     /// Refresh interval in milliseconds (how often to check for new records)
     pub refresh_interval_ms: u64,
 }
@@ -99,6 +113,10 @@ impl Default for HotBufferConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100_000),
+            max_bytes: std::env::var("CHRONIK_HOT_BUFFER_MAX_BYTES")
+                .ok()
+                .and_then(|_| chronik_common::env::bytes("CHRONIK_HOT_BUFFER_MAX_BYTES"))
+                .map_or(DEFAULT_MAX_BYTES, |b| b as usize),
             refresh_interval_ms: std::env::var("CHRONIK_HOT_BUFFER_REFRESH_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -123,25 +141,117 @@ impl TopicPartition {
     }
 }
 
-/// Cached RecordBatch for a topic-partition
+/// Rows of one partition read from the WAL in one go, in offset order.
 #[derive(Debug, Clone)]
-pub struct CachedBatch {
-    /// The Arrow RecordBatch containing hot data
-    pub batch: RecordBatch,
-    /// The minimum offset in this batch
-    pub min_offset: i64,
-    /// The maximum offset in this batch
-    pub max_offset: i64,
-    /// Number of records in the batch
-    pub record_count: usize,
-    /// Last refresh timestamp (Unix millis)
-    pub last_refresh_ms: u64,
-    /// The flushed offset the batch was read above: it holds the
-    /// partition's records after this offset (all of them, up to the
-    /// buffer's cap), and Parquet holds the ones up to it. `None`: read from
-    /// the start, nothing had been flushed.
-    pub bound: Option<i64>,
+struct HotChunk {
+    batch: RecordBatch,
+    first: i64,
+    last: i64,
+    bytes: usize,
 }
+
+/// One partition's hot rows: its records above `bound`, in offset order.
+///
+/// Kept between queries and only added to: a refresh reads what the log
+/// gained since `last` instead of everything unflushed again. Up to v2.23.9
+/// it was one batch of at most the newest 100,000 records, read anew by a
+/// query every second.
+#[derive(Debug, Default)]
+struct HotPartition {
+    chunks: Vec<HotChunk>,
+    /// Parquet serves up to here (and nothing is served below the log start);
+    /// `None`: nothing flushed.
+    bound: Option<i64>,
+    /// The WAL's truncation epoch the rows were read in.
+    epoch: u64,
+    refreshed_ms: u64,
+    /// When a query last read it.
+    used_ms: u64,
+    bytes: usize,
+}
+
+impl HotPartition {
+    fn last(&self) -> Option<i64> {
+        self.chunks.last().map(|c| c.last)
+    }
+
+    fn rows(&self) -> usize {
+        self.chunks.iter().map(|c| c.batch.num_rows()).sum()
+    }
+
+    /// Drop the rows at or below `bound`.
+    fn trim_to(&mut self, bound: i64) {
+        self.chunks.retain(|c| c.last > bound);
+        if let Some(c) = self.chunks.first_mut().filter(|c| c.first <= bound) {
+            let below = offsets_of(&c.batch).map_or(0, |o| o.values().partition_point(|&o| o <= bound));
+            c.drop_front(below);
+        }
+    }
+
+    /// Drop the oldest rows until at most `max` are left.
+    fn trim_rows(&mut self, max: usize) {
+        let mut extra = self.rows().saturating_sub(max);
+        while extra > 0 {
+            let first = &mut self.chunks[0];
+            if first.batch.num_rows() <= extra {
+                extra -= first.batch.num_rows();
+                self.chunks.remove(0);
+            } else {
+                first.drop_front(extra);
+                extra = 0;
+            }
+        }
+    }
+
+    /// Add newer rows, joined to the last chunk while that is small: a slow
+    /// topic gains a few rows per refresh.
+    fn push(&mut self, chunk: HotChunk) -> Result<()> {
+        if let Some(last) = self.chunks.last_mut().filter(|l| l.batch.num_rows() < CHUNK_MESSAGES / 2) {
+            let schema = last.batch.schema();
+            last.batch = datafusion::arrow::compute::concat_batches(&schema, [&last.batch, &chunk.batch])?;
+            last.last = chunk.last;
+            last.bytes += chunk.bytes;
+        } else {
+            self.chunks.push(chunk);
+        }
+        Ok(())
+    }
+}
+
+impl HotChunk {
+    fn drop_front(&mut self, rows: usize) {
+        let kept = self.batch.num_rows() - rows;
+        self.bytes = self.bytes * kept / self.batch.num_rows().max(1);
+        self.batch = self.batch.slice(rows, kept);
+        if let Some(first) = offsets_of(&self.batch).filter(|o| !o.is_empty()).map(|o| o.value(0)) {
+            self.first = first;
+        }
+    }
+}
+
+fn offsets_of(batch: &RecordBatch) -> Option<&Int64Array> {
+    batch.column_by_name("_offset").and_then(|c| c.as_any().downcast_ref())
+}
+
+/// Messages read from the WAL per step (a batch is never split, so a step may
+/// return a little more).
+const CHUNK_MESSAGES: usize = 8_192;
+/// And at most this many bytes of them (always one batch).
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// Hot rows not read by any query for this long are dropped; the next query
+/// reads them from the WAL again.
+const IDLE_MS: u64 = 60_000;
+
+/// Writes a partition's records to Parquet before the indexer's next run
+/// would, to make room in the hot buffer. Must not block.
+pub trait EarlyFlush: Send + Sync {
+    fn request(&self, topic: &str, partition: i32);
+}
+
+/// A partition's hot rows worth writing early: fewer would leave Parquet with
+/// many small files (Kudu's KUDU-2318).
+const EARLY_FLUSH_BYTES: usize = 64 << 20;
 
 /// What the hot buffer serves for one topic at one moment, and where Parquet
 /// takes over: for each partition with a bound, the hot table holds its
@@ -166,17 +276,6 @@ pub struct TopicHotSnapshot {
     pub generation: u64,
 }
 
-/// Simple record representation for conversion to Arrow
-struct HotRecord {
-    topic: String,
-    partition: i32,
-    offset: i64,
-    timestamp_ms: i64,
-    timestamp_type: i8,
-    key: Option<Vec<u8>>,
-    value: Vec<u8>,
-}
-
 // ============================================================================
 // PartitionedMemTable: custom TableProvider with _partition filter pushdown
 // ============================================================================
@@ -192,12 +291,12 @@ struct HotRecord {
 #[derive(Debug, Clone)]
 pub struct PartitionedMemTable {
     schema: SchemaRef,
-    partition_batches: HashMap<i32, RecordBatch>,
+    partition_batches: HashMap<i32, Vec<RecordBatch>>,
 }
 
 impl PartitionedMemTable {
     /// Create a new partitioned mem table from per-partition batches.
-    pub fn new(schema: SchemaRef, partition_batches: HashMap<i32, RecordBatch>) -> Self {
+    pub fn new(schema: SchemaRef, partition_batches: HashMap<i32, Vec<RecordBatch>>) -> Self {
         Self { schema, partition_batches }
     }
 
@@ -223,26 +322,29 @@ impl PartitionedMemTable {
     pub fn values_after<'a>(&'a self, seen: &mut HashMap<i32, i64>, max: usize) -> Vec<&'a [u8]> {
         let mut out = Vec::new();
         for p in self.partitions() {
-            let batch = &self.partition_batches[&p];
-            let column = |name: &str| batch.column_by_name(name).map(|c| c.as_any());
-            let (Some(offsets), Some(values)) = (
-                column("_offset").and_then(|c| c.downcast_ref::<Int64Array>()),
-                column("_value").and_then(|c| c.downcast_ref::<BinaryArray>()),
-            ) else {
+            let batches = &self.partition_batches[&p];
+            let Some(last) = batches.last().and_then(offsets_of).and_then(|o| o.values().last().copied()) else {
                 continue;
             };
-            let Some(last) = offsets.len().checked_sub(1).map(|i| offsets.value(i)) else { continue };
             // Behind what was seen: another topic of this name, from the start.
             let from = seen.get(&p).copied().filter(|&s| s <= last).unwrap_or(-1);
-            let start = offsets.values().partition_point(|&o| o <= from);
-            for i in start..offsets.len() {
-                if out.len() == max {
-                    return out;
+            for batch in batches {
+                let (Some(offsets), Some(values)) = (
+                    offsets_of(batch),
+                    batch.column_by_name("_value").and_then(|c| c.as_any().downcast_ref::<BinaryArray>()),
+                ) else {
+                    continue;
+                };
+                let start = offsets.values().partition_point(|&o| o <= from);
+                for i in start..offsets.len() {
+                    if out.len() == max {
+                        return out;
+                    }
+                    if !values.is_null(i) {
+                        out.push(values.value(i));
+                    }
+                    seen.insert(p, offsets.value(i));
                 }
-                if !values.is_null(i) {
-                    out.push(values.value(i));
-                }
-                seen.insert(p, offsets.value(i));
             }
         }
         out
@@ -257,7 +359,7 @@ impl TableProvider for PartitionedMemTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         _limit: Option<usize>,
@@ -267,22 +369,30 @@ impl TableProvider for PartitionedMemTable {
 
         let batches: Vec<RecordBatch> = if target_partitions.is_empty() {
             // No partition filter — scan all
-            self.partition_batches.values().cloned().collect()
+            self.partition_batches.values().flatten().cloned().collect()
         } else {
             target_partitions.iter()
                 .filter_map(|p| self.partition_batches.get(p))
+                .flatten()
                 .cloned()
                 .collect()
         };
 
         debug!(
-            "PartitionedMemTable scan: {} target partitions, {} of {} batches selected",
+            "PartitionedMemTable scan: {} target partitions, {} batches of {} partitions",
             if target_partitions.is_empty() { "all".to_string() } else { format!("{:?}", target_partitions) },
             batches.len(),
             self.partition_batches.len()
         );
 
-        MemorySourceConfig::try_new_exec(&[batches], self.schema.clone(), projection.cloned())
+        // Large scans over several threads, one share of the batches each.
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let shares = (rows / (8 * CHUNK_MESSAGES)).clamp(1, state.config().target_partitions().max(1)).min(batches.len().max(1));
+        let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); shares];
+        for (i, batch) in batches.into_iter().enumerate() {
+            parts[i % shares].push(batch);
+        }
+        MemorySourceConfig::try_new_exec(&parts, self.schema.clone(), projection.cloned())
             .map(|e| e as Arc<dyn ExecutionPlan>)
     }
 
@@ -527,8 +637,12 @@ fn scalar_to_i32(scalar: &datafusion::scalar::ScalarValue) -> Option<i32> {
 pub struct HotDataBuffer {
     /// WAL manager to read recent records from
     wal_manager: Arc<WalManager>,
-    /// Cached batches per topic-partition
-    cache: DashMap<TopicPartition, CachedBatch>,
+    /// The rows held, per partition. The lock is held while a query brings
+    /// one up to date, so queries at once read the log once.
+    partitions: DashMap<TopicPartition, Arc<tokio::sync::Mutex<HotPartition>>>,
+    /// Bytes of rows held over all partitions.
+    held_bytes: std::sync::atomic::AtomicUsize,
+    early_flush: std::sync::OnceLock<Arc<dyn EarlyFlush>>,
     /// Configuration
     config: HotBufferConfig,
     /// Highest offset per topic-partition already written to Parquet
@@ -550,7 +664,9 @@ impl HotDataBuffer {
         Self {
             wal_manager,
             decoder,
-            cache: DashMap::new(),
+            partitions: DashMap::new(),
+            held_bytes: Default::default(),
+            early_flush: std::sync::OnceLock::new(),
             config,
             flushed_offsets: DashMap::new(),
             flush_generations: DashMap::new(),
@@ -562,6 +678,12 @@ impl HotDataBuffer {
     /// record below it. A second call is ignored.
     pub fn attach_log_starts(&self, source: Arc<dyn crate::LogStartSource>) {
         let _ = self.log_starts.set(source);
+    }
+
+    /// Who writes a partition to Parquet early when the buffer needs room. A
+    /// second call is ignored.
+    pub fn attach_early_flush(&self, flush: Arc<dyn EarlyFlush>) {
+        let _ = self.early_flush.set(flush);
     }
 
     /// The topic's flush generation. It moves before any of the topic's
@@ -598,75 +720,9 @@ impl HotDataBuffer {
         ])
     }
 
-    /// Get the hot data as a MemTable for DataFusion
-    ///
-    /// Returns None if the topic-partition has no hot data or hot buffer is disabled.
-    /// Uses cached RecordBatch when available and fresh (within refresh_interval_ms).
-    pub async fn get_mem_table(&self, topic: &str, partition: i32) -> Result<Option<MemTable>> {
-        if !self.config.enabled {
-            return Ok(None);
-        }
-
-        let tp = TopicPartition::new(topic, partition);
-        let now_ms = Self::current_time_ms();
-
-        // Check cache first — return cached batch if fresh
-        if let Some(cached) = self.cache.get(&tp) {
-            if now_ms.saturating_sub(cached.last_refresh_ms) < self.config.refresh_interval_ms {
-                let schema = Arc::new(Self::hot_buffer_schema());
-                let mem_table = MemTable::try_new(schema, vec![vec![cached.batch.clone()]])?;
-                trace!(
-                    "Cache hit for {}-{}: {} records, age={}ms",
-                    topic, partition, cached.record_count,
-                    now_ms.saturating_sub(cached.last_refresh_ms)
-                );
-                return Ok(Some(mem_table));
-            }
-        }
-
-        // Cache miss or stale — read from WAL
-        let flushed_offset = self.flushed_offsets.get(&tp).map(|v| *v);
-        let hot_records = self
-            .read_hot_records(topic, partition, flushed_offset)
-            .await
-            .map_err(|e| anyhow!("Failed to read WAL records: {}", e))?;
-
-        if hot_records.is_empty() {
-            debug!(
-                "No hot data for {}-{} (flushed_offset={:?})",
-                topic, partition, flushed_offset
-            );
-            self.cache.remove(&tp);
-            return Ok(None);
-        }
-
-        let batch = self.records_to_batch(&hot_records)?;
-
-        // Store in cache
-        let cached = CachedBatch {
-            batch: batch.clone(),
-            min_offset: hot_records.first().map(|r| r.offset).unwrap_or(0),
-            max_offset: hot_records.last().map(|r| r.offset).unwrap_or(0),
-            record_count: hot_records.len(),
-            last_refresh_ms: now_ms,
-            bound: flushed_offset,
-        };
-        debug!(
-            "Cache refresh for {}-{}: {} records, offsets {}..{}",
-            topic, partition, cached.record_count, cached.min_offset, cached.max_offset,
-        );
-        self.cache.insert(tp, cached);
-
-        let schema = Arc::new(Self::hot_buffer_schema());
-        let mem_table = MemTable::try_new(schema, vec![vec![batch]])?;
-
-        Ok(Some(mem_table))
-    }
-
     /// Get hot data for all partitions of a topic
     ///
     /// Returns a combined MemTable containing data from all partitions.
-    /// Uses cached RecordBatch per partition when available and fresh.
     pub async fn get_topic_mem_table(&self, topic: &str) -> Result<Option<PartitionedMemTable>> {
         Ok(self.snapshot_topic(topic).await?.table)
     }
@@ -687,31 +743,25 @@ impl HotDataBuffer {
             .map(|tp| tp.partition)
             .collect();
 
-        let now_ms = Self::current_time_ms();
-        let mut partition_batches: HashMap<i32, RecordBatch> = HashMap::new();
-        let mut cache_hits = 0u32;
-        let mut cache_misses = 0u32;
-
-        for partition in partitions {
-            let tp = TopicPartition::new(topic, partition);
-
-            // Check cache first
-            if let Some(cached) = self.cache.get(&tp) {
-                if now_ms.saturating_sub(cached.last_refresh_ms) < self.config.refresh_interval_ms {
-                    partition_batches.insert(partition, cached.batch.clone());
-                    // -1: nothing flushed, the hot rows start at the
-                    // beginning and Parquet serves none of the partition.
-                    snapshot.bounds.insert(partition, cached.bound.unwrap_or(-1));
-                    cache_hits += 1;
-                    continue;
+        let mut partition_batches: HashMap<i32, Vec<RecordBatch>> = HashMap::new();
+        let refreshed = futures::future::join_all(partitions.into_iter().map(|partition| async move {
+            (partition, self.refreshed(&TopicPartition::new(topic, partition)).await)
+        }))
+        .await;
+        for (partition, result) in refreshed {
+            match result {
+                Ok((batches, bound)) => {
+                    // Bounded even when nothing is hot: everything up to the
+                    // bound is then in Parquet, and a listing from before the
+                    // flush that moved it does not hold it yet. -1: nothing
+                    // flushed, the hot rows start at the beginning and Parquet
+                    // serves none of the partition; a file a flush registers
+                    // after this snapshot holds records the hot rows have.
+                    snapshot.bounds.insert(partition, bound.unwrap_or(-1));
+                    if !batches.is_empty() {
+                        partition_batches.insert(partition, batches);
+                    }
                 }
-            }
-
-            // Cache miss or stale — read from WAL
-            cache_misses += 1;
-            let flushed_offset = self.flushed_offsets.get(&tp).map(|v| *v);
-            let hot_records = match self.read_hot_records(topic, partition, flushed_offset).await {
-                Ok(records) => records,
                 Err(e) => {
                     // A partition whose WAL was fully truncated after indexing
                     // has no hot data — its rows live in the cold table, all
@@ -721,41 +771,11 @@ impl HotDataBuffer {
                         "No WAL data for {}-{}: {} (serving remaining partitions)",
                         topic, partition, e
                     );
-                    continue;
                 }
-            };
-            // Bounded even when nothing is hot: everything up to the bound is
-            // then in Parquet, and a listing from before the flush that moved
-            // it does not hold it yet. -1: nothing flushed; a file a flush
-            // registers after this snapshot holds records the hot rows have.
-            snapshot.bounds.insert(partition, flushed_offset.unwrap_or(-1));
-
-            if hot_records.is_empty() {
-                continue;
             }
-
-            let batch = self.records_to_batch(&hot_records)?;
-
-            // Update cache
-            let cached = CachedBatch {
-                batch: batch.clone(),
-                min_offset: hot_records.first().map(|r| r.offset).unwrap_or(0),
-                max_offset: hot_records.last().map(|r| r.offset).unwrap_or(0),
-                record_count: hot_records.len(),
-                last_refresh_ms: now_ms,
-                bound: flushed_offset,
-            };
-            self.cache.insert(tp, cached);
-
-            partition_batches.insert(partition, batch);
         }
         // Read after every bound: it covers the flushes that moved them.
         snapshot.generation = self.flush_generation(topic);
-
-        debug!(
-            "Topic {} hot buffer: {} cache hits, {} misses, {} total partitions",
-            topic, cache_hits, cache_misses, partition_batches.len()
-        );
 
         if !partition_batches.is_empty() {
             let schema = Arc::new(Self::hot_buffer_schema());
@@ -764,26 +784,301 @@ impl HotDataBuffer {
         Ok(snapshot)
     }
 
-    /// Set the flushed offset for a topic-partition
+    /// The partition's rows, brought up to date if a refresh is due, and the
+    /// offset they were read above.
+    async fn refreshed(&self, tp: &TopicPartition) -> Result<(Vec<RecordBatch>, Option<i64>)> {
+        let cell = self.partitions.entry(tp.clone()).or_default().clone();
+        let mut p = cell.lock().await;
+        let now = Self::current_time_ms();
+        p.used_ms = now;
+        let epoch = self.wal_manager.truncation_epoch(&tp.topic, tp.partition);
+        let flushed = self.flushed_offsets.get(tp).map(|v| *v);
+        let due = now.saturating_sub(p.refreshed_ms) >= self.config.refresh_interval_ms
+            || p.epoch != epoch
+            || flushed.is_some_and(|f| p.bound.is_none_or(|b| f > b));
+        if due {
+            let read = self.refresh(tp, &mut p).await;
+            self.settle(&mut p);
+            chronik_monitoring::MetricsRecorder::set_sql_hot_bytes(self.held_bytes.load(Ordering::Relaxed) as u64);
+            read?;
+            p.refreshed_ms = now;
+        }
+        Ok((p.chunks.iter().map(|c| c.batch.clone()).collect(), p.bound))
+    }
+
+    /// Count the partition's rows as they are now towards the bytes held.
+    fn settle(&self, p: &mut HotPartition) {
+        let bytes: usize = p.chunks.iter().map(|c| c.bytes).sum();
+        if bytes >= p.bytes {
+            self.held_bytes.fetch_add(bytes - p.bytes, Ordering::Relaxed);
+        } else {
+            self.held_bytes.fetch_sub(p.bytes - bytes, Ordering::Relaxed);
+        }
+        p.bytes = bytes;
+    }
+
+    async fn refresh(&self, tp: &TopicPartition, p: &mut HotPartition) -> Result<()> {
+        let max = self.config.max_records_per_partition;
+        let source = self.log_starts.get();
+        let to_parquet = match source {
+            Some(source) => source.keeps_parquet(&tp.topic).await,
+            None => false,
+        };
+        loop {
+            let epoch = self.wal_manager.truncation_epoch(&tp.topic, tp.partition);
+            if p.epoch != epoch {
+                // The log was cut: rows held may be of records since replaced,
+                // and Parquet no longer holds all it did. Up to v2.23.9 the
+                // flushed offset stayed above the cut, hiding the records that
+                // replaced the removed ones until they were flushed.
+                p.chunks.clear();
+                // The cut holds this lock from before the epoch moves until
+                // the Parquet above it is gone too.
+                let lock = self.wal_manager.archive_lock(&tp.topic, tp.partition);
+                let _cut_done = lock.lock().await;
+                if let Some(end) = match source {
+                    Some(source) => source.parquet_end(&tp.topic, tp.partition).await,
+                    None => None,
+                } {
+                    *self.flush_generations.entry(tp.topic.clone()).or_insert(0) += 1;
+                    if end >= 0 {
+                        self.flushed_offsets.insert(tp.clone(), end);
+                    } else {
+                        self.flushed_offsets.remove(tp);
+                    }
+                }
+                p.epoch = self.wal_manager.truncation_epoch(&tp.topic, tp.partition);
+            }
+            let flushed = self.flushed_offsets.get(tp).map(|v| *v);
+            // Records below the log start are deleted (DeleteRecords,
+            // retention): a WAL segment holding both sides stays until it is
+            // wholly below, and reading it served them again (#206).
+            let log_start = match source {
+                Some(source) => source.log_start(&tp.topic, tp.partition).await,
+                None => 0,
+            };
+            let bound = if log_start > 0 { Some(flushed.unwrap_or(-1).max(log_start - 1)) } else { flushed };
+            if bound < p.bound {
+                p.chunks.clear();
+            }
+            p.bound = bound;
+            p.trim_to(bound.unwrap_or(-1));
+            if max == 0 {
+                p.chunks.clear();
+                return Ok(());
+            }
+            self.read_on(tp, p, (!to_parquet).then_some(max)).await?;
+            // Cut while reading: what was read may mix both logs.
+            if self.wal_manager.truncation_epoch(&tp.topic, tp.partition) == p.epoch {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read what the log holds after the partition's rows and add it: the
+    /// newest `newest` messages when set, else every one, in order, while the
+    /// buffer has room.
     ///
-    /// Called by WalIndexer when Parquet files are created.
-    /// Records up to this offset are in Parquet and don't need to be in hot buffer.
-    /// Invalidates the cached RecordBatch so the next query re-reads with the new offset range.
+    /// In order, so that the rows end at some offset with none missing below
+    /// it: of a partition further behind its Parquet than the limit, the
+    /// newest rows used to be kept and the ones before them were nowhere
+    /// (#247: up to 759,000 of a partition's records at 15,000 a second).
+    async fn read_on(&self, tp: &TopicPartition, p: &mut HotPartition, newest: Option<usize>) -> Result<()> {
+        let mut from = p.last().or(p.bound).map_or(0, |o| o + 1);
+        let durable_end = self.wal_manager.durable_end_offset(&tp.topic, tp.partition);
+        if let (Some(max), Some(end)) = (newest, durable_end) {
+            from = from.max(end.saturating_sub(max as i64));
+        }
+        let mut full = false;
+        // Up to where the log ended when this began: under a heavy load the end
+        // moves on while it is read, and a query must not chase it.
+        while durable_end.is_none_or(|end| from < end) {
+            // Counted chunk by chunk: partitions are read beside each other.
+            self.settle(p);
+            let (mine, held) = (p.bytes, self.held_bytes.load(Ordering::Relaxed));
+            if newest.is_none() {
+                self.ask_for_room(tp, mine, held);
+                // One chunk is always served, or a partition would show none
+                // of its new records while others fill the buffer.
+                if held >= self.config.max_bytes && !p.chunks.is_empty() {
+                    full = true;
+                    break;
+                }
+            }
+            let read = self
+                .wal_manager
+                .read_shared_bounded(&tp.topic, tp.partition, from, CHUNK_MESSAGES, CHUNK_BYTES)
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            let next = read.iter().map(|r| r.get_last_offset() + 1).max();
+            let (decoder, task_tp, last) = (self.decoder.clone(), tp.clone(), p.last().unwrap_or(-1));
+            let decode = move || Self::chunk_of(&decoder, &task_tp, &read, last.max(from - 1));
+            // Decoding a full read takes milliseconds of CPU: off the threads
+            // that serve requests, and partitions beside each other.
+            let chunk = if next.is_some_and(|n| n - from > 512) {
+                tokio::task::spawn_blocking(decode).await.map_err(|e| anyhow!("decode WAL records: {e}"))??
+            } else {
+                decode()?
+            };
+            if let Some(chunk) = chunk {
+                p.push(chunk)?;
+                if let Some(max) = newest {
+                    p.trim_rows(max);
+                }
+            }
+            match next {
+                // Until a read returns nothing new: a short one does not prove
+                // the end (a read can stop at a segment boundary).
+                Some(next) if next > from => from = next,
+                _ => break,
+            }
+        }
+        if full {
+            let waiting = durable_end.unwrap_or(0).saturating_sub(p.last().unwrap_or(-1) + 1).max(0);
+            chronik_monitoring::MetricsRecorder::record_sql_hot_held_back(waiting as u64);
+            debug!(topic = %tp.topic, partition = tp.partition, waiting, "SQL hot buffer full: the newest records wait for Parquet");
+        }
+        Ok(())
+    }
+
+    /// The records of `read` above `after`, as a chunk; `None` when it holds
+    /// none. Each once: `WalManager::read_from` filters by batch, so a batch
+    /// straddling the Parquet boundary comes back whole, and its earlier
+    /// records would be counted twice by the hot ∪ cold view.
+    fn chunk_of(decoder: &WalBatchDecoder, tp: &TopicPartition, read: &[Arc<WalRecord>], after: i64) -> Result<Option<HotChunk>> {
+        let batches = || {
+            read.iter().filter_map(|r| match r.as_ref() {
+                WalRecord::V2 { flags, canonical_data, topic, partition, record_count, .. }
+                    if *topic == tp.topic && *partition == tp.partition =>
+                {
+                    Some((*flags, canonical_data, *record_count))
+                }
+                _ => None,
+            })
+        };
+        // Sized for what is stored; a compressed batch grows them.
+        let rows: usize = batches().map(|(_, _, n)| n.max(0) as usize).sum();
+        let bytes: usize = batches().map(|(_, data, _)| data.len()).sum();
+        let mut offsets: Vec<i64> = Vec::with_capacity(rows);
+        let mut timestamps: Vec<i64> = Vec::with_capacity(rows);
+        let mut timestamp_types: Vec<i8> = Vec::with_capacity(rows);
+        let mut keys = BinaryBuilder::with_capacity(rows, 0);
+        let mut values = BinaryBuilder::with_capacity(rows, bytes);
+        let mut last = after;
+        for (flags, data, _) in batches() {
+            decoder(flags, data, &mut |row| {
+                if row.offset <= last {
+                    return;
+                }
+                last = row.offset;
+                offsets.push(row.offset);
+                timestamps.push(row.timestamp_ms);
+                timestamp_types.push(row.timestamp_type);
+                keys.append_option(row.key);
+                values.append_value(row.value);
+            })
+            .map_err(|e| anyhow!("Failed to decode WAL batch: {}", e))?;
+        }
+        let Some(&first) = offsets.first() else { return Ok(None) };
+        let rows = offsets.len();
+        let mut topics = StringBuilder::with_capacity(rows, rows * tp.topic.len());
+        for _ in 0..rows {
+            topics.append_value(&tp.topic);
+        }
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(topics.finish()),
+            Arc::new(Int32Array::from(vec![tp.partition; rows])),
+            Arc::new(Int64Array::from(offsets)),
+            Arc::new(TimestampMillisecondArray::from(timestamps).with_timezone("UTC")),
+            Arc::new(Int8Array::from(timestamp_types)),
+            Arc::new(keys.finish()),
+            Arc::new(values.finish()),
+        ];
+        let batch = RecordBatch::try_new(Self::schema(), columns)?;
+        let bytes = batch.get_array_memory_size();
+        Ok(Some(HotChunk { batch, first, last, bytes }))
+    }
+
+    /// [`Self::hot_buffer_schema`], built once.
+    fn schema() -> SchemaRef {
+        static SCHEMA: std::sync::OnceLock<SchemaRef> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| Arc::new(Self::hot_buffer_schema())).clone()
+    }
+
+    /// Ask for the partition to be written to Parquet early once it holds
+    /// enough for a file of its own, or the buffer is filling and it holds a
+    /// fair part of it.
+    fn ask_for_room(&self, tp: &TopicPartition, mine: usize, held: usize) {
+        let limit = self.config.max_bytes;
+        let own_file = EARLY_FLUSH_BYTES.min(limit / 4);
+        let filling = held >= limit / 5 * 3 && mine >= own_file / 8;
+        if mine >= own_file || filling {
+            if let Some(flush) = self.early_flush.get() {
+                flush.request(&tp.topic, tp.partition);
+            }
+        }
+    }
+
+    /// Drop the rows of partitions no query read lately. Called every few
+    /// seconds.
+    pub async fn drop_idle(&self) {
+        let now = Self::current_time_ms();
+        let cells: Vec<_> = self.partitions.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+        for (tp, cell) in cells {
+            // Locked: a query is reading it now.
+            let Ok(mut p) = cell.try_lock() else { continue };
+            if now.saturating_sub(p.used_ms) >= IDLE_MS && !p.chunks.is_empty() {
+                debug!(topic = %tp.topic, partition = tp.partition, bytes = p.bytes, "Dropping idle SQL hot rows");
+                p.chunks.clear();
+                p.refreshed_ms = 0;
+                self.held_bytes.fetch_sub(std::mem::take(&mut p.bytes), Ordering::Relaxed);
+            }
+        }
+        chronik_monitoring::MetricsRecorder::set_sql_hot_bytes(self.held_bytes.load(Ordering::Relaxed) as u64);
+    }
+
+    /// Records up to `offset` are in Parquet: the hot rows start after it
+    /// from the next snapshot on. Called once their file is registered. Only
+    /// ever moves up; a truncation takes it back (see `refresh`).
     pub fn set_flushed_offset(&self, topic: &str, partition: i32, offset: i64) {
-        let tp = TopicPartition::new(topic, partition);
         // The generation moves first: whoever sees the new offset sees the
         // new generation too (see `flush_generation`).
         *self.flush_generations.entry(topic.to_string()).or_insert(0) += 1;
-        self.flushed_offsets.insert(tp.clone(), offset);
-        // Invalidate cache — flushed offset changed, cached batch covers wrong range
-        self.cache.remove(&tp);
-        debug!("Set flushed offset for {}-{}: {} (cache invalidated)", topic, partition, offset);
+        self.flushed_offsets
+            .entry(TopicPartition::new(topic, partition))
+            .and_modify(|o| *o = (*o).max(offset))
+            .or_insert(offset);
+        debug!("Set flushed offset for {}-{}: {}", topic, partition, offset);
+    }
+
+    /// [`Self::set_flushed_offset`] after a write an [`EarlyFlush`] made.
+    pub fn flushed_early(&self, topic: &str, partition: i32, offset: i64) {
+        self.set_flushed_offset(topic, partition, offset);
+        chronik_monitoring::MetricsRecorder::record_sql_early_parquet_file();
+    }
+
+    /// [`Self::set_flushed_offset`] from a Parquet listing read when the
+    /// partition's truncation epoch was `epoch`: a cut since then may have
+    /// removed what it lists.
+    pub fn set_flushed_offset_at(&self, topic: &str, partition: i32, offset: i64, epoch: u64) {
+        if self.truncation_epoch(topic, partition) == epoch {
+            self.set_flushed_offset(topic, partition, offset);
+        }
+    }
+
+    /// The partition's truncation epoch (`WalManager::truncation_epoch`).
+    pub fn truncation_epoch(&self, topic: &str, partition: i32) -> u64 {
+        self.wal_manager.truncation_epoch(topic, partition)
+    }
+
+    /// The highest offset known to be in Parquet, `None` when none is.
+    pub fn flushed_offset(&self, topic: &str, partition: i32) -> Option<i64> {
+        self.flushed_offsets.get(&TopicPartition::new(topic, partition)).map(|v| *v)
     }
 
     /// Get the flushed offset for a topic-partition
     pub fn get_flushed_offset(&self, topic: &str, partition: i32) -> i64 {
-        let tp = TopicPartition::new(topic, partition);
-        self.flushed_offsets.get(&tp).map(|v| *v).unwrap_or(0)
+        self.flushed_offset(topic, partition).unwrap_or(0)
     }
 
     /// Get current time in milliseconds since Unix epoch
@@ -794,201 +1089,6 @@ impl HotDataBuffer {
             .as_millis() as u64
     }
 
-    /// Convert HotRecords to Arrow RecordBatch using DataFusion's arrow types
-    fn records_to_batch(&self, records: &[HotRecord]) -> Result<RecordBatch> {
-        if records.is_empty() {
-            return Err(anyhow!("Cannot convert empty record batch"));
-        }
-
-        // Build topic column
-        let mut topic_builder = StringBuilder::new();
-        for record in records {
-            topic_builder.append_value(&record.topic);
-        }
-        let topics: ArrayRef = Arc::new(topic_builder.finish());
-
-        // Build partition column
-        let partitions: ArrayRef = Arc::new(Int32Array::from(
-            records.iter().map(|r| r.partition).collect::<Vec<_>>(),
-        ));
-
-        // Build offset column
-        let offsets: ArrayRef = Arc::new(Int64Array::from(
-            records.iter().map(|r| r.offset).collect::<Vec<_>>(),
-        ));
-
-        // Build timestamp column with timezone
-        let mut ts_builder = TimestampMillisecondBuilder::new().with_timezone("UTC");
-        for record in records {
-            ts_builder.append_value(record.timestamp_ms);
-        }
-        let timestamps: ArrayRef = Arc::new(ts_builder.finish());
-
-        // Build timestamp_type column
-        let timestamp_types: ArrayRef = Arc::new(Int8Array::from(
-            records.iter().map(|r| r.timestamp_type).collect::<Vec<_>>(),
-        ));
-
-        // Build key column (nullable binary)
-        let mut key_builder = BinaryBuilder::new();
-        for record in records {
-            match &record.key {
-                Some(k) => key_builder.append_value(k),
-                None => key_builder.append_null(),
-            }
-        }
-        let keys: ArrayRef = Arc::new(key_builder.finish());
-
-        // Build value column
-        let mut value_builder = BinaryBuilder::new();
-        for record in records {
-            value_builder.append_value(&record.value);
-        }
-        let values: ArrayRef = Arc::new(value_builder.finish());
-
-        let schema = Arc::new(Self::hot_buffer_schema());
-        let columns = vec![topics, partitions, offsets, timestamps, timestamp_types, keys, values];
-
-        RecordBatch::try_new(schema, columns)
-            .map_err(|e| anyhow!("Failed to create RecordBatch: {}", e))
-    }
-
-    /// The partition's records not yet in Parquet — the newest
-    /// `max_records_per_partition` of them, counted as messages.
-    ///
-    /// The limit used to be handed to one `WalManager::read_from` from the flush
-    /// point, which kept the OLDEST unflushed records: on a partition more than
-    /// the limit behind its Parquet flush, the newest records — what the hot
-    /// buffer is for — were in neither table until the flush caught up (#68).
-    ///
-    /// Reads start where the newest `max` messages can begin (one past the
-    /// last fsynced offset, minus `max`) when that end is known, so a
-    /// partition far behind its Parquet flush is not read from its flush
-    /// point; then forward in chunks, keeping a window of the newest `max`, so
-    /// memory stays at `max` rows plus one chunk either way.
-    async fn read_hot_records(
-        &self,
-        topic: &str,
-        partition: i32,
-        flushed_offset: Option<i64>,
-    ) -> Result<Vec<HotRecord>> {
-        /// Messages read per step (`read_from` counts messages; a batch is
-        /// never split, so a step may return a little more).
-        const CHUNK: usize = 8_192;
-        let max = self.config.max_records_per_partition;
-        if max == 0 {
-            return Ok(Vec::new());
-        }
-        let mut from = flushed_offset.map(|o| o + 1).unwrap_or(0);
-        if let Some(end) = self.wal_manager.durable_end_offset(topic, partition) {
-            from = from.max(end.saturating_sub(max as i64));
-        }
-        // Records below the log start are deleted (DeleteRecords, retention):
-        // a WAL segment holding both sides stays until it is wholly below, and
-        // reading it served them again (#206).
-        let log_start = match self.log_starts.get() {
-            Some(source) => source.log_start(topic, partition).await,
-            None => 0,
-        };
-        from = from.max(log_start);
-        let flushed_offset = match (flushed_offset, log_start) {
-            (flushed, 0) => flushed,
-            (flushed, start) => Some(flushed.unwrap_or(-1).max(start - 1)),
-        };
-        let mut newest: std::collections::VecDeque<HotRecord> = std::collections::VecDeque::new();
-        loop {
-            let chunk = self
-                .wal_manager
-                .read_from(topic, partition, from, CHUNK)
-                .await
-                .map_err(|e| anyhow!("{}", e))?;
-            let next = chunk
-                .iter()
-                .map(|r| r.get_last_offset() + 1)
-                .max();
-            for record in Self::wal_records_to_hot_records(&self.decoder, topic, partition, &chunk, flushed_offset)? {
-                // A batch straddling `from` comes back whole; its earlier
-                // records were in the previous chunk.
-                if newest.back().is_some_and(|last| record.offset <= last.offset) {
-                    continue;
-                }
-                newest.push_back(record);
-                if newest.len() > max {
-                    newest.pop_front();
-                }
-            }
-            match next {
-                // Until a read returns nothing new: a short chunk does not
-                // prove the end (a read can stop at a segment boundary).
-                Some(next) if next > from => from = next,
-                _ => break,
-            }
-        }
-        Ok(newest.into())
-    }
-
-    /// Expand WAL batches into individual hot records.
-    ///
-    /// `flushed_offset` is the highest offset already written to Parquet, if
-    /// any. Records at or below it are dropped: `WalManager::read_from` filters
-    /// at *batch* granularity, so the batch straddling the flush boundary comes
-    /// back whole and its already-cold records would otherwise be counted twice
-    /// by the hot ∪ cold view.
-    fn wal_records_to_hot_records(
-        decoder: &WalBatchDecoder,
-        topic: &str,
-        partition: i32,
-        wal_records: &[WalRecord],
-        flushed_offset: Option<i64>,
-    ) -> Result<Vec<HotRecord>> {
-        let mut hot_records = Vec::new();
-
-        for wal_record in wal_records {
-            match wal_record {
-                WalRecord::V2 {
-                    flags,
-                    canonical_data,
-                    topic: wal_topic,
-                    partition: wal_partition,
-                    ..
-                } => {
-                    // Verify topic/partition match
-                    if wal_topic != topic || *wal_partition != partition {
-                        trace!(
-                            "Skipping WAL record for {}-{} (looking for {}-{})",
-                            wal_topic,
-                            wal_partition,
-                            topic,
-                            partition
-                        );
-                        continue;
-                    }
-
-                    let entries = decoder(*flags, canonical_data)
-                        .map_err(|e| anyhow!("Failed to decode WAL batch: {}", e))?;
-
-                    for entry in entries {
-                        if flushed_offset.is_some_and(|flushed| entry.offset <= flushed) {
-                            continue;
-                        }
-                        let hot_record = HotRecord {
-                            topic: topic.to_string(),
-                            partition,
-                            offset: entry.offset,
-                            timestamp_ms: entry.timestamp_ms,
-                            timestamp_type: entry.timestamp_type,
-                            key: entry.key,
-                            value: entry.value,
-                        };
-                        hot_records.push(hot_record);
-                    }
-                }
-            }
-        }
-
-        Ok(hot_records)
-    }
-
     /// One partition's copy was removed from this node: drop its cached rows
     /// and flushed offset, so a copy placed here again is read from its new
     /// log instead of from past where the old one was flushed.
@@ -996,53 +1096,14 @@ impl HotDataBuffer {
         let tp = TopicPartition::new(topic, partition);
         *self.flush_generations.entry(topic.to_string()).or_insert(0) += 1;
         self.flushed_offsets.remove(&tp);
-        self.cache.remove(&tp);
-    }
-
-    /// Clear the cache for a topic-partition
-    pub fn clear_cache(&self, topic: &str, partition: i32) {
-        let tp = TopicPartition::new(topic, partition);
-        self.cache.remove(&tp);
-    }
-
-    /// Clear all caches
-    pub fn clear_all_caches(&self) {
-        self.cache.clear();
-    }
-
-    /// Get statistics about the hot buffer
-    pub fn stats(&self) -> HotBufferStats {
-        let mut total_records = 0;
-        let mut total_partitions = 0;
-
-        for entry in self.cache.iter() {
-            total_partitions += 1;
-            total_records += entry.value().record_count;
-        }
-
-        HotBufferStats {
-            enabled: self.config.enabled,
-            total_partitions,
-            total_records,
-            max_records_per_partition: self.config.max_records_per_partition,
-            refresh_interval_ms: self.config.refresh_interval_ms,
+        if let Some((_, cell)) = self.partitions.remove(&tp) {
+            // A refresh in progress settles the count itself.
+            if let Ok(mut p) = cell.try_lock() {
+                self.held_bytes.fetch_sub(std::mem::take(&mut p.bytes), Ordering::Relaxed);
+                p.chunks.clear();
+            }
         }
     }
-}
-
-/// Statistics about the hot buffer
-#[derive(Debug, Clone)]
-pub struct HotBufferStats {
-    /// Whether hot buffer is enabled
-    pub enabled: bool,
-    /// Number of partitions with cached data
-    pub total_partitions: usize,
-    /// Total records across all partitions
-    pub total_records: usize,
-    /// Maximum records per partition configuration
-    pub max_records_per_partition: usize,
-    /// Refresh interval in milliseconds
-    pub refresh_interval_ms: u64,
 }
 
 #[cfg(test)]
@@ -1112,25 +1173,28 @@ mod tests {
     /// The legacy WAL payload (bincode `CanonicalRecord`, as chronik-storage
     /// writes it) decoded the way chronik-storage's decoder does.
     fn test_decoder() -> WalBatchDecoder {
-        Arc::new(|flags, data| {
+        Arc::new(|flags, data, row| {
             assert_eq!(flags, 0, "these tests write bincode payloads");
             let canonical: CanonicalRecord = bincode::deserialize(data)?;
-            let timestamp_type = match canonical.timestamp_type {
-                TimestampType::CreateTime => 0,
-                TimestampType::LogAppendTime => 1,
-            };
-            Ok(canonical
-                .records
-                .into_iter()
-                .map(|e| WalBatchRecord {
+            for e in &canonical.records {
+                row(WalRow {
                     offset: e.offset,
                     timestamp_ms: e.timestamp,
-                    timestamp_type,
-                    key: e.key,
-                    value: e.value.unwrap_or_default(),
-                })
-                .collect())
+                    timestamp_type: canonical.timestamp_type as i8,
+                    key: e.key.as_deref(),
+                    value: e.value.as_deref().unwrap_or_default(),
+                });
+            }
+            Ok(())
         })
+    }
+
+    /// Offsets of t-0 in `records` above `after`.
+    fn decoded(records: Vec<WalRecord>, after: i64) -> Vec<i64> {
+        let records: Vec<Arc<WalRecord>> = records.into_iter().map(Arc::new).collect();
+        HotDataBuffer::chunk_of(&test_decoder(), &TopicPartition::new("t", 0), &records, after)
+            .unwrap()
+            .map_or(Vec::new(), |c| offsets_of(&c.batch).unwrap().values().to_vec())
     }
 
     /// Build a V2 WAL record holding one batch of consecutive offsets.
@@ -1185,35 +1249,16 @@ mod tests {
     /// Parquet must be dropped here or the hot ∪ cold view counts them twice.
     #[test]
     fn test_flushed_records_are_excluded_from_hot() {
-        let records = vec![wal_batch("t", 0, 0..=9)];
-
-        let all = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, None).unwrap();
-        assert_eq!(all.len(), 10, "nothing flushed yet: every record is hot");
-
-        let after_flush =
-            HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(4)).unwrap();
-        assert_eq!(
-            after_flush.iter().map(|r| r.offset).collect::<Vec<_>>(),
-            vec![5, 6, 7, 8, 9],
-            "offsets <= flushed_offset are cold and must not appear in hot"
-        );
-
-        let fully_flushed =
-            HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(9)).unwrap();
-        assert!(
-            fully_flushed.is_empty(),
-            "a fully flushed batch contributes no hot rows"
-        );
+        assert_eq!(decoded(vec![wal_batch("t", 0, 0..=9)], -1).len(), 10, "nothing flushed yet: every record is hot");
+        assert_eq!(decoded(vec![wal_batch("t", 0, 0..=9)], 4), vec![5, 6, 7, 8, 9]);
+        assert!(decoded(vec![wal_batch("t", 0, 0..=9)], 9).is_empty(), "a fully flushed batch contributes no hot rows");
     }
 
     /// Offset 0 is a real offset: "nothing flushed" must not be conflated with
     /// "flushed up to 0".
     #[test]
     fn test_flushed_offset_zero_excludes_only_offset_zero() {
-        let records = vec![wal_batch("t", 0, 0..=2)];
-
-        let hot = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, Some(0)).unwrap();
-        assert_eq!(hot.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(decoded(vec![wal_batch("t", 0, 0..=2)], 0), vec![1, 2]);
     }
 
     /// A WAL holding `batches` produce batches of `per_batch` messages on t-0.
@@ -1230,12 +1275,13 @@ mod tests {
     }
 
     fn buffer(wal: Arc<WalManager>, max: usize) -> HotDataBuffer {
-        HotDataBuffer::new(wal, HotBufferConfig { enabled: true, max_records_per_partition: max, refresh_interval_ms: 1000 }, test_decoder())
+        HotDataBuffer::new(wal, HotBufferConfig { enabled: true, max_records_per_partition: max, max_bytes: 64 << 20, refresh_interval_ms: 0 }, test_decoder())
     }
 
     async fn hot_offsets(buffer: &HotDataBuffer) -> Vec<i64> {
-        let flushed = buffer.flushed_offsets.get(&TopicPartition::new("t", 0)).map(|v| *v);
-        buffer.read_hot_records("t", 0, flushed).await.unwrap().iter().map(|r| r.offset).collect()
+        let snapshot = buffer.snapshot_topic("t").await.unwrap();
+        let Some(table) = snapshot.table else { return Vec::new() };
+        table.partition_batches[&0].iter().flat_map(|b| offsets_of(b).unwrap().values().to_vec()).collect()
     }
 
     /// #68: the newest `max` messages, not the oldest. 1,000 batches of 100
@@ -1263,6 +1309,106 @@ mod tests {
         let reopened = Arc::new(WalManager::recover(&config).await.unwrap());
         assert_eq!(reopened.durable_end_offset("t", 0), None, "the case under test");
         assert_eq!(hot_offsets(&buffer(reopened, 10_000)).await, (90_000..100_000).collect::<Vec<_>>());
+    }
+
+    /// A topic written to Parquet, whose files end at the offset held.
+    struct Columnar(std::sync::atomic::AtomicI64);
+
+    #[async_trait::async_trait]
+    impl crate::LogStartSource for Columnar {
+        async fn log_start(&self, _: &str, _: i32) -> i64 {
+            0
+        }
+        async fn keeps_parquet(&self, _: &str) -> bool {
+            true
+        }
+        async fn parquet_end(&self, _: &str, _: i32) -> Option<i64> {
+            Some(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[derive(Default)]
+    struct Asked(std::sync::atomic::AtomicUsize);
+    impl EarlyFlush for Asked {
+        fn request(&self, _: &str, _: i32) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn append(wal: &WalManager, offsets: std::ops::RangeInclusive<i64>) {
+        let (first, last) = (*offsets.start(), *offsets.end());
+        let WalRecord::V2 { canonical_data, .. } = wal_batch("t", 0, offsets);
+        wal.append_canonical("t".into(), 0, canonical_data, first, last, (last - first + 1) as i32).await.unwrap();
+        wal.flush_all().await.unwrap();
+    }
+
+    /// #247: every record waiting for Parquet is served, not the newest
+    /// `max_records` of them, and a refresh adds to what is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parquet_topic_serves_everything_not_in_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 500, 100).await;
+        let b = buffer(wal.clone(), 1_000);
+        b.attach_log_starts(Arc::new(Columnar((-1).into())));
+        assert_eq!(hot_offsets(&b).await, (0..50_000).collect::<Vec<_>>());
+        append(&wal, 50_000..=50_099).await;
+        assert_eq!(hot_offsets(&b).await, (0..50_100).collect::<Vec<_>>());
+        // Flushed up to the middle of a batch, inside a chunk.
+        b.set_flushed_offset("t", 0, 20_049);
+        assert_eq!(hot_offsets(&b).await, (20_050..50_100).collect::<Vec<_>>());
+        b.set_flushed_offset("t", 0, 10);
+        assert_eq!(hot_offsets(&b).await, (20_050..50_100).collect::<Vec<_>>(), "never moves back by itself");
+        b.set_flushed_offset("t", 0, 50_099);
+        assert!(hot_offsets(&b).await.is_empty());
+        assert_eq!(b.held_bytes.load(Ordering::SeqCst), 0, "memory given back");
+        append(&wal, 50_100..=50_199).await;
+        assert_eq!(hot_offsets(&b).await, (50_100..50_200).collect::<Vec<_>>());
+    }
+
+    /// Past its memory, the buffer asks for Parquet and leaves out the newest
+    /// records: what it serves has no hole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_buffer_serves_the_oldest_in_order_and_asks_for_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 1_000, 100).await;
+        let mut b = buffer(wal, 1_000);
+        b.config.max_bytes = 2 << 20;
+        b.attach_log_starts(Arc::new(Columnar((-1).into())));
+        let asked = Arc::new(Asked::default());
+        b.attach_early_flush(asked.clone());
+        let mut end = 0;
+        while end < 100_000 {
+            let served = hot_offsets(&b).await;
+            let (first, last) = (served[0], *served.last().unwrap());
+            assert_eq!(served, (first..=last).collect::<Vec<_>>());
+            assert_eq!(first, end, "starts where Parquet ends");
+            assert!(served.len() < 60_000, "bounded: {}", served.len());
+            assert!(b.held_bytes.load(Ordering::SeqCst) < 4 << 20);
+            end = last + 1;
+            b.set_flushed_offset("t", 0, last);
+        }
+        assert!(asked.0.load(Ordering::SeqCst) > 0);
+    }
+
+    /// A follower that cut its log serves the records that replaced the cut
+    /// ones, though they are below what had been flushed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncation_takes_back_the_flushed_offset_and_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 10, 100).await;
+        let b = buffer(wal.clone(), 1_000);
+        let parquet = Arc::new(Columnar(799.into()));
+        b.attach_log_starts(parquet.clone());
+        b.set_flushed_offset("t", 0, 799);
+        assert_eq!(hot_offsets(&b).await, (800..1_000).collect::<Vec<_>>());
+        wal.truncate_to("t", 0, 600).await.unwrap();
+        parquet.0.store(499, Ordering::SeqCst); // the file 500-799 went with it
+        assert_eq!(hot_offsets(&b).await, (500..600).collect::<Vec<_>>());
+        append(&wal, 600..=649).await;
+        assert_eq!(hot_offsets(&b).await, (500..650).collect::<Vec<_>>());
+        // A listing from before the cut does not put it back.
+        b.set_flushed_offset_at("t", 0, 799, b.truncation_epoch("t", 0) - 1);
+        assert_eq!(hot_offsets(&b).await, (500..650).collect::<Vec<_>>());
     }
 
     /// A Parquet path source the test grows, as the indexer registers files.
@@ -1405,9 +1551,7 @@ mod tests {
 
     #[test]
     fn test_records_for_other_partitions_are_ignored() {
-        let records = vec![wal_batch("t", 1, 0..=4)];
-        let hot = HotDataBuffer::wal_records_to_hot_records(&test_decoder(), "t", 0, &records, None).unwrap();
-        assert!(hot.is_empty());
+        assert!(decoded(vec![wal_batch("t", 1, 0..=4)], -1).is_empty());
     }
 
     #[test]
@@ -1507,9 +1651,9 @@ mod tests {
     async fn test_partitioned_mem_table_scan_all() {
         let schema = Arc::new(HotDataBuffer::hot_buffer_schema());
         let mut batches = HashMap::new();
-        batches.insert(0, make_batch(&schema, 0, 100));
-        batches.insert(1, make_batch(&schema, 1, 200));
-        batches.insert(2, make_batch(&schema, 2, 300));
+        batches.insert(0, vec![make_batch(&schema, 0, 100)]);
+        batches.insert(1, vec![make_batch(&schema, 1, 200)]);
+        batches.insert(2, vec![make_batch(&schema, 2, 300)]);
         let table = PartitionedMemTable::new(schema, batches);
 
         let ctx = datafusion::prelude::SessionContext::new();
@@ -1524,9 +1668,9 @@ mod tests {
         use datafusion::prelude::{col, lit};
         let schema = Arc::new(HotDataBuffer::hot_buffer_schema());
         let mut batches = HashMap::new();
-        batches.insert(0, make_batch(&schema, 0, 100));
-        batches.insert(1, make_batch(&schema, 1, 200));
-        batches.insert(2, make_batch(&schema, 2, 300));
+        batches.insert(0, vec![make_batch(&schema, 0, 100)]);
+        batches.insert(1, vec![make_batch(&schema, 1, 200)]);
+        batches.insert(2, vec![make_batch(&schema, 2, 300)]);
         let table = PartitionedMemTable::new(schema, batches);
 
         let filters = vec![col("_partition").eq(lit(1i32))];
@@ -1542,7 +1686,7 @@ mod tests {
         use datafusion::prelude::{col, lit};
         let schema = Arc::new(HotDataBuffer::hot_buffer_schema());
         let mut batches = HashMap::new();
-        batches.insert(0, make_batch(&schema, 0, 100));
+        batches.insert(0, vec![make_batch(&schema, 0, 100)]);
         let table = PartitionedMemTable::new(schema, batches);
 
         let filters = vec![col("_partition").eq(lit(99i32))];
@@ -1596,8 +1740,8 @@ mod partition_ownership_tests {
             Field::new("_partition", DataType::Int32, false),
             Field::new("_offset", DataType::Int64, false),
         ]));
-        let batches: HashMap<i32, RecordBatch> =
-            partitions.iter().map(|p| (*p, batch_for(*p))).collect();
+        let batches: HashMap<i32, Vec<RecordBatch>> =
+            partitions.iter().map(|p| (*p, vec![batch_for(*p)])).collect();
         PartitionedMemTable::new(schema, batches)
     }
 

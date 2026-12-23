@@ -50,6 +50,9 @@ wave() { # from n
 }
 
 echo "=== $LABEL ($BIN)"
+# Files of two hours are never merged together: a load across the hour leaves
+# more of them than the check allows.
+left=$((3600 - $(date +%s) % 3600)); [ $left -lt 240 ] && { echo "  ..   waiting $left s for the next hour"; sleep $((left + 2)); }
 start || { bad "server did not start"; exit 1; }
 $K/kafka-topics.sh --bootstrap-server $B --create --topic $T --partitions $P >/dev/null 2>&1
 $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $T \

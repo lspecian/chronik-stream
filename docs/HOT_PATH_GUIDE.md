@@ -94,7 +94,8 @@ OpenAI defaults are deliberately looser: bigger batches amortize the network rou
 
 ### Hot SQL buffer
 ```bash
-CHRONIK_HOT_BUFFER_MAX_RECORDS=100000    # per partition
+CHRONIK_HOT_BUFFER_MAX_BYTES=512MB       # per node, for topics written to Parquet
+CHRONIK_HOT_BUFFER_MAX_RECORDS=100000    # per partition, for topics that are not
 CHRONIK_HOT_BUFFER_REFRESH_MS=1000       # how often the MemTable rebuilds
 ```
 

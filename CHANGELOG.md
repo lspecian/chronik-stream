@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`/_sql` missed records of a topic written to quickly (#247).** Of the records not yet in Parquet it served the newest 100,000 per partition; the ones before them were in neither place until the next Parquet write, up to a minute later, so counts were short without an error and a reader following `_offset` skipped records. At 15,000 records a second into one partition, 76 of 83 checks missed some, up to 759,000. Every record is served now, in order: a visible offset means every lower one of its partition is visible. Memory is bounded per node (`CHRONIK_HOT_BUFFER_MAX_BYTES`): a partition filling it is written to Parquet early, and at the limit the newest records wait. Refreshes read only what is new, without copying each record several times: at that load the slowest 5% of counts went from 134 to 9 ms and CPU fell by a third. `CHRONIK_HOT_BUFFER_MAX_RECORDS` now applies to topics without `columnar.enabled` only. Test: `tests/cluster/e2e/sql_offsets_in_order.sh`.
+- **After a follower cut a diverged log, `/_sql` on that node hid the records that replaced the cut ones** until the next Parquet write: it still took them for flushed.
+
 ## [2.23.9] - 2026-12-23
 
 ### Upgrading
