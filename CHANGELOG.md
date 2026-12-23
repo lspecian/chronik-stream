@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.23.9] - 2026-12-23
+
+### Upgrading
+
+- From v2.23.8 nothing needs converting. From earlier versions, see 2.23.8 and 2.23.7.
+- Run `POST /admin/reindex` on each node afterwards. Until then searches answer correctly but sorts and `match_all` over older archives read more, and archives written before v2.23.8 still sort by the second.
+- Upgrade the nodes of a cluster together: an older node does not know the catalog command that stores column types.
+- With ACLs enabled, `/_sql` now requires Read on topics with uppercase letters in their name.
+
 ### Added
 - **`regexp_matches(text, pattern [, flags])` in `/_sql` (#240):** every match, as a list; `regexp_match` gives only the first.
 
