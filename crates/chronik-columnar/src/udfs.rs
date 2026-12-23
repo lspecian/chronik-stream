@@ -48,6 +48,24 @@ fn text_arg(arr: &ArrayRef) -> datafusion::error::Result<StringArray> {
         .ok_or_else(|| datafusion::error::DataFusionError::Execution(format!("expected text, got {}", arr.data_type())))
 }
 
+/// Charge the running task for having parsed `rows` JSON messages.
+///
+/// A query's task gives its thread back, and ends if the query was cancelled,
+/// once its tokio budget is spent, and DataFusion spends one unit of 128 per
+/// batch. A batch whose messages are parsed for ten declared columns takes a
+/// tenth of a second or more, so such a query went on for many seconds after
+/// its client had left (#248). Parsing 512 messages counts as a unit here.
+/// Does nothing outside a task.
+fn charge_parsing(rows: usize) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..rows.div_ceil(512) {
+        match tokio::task::coop::poll_proceed(&mut cx) {
+            std::task::Poll::Ready(unit) => unit.made_progress(),
+            std::task::Poll::Pending => return, // spent: the task yields at its next batch
+        }
+    }
+}
+
 /// Register all custom UDFs with a SessionContext.
 pub fn register_udfs(ctx: &SessionContext) -> Result<()> {
     ctx.register_udf(ScalarUDF::from(JsonExtractUdf::new()));
@@ -182,6 +200,7 @@ impl ScalarUDFImpl for JsonExtractUdf {
 
         let bin_arr = args[0].as_ref();
         let len = get_binary_len(bin_arr)?;
+        charge_parsing(len);
         let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::StringBuilder::new();
@@ -247,6 +266,7 @@ impl ScalarUDFImpl for JsonExtractStringUdf {
 
         let bin_arr = args[0].as_ref();
         let len = get_binary_len(bin_arr)?;
+        charge_parsing(len);
         let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::StringBuilder::new();
@@ -312,6 +332,7 @@ impl ScalarUDFImpl for JsonExtractIntUdf {
 
         let bin_arr = args[0].as_ref();
         let len = get_binary_len(bin_arr)?;
+        charge_parsing(len);
         let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::Int64Builder::new();
@@ -377,6 +398,7 @@ impl ScalarUDFImpl for JsonExtractFloatUdf {
 
         let bin_arr = args[0].as_ref();
         let len = get_binary_len(bin_arr)?;
+        charge_parsing(len);
         let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::Float64Builder::new();
@@ -742,6 +764,24 @@ fn json_path_get<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a serd
 mod tests {
     use super::*;
 
+    /// #248: a task that parses gives its thread back after a few batches,
+    /// where one that only counts batches would go on for 128.
+    #[tokio::test]
+    async fn parsing_spends_the_tasks_budget() {
+        let columns_parsed = tokio::spawn(async {
+            let values = BinaryArray::from_iter_values(vec![br#"{"a":1}"#; 8192]);
+            let spec = crate::projection::ColumnSpec::new("a", crate::projection::ColumnType::Int64, &["/a"]);
+            let mut n = 0;
+            while tokio::task::coop::has_budget_remaining() && n < 128 {
+                project_binary_array(&values, &spec).unwrap();
+                n += 1;
+            }
+            n
+        });
+        assert_eq!(columns_parsed.await.unwrap(), 8);
+        charge_parsing(1_000_000); // outside a task's budget: no effect, no panic
+    }
+
     #[test]
     fn json_paths_reach_dotted_keys_and_never_panic() {
         let json = serde_json::json!({"http.method": "GET", "a": {"b.c": [1, {"d]": 2}]}, "l": [[5]]});
@@ -1052,6 +1092,7 @@ pub fn project_binary_array(values: &dyn Array, spec: &crate::projection::Column
     use crate::projection::{ColumnType, Projected};
     use datafusion::arrow::array::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampNanosecondBuilder};
     let len = get_binary_len(values).ok()?;
+    charge_parsing(len);
     let extracted = (0..len).map(|i| {
         get_binary_value(values, i)
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
