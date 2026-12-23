@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - From v2.23.9 nothing needs converting or reindexing. From earlier versions, see 2.23.9 and below.
 - `/_sql` keeps up to a sixteenth of the memory (128 to 512 MB) for records not yet in Parquet; set `CHRONIK_HOT_BUFFER_MAX_BYTES` where that is too much. `CHRONIK_HOT_BUFFER_MAX_RECORDS` no longer limits topics with `columnar.enabled`.
 - Queries use at most three quarters of the cores unless `CHRONIK_QUERY_THREADS` is set.
+- A consumer that reaches a damaged log file now gets `KAFKA_STORAGE_ERROR` instead of skipping its records. After the upgrade, look for ERROR lines and `chronik_log_segments_damaged` above 0: files an earlier power cut left empty are reported there. Damaged Parquet files are rewritten from the log.
+- The SQL engine is now DataFusion 56 (Parquet 60). Parquet files keep their schema, and files of v2.23.9 are read and merged as before.
 
 ### Fixed
 - **Searches sorted oldest first over recent records took seconds (#252).** The blocks best for such a sort are the ones older than the query's time window, and on each of them the query was opened anew and run to the segment's end looking for a match: 3 s for the last minute of 21M records, against 2 ms newest first. Blocks outside the query's range on the sort key are not visited now, and blocks without a match (any other selective query) are read in growing runs. Test: `tests/cluster/e2e/search_sort_recent.sh`.
