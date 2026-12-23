@@ -3274,7 +3274,7 @@ fn resolve_order_by(
     select: &chronik_columnar::datafusion::sql::sqlparser::ast::Select,
 ) -> Option<Vec<OrderKey>> {
     use chronik_columnar::datafusion::sql::sqlparser::ast::{
-        Expr as SqlExpr, OrderByKind, SelectItem, Value, ValueWithSpan,
+        Expr as SqlExpr, OrderByKind, OrderBySort, SelectItem, Value, ValueWithSpan,
     };
 
     let Some(order_by) = query.order_by.as_ref() else {
@@ -3335,7 +3335,12 @@ fn resolve_order_by(
             }
             other => by_expr_text.get(&other.to_string())?.clone(),
         };
-        let descending = term.options.asc == Some(false);
+        let descending = match &term.options.sort {
+            None | Some(OrderBySort::Asc) => false,
+            Some(OrderBySort::Desc) => true,
+            Some(OrderBySort::Using(_)) => return None,
+        };
+
         keys.push(OrderKey {
             // DataFusion and Postgres both default to NULLS LAST ascending and
             // NULLS FIRST descending; follow that unless the query says.

@@ -151,7 +151,7 @@ async fn search_hot_topic(
     if request.size == 0 {
         return Vec::new(); // no page to fill (counts and aggregations run separately)
     }
-    let sort = crate::sort::SortSpec::of(request.sort.as_deref());
+    let sort = crate::sort::SortSpec::of_request(&request);
 
     if let Some(query_text) = extract_simple_query_text(dsl) {
         return match hot_idx.search_topic_with(topic, &query_text, k, stats, sort.as_ref()).await {
@@ -207,7 +207,7 @@ async fn search_hot_all(api: &Arc<SearchApi>, request: &SearchRequest, stats: &T
     // The whole window: page `from` of the merge may come from here.
     let k = request.from.saturating_add(request.size);
     let simple_text = extract_simple_query_text(dsl);
-    let sort = crate::sort::SortSpec::of(request.sort.as_deref());
+    let sort = crate::sort::SortSpec::of_request(&request);
     let mut out = Vec::new();
     for topic in topics {
         if let Some(filter) = &request.index {
@@ -370,7 +370,7 @@ pub async fn search_all(
         all_hits = merge_hot_and_cold_hits(hot_hits, all_hits);
     }
     // Every source returned its top `from + size`; page the merged list once.
-    let (all_hits, found) = crate::ranking::page(all_hits, request.from, request.size, crate::sort::SortSpec::of(request.sort.as_deref()).as_ref());
+    let (all_hits, found) = crate::ranking::page(all_hits, request.from, request.size, crate::sort::SortSpec::of_request(&request).as_ref());
 
     let took = start.elapsed().unwrap_or_default().as_millis() as u64;
 
@@ -512,7 +512,7 @@ pub async fn search_index(
         None => cold_hits,
     };
     // Every source returned its top `from + size`; page the merged list once.
-    let (hits, found) = crate::ranking::page(hits, request.from, request.size, crate::sort::SortSpec::of(request.sort.as_deref()).as_ref());
+    let (hits, found) = crate::ranking::page(hits, request.from, request.size, crate::sort::SortSpec::of_request(&request).as_ref());
 
     // Exact count and aggregations over the topic's records (an index made
     // through the REST document API answers its own, above).
@@ -612,7 +612,7 @@ async fn search_stats(
     let mut by_topic: std::collections::HashMap<String, Vec<tantivy::Searcher>> = Default::default();
     // Statistics matter only to relevance scores: none for a search that
     // does not rank, or sorts by other keys only.
-    let sorted_without_scores = crate::sort::SortSpec::of(request.sort.as_deref()).is_some_and(|s| !s.scores());
+    let sorted_without_scores = crate::sort::SortSpec::of_request(&request).is_some_and(|s| !s.scores());
     if is_unranked(request) || request.size == 0 || sorted_without_scores {
         return out;
     }
@@ -739,7 +739,7 @@ async fn search_cold_segments(
     // the CPU of a text query over 48 archives, for 10 hits kept of 480 read.
     // A `sort` (crate::sort) orders each segment by its sort keys instead,
     // and its hits carry their sort values for the merge.
-    let sort = crate::sort::SortSpec::of(request.sort.as_deref()).map(Arc::new);
+    let sort = crate::sort::SortSpec::of_request(&request).map(Arc::new);
     let two_phase = sort.is_none();
     // The `window`-th best (score, second) ranked so far: later segments pass
     // over what cannot beat it (crate::ranking::Floor).
@@ -1507,7 +1507,7 @@ fn search_tantivy_index_within(
     // The source's top `from + size`, unskipped: the merge pages once
     // (crate::ranking). Skipping `from` here skipped it once per segment.
     let window = request.from.saturating_add(request.size);
-    if let Some(spec) = crate::sort::SortSpec::of(request.sort.as_deref()) {
+    if let Some(spec) = crate::sort::SortSpec::of_request(&request) {
         let sorted = crate::sort::top_sorted_within(searcher, &*query, &spec, window, None, sort_floor)
             .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
         return sorted_hits(sorted, |docs| hits_of_docs(index_name, index, searcher, docs, remote));
@@ -1764,7 +1764,7 @@ async fn search_in_index(
     // Execute search
     let window = request.from.saturating_add(request.size);
     let top_docs: Vec<(Option<Vec<serde_json::Value>>, tantivy::Score, tantivy::DocAddress)> =
-        match crate::sort::SortSpec::of(request.sort.as_deref()) {
+        match crate::sort::SortSpec::of_request(&request) {
             Some(spec) => crate::sort::top_sorted(&searcher, &*query, &spec, window, None)
                 .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?
                 .into_iter()

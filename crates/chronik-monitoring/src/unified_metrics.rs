@@ -173,6 +173,7 @@ pub struct UnifiedMetrics {
     pub hot_text_docs_skipped_full: AtomicU64, // Not indexed: the partition held its hard cap of records no archive covers yet
     pub search_unsearchable_offsets: AtomicU64,  // Acknowledged offsets neither hot nor archived (last coverage check)
     pub search_unsearchable_partitions: AtomicU64, // Partitions with any (last coverage check)
+    pub log_segments_damaged: AtomicU64,       // Raw segments found empty or short after boot
     pub archives_damaged: AtomicU64,           // Archives failing their checksums, awaiting or unable to get a rebuild
     pub archives_repaired: AtomicU64,          // Damaged archives rebuilt from the raw tier
     pub archive_builds_hot: AtomicU64,         // Sealed segments archived by merging hot index segments
@@ -383,6 +384,7 @@ impl UnifiedMetrics {
             hot_text_docs_skipped_full: AtomicU64::new(0),
             search_unsearchable_offsets: AtomicU64::new(0),
             search_unsearchable_partitions: AtomicU64::new(0),
+            log_segments_damaged: AtomicU64::new(0),
             archives_damaged: AtomicU64::new(0),
             archives_repaired: AtomicU64::new(0),
             archive_builds_hot: AtomicU64::new(0),
@@ -926,6 +928,9 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_search_unsearchable_partitions Partitions with unsearchable offsets (coverage check)\n");
         output.push_str("# TYPE chronik_search_unsearchable_partitions gauge\n");
         output.push_str(&format!("chronik_search_unsearchable_partitions {}\n", self.search_unsearchable_partitions.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_log_segments_damaged Files of the log found empty or short after boot: this node cannot serve their records\n");
+        output.push_str("# TYPE chronik_log_segments_damaged gauge\n");
+        output.push_str(&format!("chronik_log_segments_damaged {}\n", self.log_segments_damaged.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_archives_damaged Archives failing their checksums, awaiting or unable to get a rebuild\n");
         output.push_str("# TYPE chronik_archives_damaged gauge\n");
         output.push_str(&format!("chronik_archives_damaged {}\n", self.archives_damaged.load(Ordering::Relaxed)));
@@ -1494,6 +1499,9 @@ impl MetricsRecorder {
         if let Ok(mut v) = m.topic_stored_bytes.lock() {
             *v = by_topic;
         }
+    }
+    pub fn set_log_segments_damaged(n: u64) {
+        global_metrics().log_segments_damaged.store(n, Ordering::Relaxed);
     }
     pub fn set_archives_damaged(n: u64) {
         global_metrics().archives_damaged.store(n, Ordering::Relaxed);

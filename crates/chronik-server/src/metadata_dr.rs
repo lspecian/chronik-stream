@@ -75,9 +75,7 @@ fn set_incarnation(data_dir: &Path, id: &str) -> Result<String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, id).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    chronik_common::durable::write(&path, id.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     Ok(id.to_string())
 }
 
@@ -311,9 +309,7 @@ async fn restore_with_policy(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, local_payload).with_context(|| format!("writing {}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+            chronik_common::durable::write(&path, local_payload).with_context(|| format!("writing {}", path.display()))?;
             Some(local_header.created_ms)
         }
         None => {

@@ -43,9 +43,22 @@ pub struct SortKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortSpec {
     pub keys: Vec<SortKey>,
+    /// The values of the first key every hit must have (both ends included),
+    /// from the query's `range`s on that field: blocks without any are not
+    /// searched for matches.
+    pub window: Option<(f64, f64)>,
 }
 
 impl SortSpec {
+    /// The request's sort, with the window its query sets on the first key.
+    pub fn of_request(request: &crate::api::SearchRequest) -> Option<Self> {
+        let mut spec = Self::of(request.sort.as_deref())?;
+        if let (SortField::Field(field), Some(query)) = (&spec.keys[0].field, &request.query) {
+            spec.window = required_range(query, field);
+        }
+        Some(spec)
+    }
+
     /// The request's sort; `None` when it has none, or sorts by relevance
     /// alone (the order every search already answers in).
     pub fn of(sort: Option<&[SortClause]>) -> Option<Self> {
@@ -67,7 +80,7 @@ impl SortSpec {
             }
         }
         let relevance = keys.is_empty() || (keys.len() == 1 && keys[0] == SortKey { field: SortField::Score, desc: true });
-        (!relevance).then_some(SortSpec { keys })
+        (!relevance).then_some(SortSpec { keys, window: None })
     }
 
     /// Whether any key needs relevance scores.
@@ -96,6 +109,31 @@ impl SortSpec {
         }
         Ordering::Equal
     }
+}
+
+/// The numeric range every match of `query` has its `field` in: the `range`s
+/// on it at the top level or under a bool's `must` and `filter`, together.
+fn required_range(query: &crate::api::QueryDsl, field: &str) -> Option<(f64, f64)> {
+    use crate::api::QueryDsl;
+    use std::ops::Bound;
+    fn visit(query: &QueryDsl, field: &str, window: &mut (f64, f64)) {
+        match query {
+            QueryDsl::Range(range) => {
+                let Some((lower, upper)) = range.field_range.get(field).and_then(crate::range_filter::numeric_bounds) else { return };
+                if let Bound::Included(v) | Bound::Excluded(v) = lower {
+                    window.0 = window.0.max(v);
+                }
+                if let Bound::Included(v) | Bound::Excluded(v) = upper {
+                    window.1 = window.1.min(v);
+                }
+            }
+            QueryDsl::Bool(b) => b.must.iter().chain(&b.filter).for_each(|q| visit(q, field, window)),
+            _ => {}
+        }
+    }
+    let mut window = (f64::NEG_INFINITY, f64::INFINITY);
+    visit(query, field, &mut window);
+    (window != (f64::NEG_INFINITY, f64::INFINITY)).then_some(window)
 }
 
 fn key(name: &str, order: Option<SortOrder>) -> SortKey {
@@ -284,6 +322,21 @@ impl SortSegment {
         self.held = held;
     }
 
+    /// The query's window on the first key, where every document has exactly
+    /// one value of it: only then do the bounds, which hold first values of
+    /// one type, cover all a `range` can match.
+    fn window(&self) -> Option<(f64, f64)> {
+        use tantivy::columnar::Cardinality::Full;
+        let full = match &self.accessors[0] {
+            Accessor::I64(c) => c.get_cardinality() == Full,
+            Accessor::U64(c) => c.get_cardinality() == Full,
+            Accessor::F64(c) => c.get_cardinality() == Full,
+            Accessor::Date(c) => c.get_cardinality() == Full,
+            _ => false,
+        };
+        self.spec.window.filter(|_| full)
+    }
+
     /// The first-key value a document must reach (tie or beat) to place: the
     /// better of the worst hit of this segment's full page and the floor
     /// other sources set. `None` while nothing rules a value out.
@@ -337,6 +390,13 @@ impl Collector for SortCollector {
         self.spec.scores()
     }
 
+    /// Blocks the query's own range on the key rules out are left out, and
+    /// while blocks hold no match they are taken in runs of twice as many,
+    /// each read in document order: opening the query on every block going
+    /// backwards, to search from there to the segment's end for a match that
+    /// is not there, took 3 s for the last minute of 21M records, oldest first
+    /// (#252).
+    ///
     /// Reads the matches block by block (1,024 documents), the block whose
     /// first-key bound is best first ([`KeyBounds`]), and stops at the first
     /// block none of whose documents can reach the threshold: every block
@@ -373,26 +433,54 @@ impl Collector for SortCollector {
         // The scorer, and the document it was last positioned at or before:
         // every match from there up to its current document has been read.
         let mut cursor: Option<(Box<dyn tantivy::query::Scorer>, DocId)> = None;
-        for &block in bounds.order(desc) {
-            if let Some(t) = child.threshold() {
-                if !bounds.block_can_reach(block, t, desc) {
-                    break;
+        let window = child.window();
+        let mut order = bounds
+            .order(desc)
+            .iter()
+            .copied()
+            .filter(|&block| window.is_none_or(|w| bounds.block_overlaps(block, w)))
+            .peekable();
+        let mut run_length = 1;
+        let mut run: Vec<u32> = Vec::new();
+        loop {
+            let threshold = child.threshold();
+            let reaches = |block: &u32| threshold.is_none_or(|t| bounds.block_can_reach(*block, t, desc));
+            run.clear();
+            while run.len() < run_length {
+                let Some(block) = order.next_if(reaches) else { break };
+                run.push(block);
+            }
+            if run.is_empty() {
+                break;
+            }
+            run.sort_unstable();
+            let mut matched = false;
+            for &block in &run {
+                // Within the run too: its earlier blocks may have filled the page.
+                if child.threshold().is_some_and(|t| !bounds.block_can_reach(block, t, desc)) {
+                    continue;
+                }
+                let start = block << BOUND_BLOCK_SHIFT;
+                let end = start.saturating_add(1 << BOUND_BLOCK_SHIFT);
+                if cursor.as_ref().is_none_or(|(_, from)| *from > start) {
+                    #[cfg(test)]
+                    tests::SCORERS.with(|n| n.set(n.get() + 1));
+                    cursor = Some((weight.scorer(segment, 1.0)?, start));
+                }
+                let (scorer, from) = cursor.as_mut().expect("set above");
+                *from = start;
+                let mut doc = scorer.doc();
+                if doc < start {
+                    doc = scorer.seek(start);
+                }
+                while doc < end {
+                    matched = true;
+                    keep(&mut child, doc, scorer);
+                    doc = scorer.advance();
                 }
             }
-            let start = block << BOUND_BLOCK_SHIFT;
-            let end = start.saturating_add(1 << BOUND_BLOCK_SHIFT);
-            if cursor.as_ref().is_none_or(|(_, from)| *from > start) {
-                cursor = Some((weight.scorer(segment, 1.0)?, start));
-            }
-            let (scorer, from) = cursor.as_mut().expect("set above");
-            *from = start;
-            let mut doc = scorer.doc();
-            if doc < start {
-                doc = scorer.seek(start);
-            }
-            while doc < end {
-                keep(&mut child, doc, scorer);
-                doc = scorer.advance();
+            if !matched {
+                run_length *= 2;
             }
         }
         Ok(child.harvest())
@@ -508,6 +596,12 @@ impl KeyBounds {
         } else {
             best.total_cmp(&threshold) != Ordering::Greater
         }
+    }
+
+    /// Whether `block` can hold a value between `lo` and `hi`.
+    fn block_overlaps(&self, block: u32, (lo, hi): (f64, f64)) -> bool {
+        let (lowest, highest) = self.blocks[block as usize];
+        lowest <= hi && highest >= lo
     }
 
     /// The blocks, best bound first; equal bounds in document order.
@@ -729,7 +823,7 @@ mod tests {
     #[test]
     fn missing_values_sort_last_in_both_directions() {
         for desc in [false, true] {
-            let s = SortSpec { keys: vec![SortKey { field: SortField::Field("x".into()), desc }] };
+            let s = SortSpec { keys: vec![SortKey { field: SortField::Field("x".into()), desc }], window: None };
             let mut v = vec![vec![json!(null)], vec![json!(3)], vec![json!("b")], vec![json!(1)], vec![json!("a")]];
             v.sort_by(|a, b| s.compare(a, b));
             let want = if desc {
@@ -976,6 +1070,43 @@ mod tests {
                 want.truncate(100);
                 assert_eq!(first, want, "{sort}");
             }
+        }
+    }
+
+    thread_local! {
+        /// Times this thread's sort collectors opened the query on a segment.
+        pub(super) static SCORERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// #252: oldest first over the newest records of an archive kept newest
+    /// first. The blocks best for the sort are the ones before the window,
+    /// which hold no match: opening the query anew on each of them, and
+    /// looking for a match to the segment's end, took seconds.
+    #[test]
+    fn an_ascending_sort_of_recent_records_does_not_search_every_older_block() {
+        let n = 60_000i64;
+        let (_dir, readers) = crate::test_archives::archives_stamped(1, n, |o| 1_700_000_000_000 + o, |o| json!({"ms": o, "rank": o}));
+        let searcher = readers[0].searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let from = n - 500;
+        for (range, sort, max_opened) in [
+            // A range on the sort key itself: only its blocks are visited.
+            (json!({"timestamp": {"gte": 1_700_000_000_000i64 + from}}), json!([{"timestamp": "asc"}]), 2),
+            (json!({"ms": {"gte": from}}), json!([{"ms": "asc"}]), 2),
+            // On another field: empty blocks are read in growing runs.
+            (json!({"rank": {"gte": from}}), json!([{"timestamp": "asc"}]), 8),
+        ] {
+            let request: crate::api::SearchRequest =
+                serde_json::from_value(json!({"query": {"bool": {"filter": [{"range": range}]}}, "size": 10, "sort": sort})).unwrap();
+            let schema = searcher.schema().clone();
+            let query = crate::handlers::build_tantivy_query(request.query.as_ref().unwrap(), &schema, Some(searcher.index())).unwrap();
+            let spec = SortSpec::of_request(&request).unwrap();
+            SCORERS.with(|c| c.set(0));
+            let got = top_sorted(&searcher, &*query, &spec, 10, None).unwrap();
+            let opened = SCORERS.with(|c| c.get());
+            let first: Vec<i64> = got.iter().map(|g| g.0[0].as_i64().unwrap() % 1_700_000_000_000).collect();
+            assert_eq!(first, (from..from + 10).collect::<Vec<_>>(), "{range} {sort}");
+            assert!(opened <= max_opened, "{range} {sort}: opened the query {opened} times");
         }
     }
 

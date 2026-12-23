@@ -1,17 +1,13 @@
 #!/bin/bash
-# The SQL hot buffer keeps the NEWEST CHRONIK_HOT_BUFFER_MAX_RECORDS records
-# (#68).
-#
-# It read the limit forward from the Parquet flush point, so it kept the oldest
-# unflushed records: on v2.18.1, 100,000 fresh records with a 10,000 limit gave
-# `/_sql` offsets 0-9,999, and the newest 90,000 were in neither table until the
-# flush caught up. (The issue also said the limit counted produce batches; the
-# WAL read has counted messages since v2.16.4, and this run confirms 10,000.)
-#
-# Here, on one node with a 10,000 limit, before the first Parquet flush
-# (segments are at least 10 s old when indexed): 100,000 records in batches of
-# 100, then `/_sql` must see exactly the newest 10,000 (offsets 90,000-99,999),
-# and every record once the flush runs.
+# What /_sql serves of records not in Parquet, against
+# CHRONIK_HOT_BUFFER_MAX_RECORDS (10,000 here). Two topics on one node get
+# 100,000 records each in batches of 100, queried before the first Parquet
+# flush (segments are at least 10 s old when indexed):
+#   - one without columnar.enabled: exactly the newest 10,000, counted as
+#     messages (#68: up to v2.18.1 it was the oldest 10,000);
+#   - one with it: every record, whatever the limit (#247: up to v2.23.9 it
+#     was the newest 10,000 too, and the rest were nowhere until the flush),
+#     and still every record once the flush runs.
 #
 # Usage: hot_buffer_limit.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat.
@@ -21,7 +17,7 @@ K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
 D=tests/cluster/data/hotbuf-$LABEL; LOG=tests/cluster/logs/hotbuf-$LABEL
-B=localhost:9092; T=hotbuf
+B=localhost:9092; T=hotbuf; P=hotbuf_plain
 fail=0
 expect() {
   if [ "$2" = "$3" ]; then echo "  ok   $1: $2"
@@ -39,15 +35,18 @@ CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_HOT_BUFFER_MAX_RECORDS=10000 \
 pid=$!
 trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null' EXIT
 for _ in $(seq 60); do curl -fsS -m 2 localhost:6092/health >/dev/null 2>&1 && break; sleep 1; done
-$K/kafka-topics.sh --bootstrap-server $B --create --topic $T --partitions 1 --replication-factor 1 >/dev/null 2>&1
+for t in $T $P; do $K/kafka-topics.sh --bootstrap-server $B --create --topic $t --partitions 1 --replication-factor 1 >/dev/null 2>&1; done
 $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $T --add-config columnar.enabled=true >/dev/null 2>&1
 sleep 2
-seq 0 99999 | awk '{ printf "{\"n\":%d}\n", $1 }' \
-  | kcat -P -b $B -t $T -p 0 -X acks=1 -X batch.num.messages=100 -X linger.ms=50 2>/dev/null
+for t in $T $P; do
+  seq 0 99999 | awk '{ printf "{\"n\":%d}\n", $1 }' \
+    | kcat -P -b $B -t $t -p 0 -X acks=1 -X batch.num.messages=100 -X linger.ms=50 2>/dev/null
+done
 sleep 4 # the hot buffer refreshes every second
 
-r=$(sql "SELECT COUNT(*) AS c, MIN(_offset) AS lo, MAX(_offset) AS hi FROM $T")
-expect "rows the hot buffer holds (newest)" "$(num c <<<"$r") $(num lo <<<"$r") $(num hi <<<"$r")" "10000 90000 99999"
+held() { local r; r=$(sql "SELECT COUNT(*) AS c, MIN(_offset) AS lo, MAX(_offset) AS hi FROM $1"); echo "$(num c <<<"$r") $(num lo <<<"$r") $(num hi <<<"$r")"; }
+expect "without Parquet: the newest up to the limit" "$(held $P)" "10000 90000 99999"
+expect "columnar: every record before the flush" "$(held $T)" "100000 0 99999"
 
 for _ in $(seq 60); do
   r=$(sql "SELECT COUNT(*) AS c FROM $T"); [ "$(num c <<<"$r")" = 100000 ] && break; sleep 5

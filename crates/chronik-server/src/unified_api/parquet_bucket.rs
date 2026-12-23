@@ -105,6 +105,7 @@ impl ObjectStore for BucketReader {
             meta,
             range,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 
