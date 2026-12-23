@@ -68,6 +68,7 @@ impl Coverage {
     /// last check: only offsets below it are counted (and it is updated).
     /// Returns (unsearchable offsets, partitions with any).
     pub async fn check(&self, previous: &mut HashMap<(String, i32), i64>) -> (u64, u64) {
+        MetricsRecorder::set_log_segments_damaged(chronik_storage::file_check::damaged_segments());
         MetricsRecorder::set_archives_damaged(chronik_storage::archive_health::damaged_archives().len() as u64);
         let topics = match self.metadata_store.list_topics().await {
             Ok(t) => t,

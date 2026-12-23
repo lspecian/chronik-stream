@@ -132,9 +132,13 @@ impl LocalBackend {
     async fn ensure_parent_dir(&self, path: &Path) -> ObjectStoreResult<()> {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                fs::create_dir_all(parent)
+                let parent = parent.to_path_buf();
+                tokio::task::spawn_blocking(move || chronik_common::durable::create_dir_all(&parent))
                     .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|r| r)
                     .map_err(|e| ObjectStoreError::Other(format!("Failed to create directory: {}", e)))?;
+
             }
         }
         Ok(())
@@ -161,6 +165,10 @@ impl LocalBackend {
         {
             let path = entry.path();
             
+            // A write a crash cut short (`durable::write`).
+            if path.extension().is_some_and(|e| e == "partial") {
+                continue;
+            }
             if path.is_file() {
                 if let Ok(key) = self.path_to_key(&path) {
                     if key.starts_with(prefix) {
@@ -226,7 +234,9 @@ impl ObjectStore for LocalBackend {
         _options: PutOptions,
     ) -> ObjectStoreResult<()> {
         let path = self.build_path(key);
-        self.write_in_dir(&path, || fs::write(&path, &data)).await?;
+        // On disk before this returns: the caller may delete the only other
+        // copy (the WAL segment an archive was made from) on the strength of it.
+        self.write_in_dir(&path, || chronik_common::durable::write_async(&path, data.clone())).await?;
 
         debug!("Successfully wrote {} bytes to: {:?}", data.len(), path);
         Ok(())
@@ -240,17 +250,21 @@ impl ObjectStore for LocalBackend {
         let path = self.build_path(key);
         let renamed = self
             .write_in_dir(&path, || async {
-                match fs::rename(src, &path).await {
+                let (from, to) = (src.to_path_buf(), path.clone());
+                let moved = tokio::task::spawn_blocking(move || chronik_common::durable::rename(&from, &to)).await;
+                match moved.map_err(std::io::Error::other)? {
                     Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Ok(false),
                     r => r.map(|()| true),
                 }
             })
             .await?;
         if !renamed {
-            let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let partial = path.with_file_name(format!(".{file_name}.{}.partial", std::process::id()));
+            let partial = chronik_common::durable::partial_name(&path);
             self.write_in_dir(&partial, || async { fs::copy(src, &partial).await.map(|_| ()) }).await?;
-            if let Err(e) = fs::rename(&partial, &path).await {
+            let (from, to) = (partial.clone(), path.clone());
+            let moved = tokio::task::spawn_blocking(move || chronik_common::durable::rename(&from, &to)).await;
+            if let Err(e) = moved.map_err(std::io::Error::other).and_then(|r| r) {
+
                 let _ = fs::remove_file(&partial).await;
                 return Err(ObjectStoreError::Other(format!("Failed to move {:?} into place: {}", partial, e)));
             }
@@ -515,7 +529,8 @@ impl ObjectStore for LocalBackend {
         }
 
         // Write combined data
-        self.write_in_dir(&final_path, || fs::write(&final_path, &final_data)).await?;
+        let final_data = Bytes::from(final_data);
+        self.write_in_dir(&final_path, || chronik_common::durable::write_async(&final_path, final_data.clone())).await?;
 
         // Clean up temp directory
         let _ = fs::remove_dir_all(&temp_dir).await;
@@ -588,13 +603,21 @@ impl ObjectStore for LocalBackend {
     ) -> ObjectStoreResult<()> {
         let path = self.build_path(key);
         
-        let mut file = self.write_in_dir(&path, || fs::File::create(&path)).await?;
+        let partial = chronik_common::durable::partial_name(&path);
+        let mut file = self.write_in_dir(&partial, || fs::File::create(&partial)).await?;
 
         let bytes_copied = tokio::io::copy(&mut reader, &mut file)
             .await
             .map_err(|e| ObjectStoreError::Other(format!("Failed to copy data: {}", e)))?;
 
         file.flush().await.map_err(ObjectStoreError::Io)?;
+        drop(file);
+        let to = path.clone();
+        tokio::task::spawn_blocking(move || chronik_common::durable::rename(&partial, &to))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r)
+            .map_err(ObjectStoreError::Io)?;
 
         debug!("Streamed {} bytes to: {:?}", bytes_copied, path);
         Ok(())

@@ -87,6 +87,13 @@ impl WalWriter {
             .append(true)
             .open(&path)
             .await?;
+        // Its name too: forcing the file's data to disk does not promise that.
+        if let Some(dir) = path.as_ref().parent().map(Path::to_path_buf) {
+            tokio::task::spawn_blocking(move || chronik_common::durable::sync_dir(&dir))
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+
         Ok(WalWriter::Standard(file))
     }
 
@@ -1290,7 +1297,10 @@ impl GroupCommitWal {
 
         // Create new queue
         let partition_dir = self.base_dir.join(topic).join(partition.to_string());
-        tokio::fs::create_dir_all(&partition_dir).await?;
+        let dir = partition_dir.clone();
+        tokio::task::spawn_blocking(move || chronik_common::durable::create_dir_all(&dir))
+            .await
+            .map_err(std::io::Error::other)??;
 
         // Scan existing WAL files to find the next available segment_id.
         // After recovery, discover_sealed_segments() marks existing segments as sealed,

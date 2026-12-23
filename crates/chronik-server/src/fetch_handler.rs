@@ -942,6 +942,16 @@ impl FetchHandler {
 
                 raw_bytes
             }
+            Ok(Err(Error::InvalidSegment(what))) => {
+                // Clients ask again and again: said once per file.
+                static SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+                if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(what.clone()) {
+                    tracing::error!("{}-{}: the records at offset {} are damaged on this node: {}", topic, partition, fetch_offset, what);
+                }
+                let mut response = self.build_success_response(partition, high_watermark, log_start_offset, Vec::new());
+                response.error_code = 56; // KAFKA_STORAGE_ERROR
+                return Ok(response);
+            }
             Err(_) => {
                 // The parsed-records fallback below reads the same WAL range,
                 // so running it after a timeout only doubled the time a stuck
@@ -1252,7 +1262,14 @@ impl FetchHandler {
         // Labelled: a full budget must end the scan, not just this segment —
         // otherwise every remaining segment up to the high watermark is still
         // downloaded and deserialized, only to contribute nothing.
+        // The first segment here that is there but unreadable: what follows
+        // it must not be served as if it held nothing. (Another one may hold
+        // its offsets too, as after an interrupted archiving.)
+        let mut damaged: Option<(i64, String)> = None;
         'segments: for segment_info in &segments {
+            if damaged.as_ref().is_some_and(|(base, _)| segment_info.base_offset > *base) {
+                break 'segments;
+            }
             // A segment the catalog names may not be in this node's store; it
             // is one fewer source, not a failed fetch. Only the chunks this
             // fetch needs are read and decoded.
@@ -1263,6 +1280,10 @@ impl FetchHandler {
             .await
             {
                 Ok(segment) => segment,
+                Err(e) if self.object_store.exists(&segment_info.object_key).await.unwrap_or(false) => {
+                    damaged.get_or_insert((segment_info.base_offset, format!("{}: {}", segment_info.object_key, e)));
+                    continue 'segments;
+                }
                 Err(e) => {
                     tracing::debug!("RAW→SEGMENT: {} unavailable: {}", segment_info.object_key, e);
                     continue 'segments;
@@ -1275,7 +1296,7 @@ impl FetchHandler {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!("RAW→SEGMENT: {}: {}", segment_info.object_key, e);
+                    damaged.get_or_insert((segment_info.base_offset, format!("{}: {}", segment_info.object_key, e)));
                     continue 'segments;
                 }
             };
@@ -1290,6 +1311,8 @@ impl FetchHandler {
                 combined_bytes.len(), segments.len()
             );
             Ok(Some(combined_bytes))
+        } else if let Some((_, what)) = damaged {
+            Err(Error::InvalidSegment(what))
         } else {
             Ok(None)
         }
@@ -2062,6 +2085,7 @@ impl FetchHandler {
         // starts: bound the colder tiers by it, and read the WAL only if they
         // have nothing (its first batch then lets the reader move past a hole).
         let mut wal_deferred = false;
+        let mut damaged: Option<String> = None;
         for tier in 0..4 {
             if tier == 1 {
                 if let Some(wal) = self.wal_manager.as_ref() {
@@ -2108,7 +2132,15 @@ impl FetchHandler {
                         None
                     }
                 },
-                2 => self.try_fetch_raw_from_segments(topic, partition, fetch_offset, upper, max_bytes).await?,
+                2 => match self.try_fetch_raw_from_segments(topic, partition, fetch_offset, upper, max_bytes).await {
+                    // The search archive may hold these records.
+                    Err(Error::InvalidSegment(what)) => {
+                        damaged = Some(what);
+                        None
+                    }
+                    answer => answer?,
+                },
+
                 _ => self.try_fetch_raw_from_tantivy(topic, partition, fetch_offset, upper, max_bytes).await?,
             };
             let Some(bytes) = answer else { continue };
@@ -2123,6 +2155,12 @@ impl FetchHandler {
                 }
                 _ => return Ok(Some(bytes)),
             }
+        }
+        if let Some(what) = damaged {
+            // Not a hole in the log: records that were written and cannot be
+            // read. Answering with what comes after them hid that from every
+            // consumer, and from the followers copying this log.
+            return Err(Error::InvalidSegment(what));
         }
         if later.is_none() && wal_deferred {
             // No colder tier holds the gap below the WAL: a genuine hole. The

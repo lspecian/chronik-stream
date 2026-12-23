@@ -512,19 +512,10 @@ impl SegmentIndex {
             let json = serde_json::to_string_pretty(&serializable)
                 .map_err(|e| Error::Internal(format!("Failed to serialize index: {}", e)))?;
 
-            // Ensure parent directory exists
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await
-                    .map_err(|e| Error::Internal(format!("Failed to create index directory: {}", e)))?;
-            }
-
-            // Write to temp file first, then rename (atomic)
-            let temp_path = path.with_extension("tmp");
-            tokio::fs::write(&temp_path, json).await
+            // Whole or not at all, and on disk: the catalogue of the archives.
+            chronik_common::durable::write_async(path, json.into())
+                .await
                 .map_err(|e| Error::Internal(format!("Failed to write index: {}", e)))?;
-
-            tokio::fs::rename(&temp_path, path).await
-                .map_err(|e| Error::Internal(format!("Failed to rename index file: {}", e)))?;
 
             debug!(path = %path.display(), "Saved segment index to disk");
 
