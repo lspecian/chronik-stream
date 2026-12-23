@@ -3,39 +3,49 @@
 //! Provides JSON extraction, binary decoding, and other utility functions.
 
 use anyhow::Result;
-use datafusion::arrow::array::{Array, ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDF, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
-/// Extract bytes from any binary-like Arrow array type at a given index.
-/// Handles BinaryArray, BinaryViewArray, and LargeBinaryArray.
+/// The bytes of any binary or text array at `idx`: a message value, or a
+/// JSON text column (#244). `None` for NULL and for any other type.
 fn get_binary_value(arr: &dyn Array, idx: usize) -> Option<&[u8]> {
     if arr.is_null(idx) {
         return None;
     }
-    if let Some(ba) = arr.as_any().downcast_ref::<BinaryArray>() {
-        Some(ba.value(idx))
-    } else if let Some(bva) = arr.as_any().downcast_ref::<BinaryViewArray>() {
-        Some(bva.value(idx))
-    } else if let Some(lba) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-        Some(lba.value(idx))
-    } else {
-        None
+    let any = arr.as_any();
+    None.or_else(|| any.downcast_ref::<BinaryArray>().map(|a| a.value(idx)))
+        .or_else(|| any.downcast_ref::<BinaryViewArray>().map(|a| a.value(idx)))
+        .or_else(|| any.downcast_ref::<LargeBinaryArray>().map(|a| a.value(idx)))
+        .or_else(|| any.downcast_ref::<StringViewArray>().map(|a| a.value(idx).as_bytes()))
+        .or_else(|| any.downcast_ref::<StringArray>().map(|a| a.value(idx).as_bytes()))
+        .or_else(|| any.downcast_ref::<LargeStringArray>().map(|a| a.value(idx).as_bytes()))
+}
+
+/// The length of an array [`get_binary_value`] reads, or an error naming the
+/// type of one it does not. An untyped NULL column reads as NULLs.
+fn get_binary_len(arr: &dyn Array) -> datafusion::error::Result<usize> {
+    match arr.data_type() {
+        DataType::Binary
+        | DataType::BinaryView
+        | DataType::LargeBinary
+        | DataType::Utf8
+        | DataType::Utf8View
+        | DataType::LargeUtf8
+        | DataType::Null => Ok(arr.len()),
+        other => Err(datafusion::error::DataFusionError::Execution(format!("expected binary or text, got {other}"))),
     }
 }
 
-/// Get the length of any binary-like Arrow array.
-fn get_binary_len(arr: &dyn Array) -> Option<usize> {
-    if arr.as_any().downcast_ref::<BinaryArray>().is_some()
-        || arr.as_any().downcast_ref::<BinaryViewArray>().is_some()
-        || arr.as_any().downcast_ref::<LargeBinaryArray>().is_some()
-    {
-        Some(arr.len())
-    } else {
-        None
-    }
+/// A text argument, whichever encoding it arrives in.
+fn text_arg(arr: &ArrayRef) -> datafusion::error::Result<StringArray> {
+    let text = datafusion::arrow::compute::cast(arr, &DataType::Utf8)?;
+    text.as_any()
+        .downcast_ref::<StringArray>()
+        .cloned()
+        .ok_or_else(|| datafusion::error::DataFusionError::Execution(format!("expected text, got {}", arr.data_type())))
 }
 
 /// Register all custom UDFs with a SessionContext.
@@ -133,7 +143,7 @@ impl ScalarUDFImpl for RegexpMatchesUdf {
 }
 
 /// Generic JSON extract UDF - returns raw JSON value as string.
-/// Usage: json_extract(binary_column, '$.field.path') -> string (JSON)
+/// Usage: json_extract(column, '$.field.path') -> string (JSON)
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct JsonExtractUdf {
     signature: Signature,
@@ -171,14 +181,8 @@ impl ScalarUDFImpl for JsonExtractUdf {
         let args = ColumnarValue::values_to_arrays(args)?;
 
         let bin_arr = args[0].as_ref();
-        let len = get_binary_len(bin_arr)
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal(
-                format!("Expected binary array, got {}", args[0].data_type())
-            ))?;
-        let path_array = args[1]
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal("Expected string array".to_string()))?;
+        let len = get_binary_len(bin_arr)?;
+        let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::StringBuilder::new();
 
@@ -242,14 +246,8 @@ impl ScalarUDFImpl for JsonExtractStringUdf {
         let args = ColumnarValue::values_to_arrays(args)?;
 
         let bin_arr = args[0].as_ref();
-        let len = get_binary_len(bin_arr)
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal(
-                format!("Expected binary array, got {}", args[0].data_type())
-            ))?;
-        let path_array = args[1]
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal("Expected string array".to_string()))?;
+        let len = get_binary_len(bin_arr)?;
+        let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::StringBuilder::new();
 
@@ -313,14 +311,8 @@ impl ScalarUDFImpl for JsonExtractIntUdf {
         let args = ColumnarValue::values_to_arrays(args)?;
 
         let bin_arr = args[0].as_ref();
-        let len = get_binary_len(bin_arr)
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal(
-                format!("Expected binary array, got {}", args[0].data_type())
-            ))?;
-        let path_array = args[1]
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal("Expected string array".to_string()))?;
+        let len = get_binary_len(bin_arr)?;
+        let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::Int64Builder::new();
 
@@ -384,14 +376,8 @@ impl ScalarUDFImpl for JsonExtractFloatUdf {
         let args = ColumnarValue::values_to_arrays(args)?;
 
         let bin_arr = args[0].as_ref();
-        let len = get_binary_len(bin_arr)
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal(
-                format!("Expected binary array, got {}", args[0].data_type())
-            ))?;
-        let path_array = args[1]
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal("Expected string array".to_string()))?;
+        let len = get_binary_len(bin_arr)?;
+        let path_array = text_arg(&args[1])?;
 
         let mut builder = datafusion::arrow::array::Float64Builder::new();
 
@@ -455,10 +441,7 @@ impl ScalarUDFImpl for DecodeUtf8Udf {
         let args = ColumnarValue::values_to_arrays(args)?;
 
         let bin_arr = args[0].as_ref();
-        let len = get_binary_len(bin_arr)
-            .ok_or_else(|| datafusion::error::DataFusionError::Internal(
-                format!("Expected binary array, got {}", args[0].data_type())
-            ))?;
+        let len = get_binary_len(bin_arr)?;
 
         let mut builder = datafusion::arrow::array::StringBuilder::new();
 
@@ -728,32 +711,82 @@ fn extract_json_float(json_bytes: &[u8], path: &str) -> Option<f64> {
     value.as_f64()
 }
 
-/// Simple JSON path extraction (supports $.field.nested syntax).
+/// The value at `path`: `$`, then `.key`, `["key"]` or `['key']` (for a key
+/// holding a dot or a bracket, as `http.method`) and `[0]`, in any order.
+/// `None` when nothing is there or the path is malformed.
 fn json_path_get<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    let path = path.strip_prefix("$.")?;
-    let parts: Vec<&str> = path.split('.').collect();
-
+    let mut rest = path.strip_prefix('$')?;
     let mut current = json;
-    for part in parts {
-        // Handle array index: field[0]
-        if let Some(idx_start) = part.find('[') {
-            let field = &part[..idx_start];
-            let idx_str = &part[idx_start + 1..part.len() - 1];
-            let idx: usize = idx_str.parse().ok()?;
-
-            current = current.get(field)?;
-            current = current.get(idx)?;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            current = current.get(&after[..end])?;
+            rest = &after[end..];
         } else {
-            current = current.get(part)?;
+            let after = rest.strip_prefix('[')?;
+            if let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let (key, tail) = after[1..].split_once(quote)?;
+                current = current.get(key)?;
+                rest = tail.strip_prefix(']')?;
+            } else {
+                let (index, tail) = after.split_once(']')?;
+                current = current.get(index.parse::<usize>().ok()?)?;
+                rest = tail;
+            }
         }
     }
-
     Some(current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_paths_reach_dotted_keys_and_never_panic() {
+        let json = serde_json::json!({"http.method": "GET", "a": {"b.c": [1, {"d]": 2}]}, "l": [[5]]});
+        for (path, want) in [
+            (r#"$["http.method"]"#, Some(serde_json::json!("GET"))),
+            ("$['http.method']", Some(serde_json::json!("GET"))),
+            (r#"$.a["b.c"][1]["d]"]"#, Some(serde_json::json!(2))),
+            ("$.l[0][0]", Some(serde_json::json!(5))),
+            ("$", Some(json.clone())),
+            ("$.http.method", None),
+            ("$.l[", None),
+            ("$.l[x]", None),
+            ("$.l[é", None),
+            (r#"$["http.method"#, None),
+            (r#"$[""#, None),
+            ("l", None),
+            ("", None),
+        ] {
+            assert_eq!(json_path_get(&json, path).cloned(), want, "{path}");
+        }
+    }
+
+    /// #244: the JSON functions read text columns, in every encoding, as they
+    /// read the binary message value.
+    #[tokio::test]
+    async fn json_functions_read_text_columns() {
+        let engine = crate::ColumnarQueryEngine::new();
+        let json = r#"{"cpu":"c0","http.status":500,"load":0.5}"#;
+        for ty in ["Utf8", "Utf8View", "LargeUtf8", "Binary", "BinaryView"] {
+            let column = format!("arrow_cast('{json}', '{ty}')");
+            let sql = format!(
+                "SELECT CAST(json_extract_string(c, '$.cpu') = 'c0' \
+                    AND json_extract(c, '$.cpu') = '\"c0\"' \
+                    AND json_extract_int(c, '$[\"http.status\"]') = 500 \
+                    AND json_extract_float(c, '$.load') = 0.5 \
+                    AND json_project_string(c, '/cpu') = 'c0' \
+                    AND json_extract_string(c, '$.none') IS NULL AS VARCHAR) AS ok FROM (SELECT {column} AS c)"
+            );
+            let batches = engine.execute_sql(&sql).await.unwrap_or_else(|e| panic!("{ty}: {e}"));
+            assert_eq!(text_arg(batches[0].column(0)).unwrap().value(0), "true", "{ty}");
+        }
+        let nulls = engine.execute_sql("SELECT json_extract_string(NULL, '$.a') AS v").await.unwrap();
+        assert!(nulls[0].column(0).is_null(0));
+        assert!(engine.execute_sql("SELECT json_extract_string(1, '$.a') AS v").await.is_err());
+    }
 
     #[test]
     fn test_json_path_simple() {
@@ -1018,7 +1051,7 @@ impl ScalarUDFImpl for JsonProjectUdf {
 pub fn project_binary_array(values: &dyn Array, spec: &crate::projection::ColumnSpec) -> Option<ArrayRef> {
     use crate::projection::{ColumnType, Projected};
     use datafusion::arrow::array::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampNanosecondBuilder};
-    let len = get_binary_len(values)?;
+    let len = get_binary_len(values).ok()?;
     let extracted = (0..len).map(|i| {
         get_binary_value(values, i)
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
