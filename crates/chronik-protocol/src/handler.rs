@@ -2594,7 +2594,7 @@ impl ProtocolHandler {
                 _ => {
                     // Unsupported resource type
                     results.push(DescribeConfigsResult {
-                        error_code: 87, // INVALID_CONFIG
+                        error_code: 42, // INVALID_REQUEST
                         error_message: Some(format!("Unsupported resource type: {}", resource.resource_type)),
                         resource_type: resource.resource_type,
                         resource_name: resource.resource_name,

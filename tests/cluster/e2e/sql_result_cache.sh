@@ -6,8 +6,10 @@
 # answers from its own cache), a columnar topic gets two waves of records with a
 # pause between them, small WAL segments so each wave becomes many Parquet
 # segments. Each query shape is asked three times (the cache admits a query on
-# its second use) and every answer is compared with the same query made
-# volatile by `random() >= 0`, which the cache refuses, so the engine answers it
+# its second use), then again until the cache serves it (with many parts
+# missing they are computed behind the request, #256), and every answer is
+# compared with the same query made volatile by `random() >= 0`, which the
+# cache refuses, so the engine answers it
 # directly. Shapes: COUNT, GROUP BY with SUM/MIN/MAX/AVG, HAVING + ORDER BY +
 # LIMIT, scalar AVG over floats, the cold table with a filter, a sliding
 # `now() - INTERVAL` window, a fixed window starting between the waves (first
@@ -80,11 +82,15 @@ EOF
 }
 
 compare_all() { # phase
-  local q r o got want n=0
+  local q r o got want n=0 h i
   while IFS='|' read -r q r o; do
     n=$((n + 1))
     want=$(sql "$r")
-    for i in 1 2 3; do
+    h=$(hits)
+    # Three asks, then until one is served from the cache (5 s at most: a
+    # shape whose window holds no whole segment never is).
+    for i in $(seq 13); do
+      [ "$i" -gt 3 ] && { [ "$(hits)" -gt "$h" ] && break; sleep 0.5; }
       got=$(sql "$q")
       if [ "$o" = y ]; then a=$(canon <<<"$got"); b=$(canon <<<"$want")
       else a=$(canon_sorted <<<"$got"); b=$(canon_sorted <<<"$want"); fi
@@ -92,7 +98,7 @@ compare_all() { # phase
         bad "$1 shape $n ask $i: got $a want $b ($q)"; break
       fi
     done
-    [ "$a" = "$b" ] && ok "$1 shape $n x3 = engine ($(head -c 80 <<<"$a"))"
+    [ "$a" = "$b" ] && ok "$1 shape $n x$i = engine, $([ "$(hits)" -gt "$h" ] && echo "served from the cache" || echo "not from the cache") ($(head -c 80 <<<"$a"))"
   done < <(shapes)
 }
 

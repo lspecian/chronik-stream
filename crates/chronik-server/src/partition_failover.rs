@@ -44,17 +44,22 @@ use tracing::{debug, error, info, warn};
 use crate::cluster_catalog::ClusterCatalog;
 
 /// How often peer liveness is sampled and assignments are checked.
-const DEFAULT_TICK: Duration = Duration::from_secs(2);
+const DEFAULT_TICK: Duration = Duration::from_secs(1);
 
-/// How long a node may go unheard-from before it is treated as dead.
+/// How long a node may go without a live sample before it is treated as dead.
 ///
-/// Must be comfortably larger than the tick and than Raft's election timeout,
-/// because `recent_active` is cleared once per election-timeout cycle: a live
-/// peer reads inactive for part of every cycle, and a window this side of that
-/// would declare healthy nodes dead on a timer. Kafka's equivalent
-/// (`replica.lag.time.max.ms`, and the broker session timeout) sits in the same
-/// range for the same reason.
-const DEFAULT_LIVENESS_WINDOW: Duration = Duration::from_secs(30);
+/// A sample counts a peer live when the Raft leader heard from it within an
+/// election timeout (2 s; heartbeats go every 300 ms), so a broker is given
+/// up about 7 s after its last message and its partitions have a leader
+/// again about 8 s after it died: Kafka's broker session timeout is 9 s.
+/// A new Raft leader also watches for one whole window before it decides
+/// (`grace_expired`), so a dead catalog leader's partitions take an election
+/// longer. It was 30 s, from when a sample was Raft's `recent_active` flag,
+/// cleared once per election timeout, which read a live peer as silent for
+/// part of every cycle: with acks=all, produces to a partition whose leader
+/// stayed down timed out for 28 s (#260). Several ticks, so that one late
+/// sample is not a death.
+const DEFAULT_LIVENESS_WINDOW: Duration = Duration::from_secs(5);
 
 /// How often leadership is returned to preferred replicas. Kafka's
 /// `leader.imbalance.check.interval.seconds` default.

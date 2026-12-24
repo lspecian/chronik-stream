@@ -21,7 +21,11 @@
 //! 3. Each segment's part is looked up by the segment's identity (path, size,
 //!    modification time) and the query; missing parts are computed, one scratch
 //!    context per segment holding just that segment under the topic's own
-//!    table names. The hot buffer's part is always computed.
+//!    table names. The hot buffer's part is always computed. A request
+//!    computes at most [`INLINE_FILL_MAX`] missing parts itself; with more
+//!    missing (the query's second use, the first after a restart) it is
+//!    answered by the engine as before and the parts are computed behind it
+//!    (`fill_behind`), once per query at a time (#256).
 //! 4. Time windows (`CHRONIK_SQL_RESULT_CACHE_TIME_WINDOWS`): conditions of the
 //!    form `_timestamp <op> constant` (and `BETWEEN`) are taken out of the
 //!    cache key. A segment whose whole time range satisfies them reuses the
@@ -64,6 +68,12 @@ use tracing::{debug, info};
 use super::query_router::{MergePlan, SqlMerge};
 use super::sql_handler::{SqlResponse, TopicSqlShape};
 use super::UnifiedApiState;
+
+/// Segments' parts a request computes itself, at most. Each is a query of its
+/// own (a context, a plan, a scan), together several times the one scan the
+/// engine runs for the same answer: with 300 segments the request that filled
+/// the cache took 7 to 10 times a normal one.
+const INLINE_FILL_MAX: usize = 8;
 
 /// Default budget (`CHRONIK_SQL_RESULT_CACHE_BYTES`).
 const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
@@ -156,6 +166,8 @@ struct State {
     refused: HashSet<String>,
     /// Footer time ranges of local segments, by identity.
     ranges: HashMap<String, Option<(i64, i64)>>,
+    /// Queries whose parts are being computed behind a request.
+    filling: HashSet<String>,
 }
 
 struct Cache {
@@ -203,6 +215,21 @@ impl Cache {
         s.entries.insert(key, Entry { partial, bytes, tick: now });
         s.bytes += bytes;
         MetricsRecorder::set_sql_result_cache_size(s.entries.len() as u64, s.bytes);
+    }
+
+    /// How many of `keys` the cache does not hold (no entry counts as used).
+    fn lacking<'a>(&self, keys: impl Iterator<Item = &'a str>) -> usize {
+        let s = self.state.lock().unwrap();
+        keys.filter(|k| !s.entries.contains_key(*k)).count()
+    }
+
+    /// Marks `query` as being filled; false when it already is.
+    fn start_fill(&self, query: &str) -> bool {
+        self.state.lock().unwrap().filling.insert(query.to_string())
+    }
+
+    fn end_fill(&self, query: &str) {
+        self.state.lock().unwrap().filling.remove(query);
     }
 
     /// Counts a use of `query`; true once it has been asked often enough.
@@ -741,6 +768,132 @@ fn shape_fingerprint(shape: &TopicSqlShape) -> u64 {
     h.finish()
 }
 
+/// Why a set of segments has no combined part.
+enum FillEnd {
+    /// A segment's part has more rows than are kept.
+    TooLarge,
+    Failed(String),
+}
+
+/// The combined part of `segments` (path, cache key) for the query keyed
+/// `key_sql`: each segment's part from the cache or computed and kept, and
+/// their combination kept under `set_key`. With it, the parts found and the
+/// parts computed.
+#[allow(clippy::too_many_arguments)]
+async fn set_part(
+    engine: &ColumnarQueryEngine,
+    shape: &TopicSqlShape,
+    plan: &Plan,
+    strategy: &SqlMerge,
+    key_sql: &str,
+    segments: &[(String, String)],
+    set_key: Option<&str>,
+    concurrency: usize,
+) -> Result<(Arc<Partial>, u64, u64), FillEnd> {
+    let cfg = config();
+    let cache = Cache::shared();
+    let mut segment_parts: Vec<Option<Arc<Partial>>> = segments.iter().map(|(_, k)| cache.get(k)).collect();
+    let hits = segment_parts.iter().filter(|p| p.is_some()).count() as u64;
+    let missing: Vec<usize> = (0..segments.len()).filter(|&j| segment_parts[j].is_none()).collect();
+    let misses = missing.len() as u64;
+    let computed: Vec<(usize, Result<SqlResponse, String>)> = stream::iter(missing)
+        .map(|j| {
+            let path = segments[j].0.clone();
+            async move { (j, run_part(engine, shape, plan, key_sql, Source::Segment(path), cfg.max_rows, None).await) }
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+    for (j, result) in computed {
+        match result {
+            Ok(r) if r.truncated => return Err(FillEnd::TooLarge),
+            Ok(r) => {
+                let p = Arc::new(Partial::from_response(r));
+                cache.put(segments[j].1.clone(), p.clone());
+                segment_parts[j] = Some(p);
+            }
+            Err(e) => return Err(FillEnd::Failed(e)),
+        }
+    }
+    let responses: Vec<SqlResponse> =
+        segment_parts.into_iter().map(|p| p.expect("every segment computed").to_response()).collect();
+    let set = Arc::new(Partial::from_response(combine(strategy, responses, None)));
+    if let Some(k) = set_key {
+        cache.put(k.to_string(), set.clone());
+    }
+    Ok((set, hits, misses))
+}
+
+/// What [`fill_behind`] computes, owned: the request it serves goes on
+/// without it.
+struct Fill {
+    engine: Arc<ColumnarQueryEngine>,
+    shape: Arc<TopicSqlShape>,
+    plan: Arc<Plan>,
+    /// The query as asked (its merge strategy is derived from it again).
+    sql: String,
+    key_sql: String,
+    /// The key the cache knows the query by.
+    query_key: String,
+    segments: Vec<(String, String)>,
+    set_key: Option<String>,
+}
+
+/// Compute a query's missing parts on a task of their own, unless one is at
+/// it already. On the runtime the request runs on (the query runtime: its
+/// threads are niced and apart from those serving Kafka clients), with half
+/// the request path's concurrency: nobody waits for it.
+fn fill_behind(fill: Fill) {
+    let cache = Cache::shared();
+    if !cache.start_fill(&fill.query_key) {
+        return;
+    }
+    /// Clears the mark however the task ends.
+    struct Filling(String);
+    impl Drop for Filling {
+        fn drop(&mut self) {
+            Cache::shared().end_fill(&self.0);
+        }
+    }
+    let filling = Filling(fill.query_key.clone());
+    tokio::spawn(async move {
+        let _filling = filling;
+        let started = std::time::Instant::now();
+        let strategy = super::query_router::sql_merge_strategy(&fill.sql);
+        let concurrency = (config().concurrency / 2).max(1);
+        let end = set_part(
+            &fill.engine,
+            &fill.shape,
+            &fill.plan,
+            &strategy,
+            &fill.key_sql,
+            &fill.segments,
+            fill.set_key.as_deref(),
+            concurrency,
+        )
+        .await;
+        match end {
+            Ok((_, _, computed)) => {
+                MetricsRecorder::record_sql_result_cache(0, computed);
+                debug!(
+                    query = %fill.sql,
+                    segments = fill.segments.len(),
+                    computed,
+                    ms = started.elapsed().as_millis() as u64,
+                    "SQL result cache filled behind a request"
+                );
+            }
+            Err(FillEnd::TooLarge) => {
+                debug!(query = %fill.sql, "SQL result cache: a segment's part is too large to keep");
+                cache.refuse(&fill.query_key);
+            }
+            Err(FillEnd::Failed(e)) => {
+                debug!(query = %fill.sql, error = %e, "SQL result cache: filling behind a request failed");
+            }
+        }
+    });
+}
+
 /// Answer `sql` from cached and freshly computed parts, or `None` to have the
 /// caller run it as before.
 pub(super) async fn try_execute(
@@ -765,7 +918,7 @@ pub(super) async fn try_execute(
         _ => return None,
     };
     let now_type = if cfg.time_windows { now_type(engine).await } else { None };
-    let plan = analyse(&part_sql, now_type)?;
+    let plan = Arc::new(analyse(&part_sql, now_type)?);
     let shape = state.sql_tables.shape_for_table(&plan.base_table)?;
     if !shape.has_cold || shape.cold_dedup || shape.cold_schema.is_none() {
         return None;
@@ -839,56 +992,47 @@ pub(super) async fn try_execute(
         members.sort_unstable();
         Some(format!("set|{fp}|{key_sql}|{}", members.join(";")))
     };
-    let set_part = set_key.as_deref().and_then(|k| cache.get(k));
-    if let Some(p) = set_part {
+    let kept_set = set_key.as_deref().and_then(|k| cache.get(k));
+    if let Some(p) = kept_set {
         hits += 1;
         parts.push(p.to_response());
     } else if !reused.is_empty() {
-        let mut segment_parts: Vec<Option<Arc<Partial>>> =
-            reused.iter().map(|(_, k)| cache.get(k)).collect();
-        hits += segment_parts.iter().filter(|p| p.is_some()).count() as u64;
-        let missing: Vec<usize> =
-            (0..reused.len()).filter(|&j| segment_parts[j].is_none()).collect();
-        misses += missing.len() as u64;
-        let computed: Vec<(usize, Result<SqlResponse, String>)> = stream::iter(missing)
-            .map(|j| {
-                let path = paths[reused[j].0].clone();
-                let shape = &shape;
-                let plan = &plan;
-                let key_sql = &key_sql;
-                async move {
-                    (j, run_part(engine, shape, plan, key_sql, Source::Segment(path), cfg.max_rows, None).await)
-                }
-            })
-            .buffer_unordered(cfg.concurrency)
-            .collect()
-            .await;
-        for (j, result) in computed {
-            match result {
-                Ok(r) if r.truncated => {
-                    debug!(query = %sql, "SQL result cache: a segment's part is too large to keep");
-                    cache.refuse(&format!("{fp}|{key_sql}"));
-                    return None;
-                }
-                Ok(r) => {
-                    let p = Arc::new(Partial::from_response(r));
-                    cache.put(reused[j].1.clone(), p.clone());
-                    segment_parts[j] = Some(p);
-                }
-                Err(e) => {
-                    debug!(query = %sql, error = %e, "SQL result cache: a segment's part failed; running the query as before");
-                    return None;
-                }
+        let query_key = format!("{fp}|{key_sql}");
+        let segments: Vec<(String, String)> =
+            reused.iter().map(|(i, k)| (paths[*i].clone(), k.clone())).collect();
+        // Many parts to compute: the engine answers this request, and the
+        // parts are there for the next (#256).
+        if cache.lacking(segments.iter().map(|(_, k)| k.as_str())) > INLINE_FILL_MAX {
+            if let Some(engine) = state.query_engine.clone() {
+                fill_behind(Fill {
+                    engine,
+                    shape: shape.clone(),
+                    plan: plan.clone(),
+                    sql: sql.to_string(),
+                    key_sql,
+                    query_key,
+                    segments,
+                    set_key,
+                });
+            }
+            return None;
+        }
+        match set_part(engine, &shape, &plan, &strategy, &key_sql, &segments, set_key.as_deref(), cfg.concurrency).await {
+            Ok((set, h, m)) => {
+                hits += h;
+                misses += m;
+                parts.push(set.to_response());
+            }
+            Err(FillEnd::TooLarge) => {
+                debug!(query = %sql, "SQL result cache: a segment's part is too large to keep");
+                cache.refuse(&query_key);
+                return None;
+            }
+            Err(FillEnd::Failed(e)) => {
+                debug!(query = %sql, error = %e, "SQL result cache: a segment's part failed; running the query as before");
+                return None;
             }
         }
-        let responses: Vec<SqlResponse> =
-            segment_parts.into_iter().map(|p| p.expect("every segment computed").to_response()).collect();
-        let set = combine(&strategy, responses, None);
-        let set = Arc::new(Partial::from_response(set));
-        if let Some(k) = set_key {
-            cache.put(k, set.clone());
-        }
-        parts.push(set.to_response());
     }
 
     // Straddling and remote segments, and the hot buffer: always computed.
