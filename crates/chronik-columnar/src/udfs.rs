@@ -1003,7 +1003,7 @@ mod tests {
 /// where records are not yet in Parquet, so a column reads the same whichever
 /// tier holds the record. `paths` is the column's pointer list, `/a/b|/c`.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct JsonProjectUdf {
+pub(crate) struct JsonProjectUdf {
     name: &'static str,
     ty: crate::projection::ColumnType,
     signature: Signature,
@@ -1012,6 +1012,23 @@ struct JsonProjectUdf {
 impl JsonProjectUdf {
     fn new(name: &'static str, ty: crate::projection::ColumnType) -> Self {
         Self { name, ty, signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable) }
+    }
+
+    /// The column a call with this second argument projects.
+    pub(crate) fn spec(&self, paths: &datafusion::common::ScalarValue) -> datafusion::error::Result<crate::projection::ColumnSpec> {
+        use datafusion::common::ScalarValue::{LargeUtf8, Utf8, Utf8View};
+        let (Utf8(Some(paths)) | Utf8View(Some(paths)) | LargeUtf8(Some(paths))) = paths else {
+            return Err(self.paths_not_literal());
+        };
+        crate::projection::ColumnSpec::parse(&format!("c:{}:{}", self.ty.as_str(), paths))
+            .map_err(datafusion::error::DataFusionError::Plan)
+    }
+
+    fn paths_not_literal(&self) -> datafusion::error::DataFusionError {
+        datafusion::error::DataFusionError::Plan(format!(
+            "{}: the second argument must be a string literal of JSON pointers",
+            self.name
+        ))
     }
 }
 
@@ -1054,23 +1071,10 @@ impl ScalarUDFImpl for JsonProjectUdf {
         func_args: ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
         let args = func_args.args.as_slice();
-        use crate::projection::ColumnSpec;
-
-        use datafusion::common::ScalarValue;
-
-        let paths = match &args[1] {
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(p)))
-            | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(p)))
-            | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(p))) => p.clone(),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Plan(format!(
-                    "{}: the second argument must be a string literal of JSON pointers",
-                    self.name
-                )))
-            }
+        let ColumnarValue::Scalar(paths) = &args[1] else {
+            return Err(self.paths_not_literal());
         };
-        let spec = ColumnSpec::parse(&format!("c:{}:{}", self.ty.as_str(), paths))
-            .map_err(datafusion::error::DataFusionError::Plan)?;
+        let spec = self.spec(paths)?;
         let values = args[0].clone().into_array(1)?;
         let array = project_binary_array(values.as_ref(), &spec).ok_or_else(|| {
             datafusion::error::DataFusionError::Internal(format!(
@@ -1086,70 +1090,70 @@ impl ScalarUDFImpl for JsonProjectUdf {
 
 /// The column `spec` computed from a binary column of message values, in the
 /// column's SQL type: NULL where a value is not JSON or does not convert.
-/// `None` when `values` is not binary. Shared by the `json_project_*` UDFs and
-/// the cold-side schema adapter, so both compute exactly what the writer does.
+/// `None` when `values` is not binary.
 pub fn project_binary_array(values: &dyn Array, spec: &crate::projection::ColumnSpec) -> Option<ArrayRef> {
+    project_binary_columns(values, std::slice::from_ref(spec))?.pop()
+}
+
+/// [`project_binary_array`] for several columns, parsing each message once.
+/// Shared by the `json_project_*` UDFs and the columns derived at query time
+/// ([`crate::derived`]), so all compute exactly what the writer does.
+pub(crate) fn project_binary_columns(values: &dyn Array, specs: &[crate::projection::ColumnSpec]) -> Option<Vec<ArrayRef>> {
     use crate::projection::{ColumnType, Projected};
     use datafusion::arrow::array::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampNanosecondBuilder};
+
+    enum Column {
+        Text(StringBuilder),
+        Int(Int64Builder),
+        Float(Float64Builder),
+        Bool(BooleanBuilder),
+        Time(TimestampNanosecondBuilder),
+    }
+
     let len = get_binary_len(values).ok()?;
     charge_parsing(len);
-    let extracted = (0..len).map(|i| {
-        get_binary_value(values, i)
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .and_then(|v| spec.extract(&v))
-    });
-    Some(match spec.ty {
-        ColumnType::String | ColumnType::Json => {
-            let mut b = StringBuilder::new();
-            for v in extracted {
-                match v {
-                    Some(Projected::Str(s)) => b.append_value(s),
-                    _ => b.append_null(),
-                }
+    let mut columns: Vec<Column> = specs
+        .iter()
+        .map(|spec| match spec.ty {
+            ColumnType::String | ColumnType::Json => Column::Text(StringBuilder::new()),
+            ColumnType::Int64 => Column::Int(Int64Builder::with_capacity(len)),
+            ColumnType::Float64 => Column::Float(Float64Builder::with_capacity(len)),
+            ColumnType::Boolean => Column::Bool(BooleanBuilder::with_capacity(len)),
+            ColumnType::Timestamp => Column::Time(
+                TimestampNanosecondBuilder::with_capacity(len).with_timezone(crate::projection::TIMESTAMP_TZ),
+            ),
+        })
+        .collect();
+    for i in 0..len {
+        let message = get_binary_value(values, i).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+        for (spec, column) in specs.iter().zip(&mut columns) {
+            let value = message.as_ref().and_then(|m| spec.extract(m));
+            match (column, value) {
+                (Column::Text(b), Some(Projected::Str(s))) => b.append_value(s),
+                (Column::Text(b), _) => b.append_null(),
+                (Column::Int(b), Some(Projected::Int(x))) => b.append_value(x),
+                (Column::Int(b), _) => b.append_null(),
+                (Column::Float(b), Some(Projected::Float(x))) => b.append_value(x),
+                (Column::Float(b), _) => b.append_null(),
+                (Column::Bool(b), Some(Projected::Bool(x))) => b.append_value(x),
+                (Column::Bool(b), _) => b.append_null(),
+                (Column::Time(b), Some(Projected::TimestampNanos(x))) => b.append_value(x),
+                (Column::Time(b), _) => b.append_null(),
             }
-            Arc::new(b.finish())
         }
-        ColumnType::Int64 => {
-            let mut b = Int64Builder::new();
-            for v in extracted {
-                match v {
-                    Some(Projected::Int(x)) => b.append_value(x),
-                    _ => b.append_null(),
-                }
-            }
-            Arc::new(b.finish())
-        }
-        ColumnType::Float64 => {
-            let mut b = Float64Builder::new();
-            for v in extracted {
-                match v {
-                    Some(Projected::Float(x)) => b.append_value(x),
-                    _ => b.append_null(),
-                }
-            }
-            Arc::new(b.finish())
-        }
-        ColumnType::Boolean => {
-            let mut b = BooleanBuilder::new();
-            for v in extracted {
-                match v {
-                    Some(Projected::Bool(x)) => b.append_value(x),
-                    _ => b.append_null(),
-                }
-            }
-            Arc::new(b.finish())
-        }
-        ColumnType::Timestamp => {
-            let mut b = TimestampNanosecondBuilder::new().with_timezone(crate::projection::TIMESTAMP_TZ);
-            for v in extracted {
-                match v {
-                    Some(Projected::TimestampNanos(x)) => b.append_value(x),
-                    _ => b.append_null(),
-                }
-            }
-            Arc::new(b.finish())
-        }
-    })
+    }
+    Some(
+        columns
+            .into_iter()
+            .map(|column| match column {
+                Column::Text(mut b) => Arc::new(b.finish()) as ArrayRef,
+                Column::Int(mut b) => Arc::new(b.finish()),
+                Column::Float(mut b) => Arc::new(b.finish()),
+                Column::Bool(mut b) => Arc::new(b.finish()),
+                Column::Time(mut b) => Arc::new(b.finish()),
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

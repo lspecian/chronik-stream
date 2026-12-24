@@ -15,8 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use datafusion::arrow::array::{new_null_array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -24,9 +23,9 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::error::Result as DFResult;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::logical_expr::{ColumnarValue, Expr, TableProviderFilterPushDown};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_adapter::{
@@ -618,7 +617,7 @@ impl TableProvider for LiveParquetTableProvider {
 /// history — present and wrong. Instead, for a segment that lacks a projected
 /// column, every reference to it (in the projection and in pushed-down
 /// predicates alike) is rewritten to compute the column from that segment's
-/// `_value`, exactly as the writer would have (`project_binary_array`). A
+/// `_value`, exactly as the writer would have (`project_binary_columns`). A
 /// segment that has the column is read as usual, so only old segments pay for
 /// decoding `_value`, and only when the query uses the column. A segment that
 /// has it with another type is one that lacks it: a field stored as text or
@@ -647,6 +646,7 @@ impl PhysicalExprAdapterFactory for ProjectingExprAdapterFactory {
             projected: self.projected.clone(),
             value_idx: physical_file_schema.index_of("_value").ok(),
             physical_file_schema: physical_file_schema.clone(),
+            derived: Arc::default(),
             default: DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)?,
         }))
     }
@@ -661,11 +661,12 @@ fn reads_as(file: &DataType, want: &DataType) -> bool {
 
 #[derive(Debug)]
 struct ProjectingExprAdapter {
-
     projected: Arc<Vec<ColumnSpec>>,
     physical_file_schema: SchemaRef,
     /// Position of `_value` in this file; without it nothing can be derived.
     value_idx: Option<usize>,
+    /// The columns this file's expressions compute from its messages, together.
+    derived: Arc<crate::derived::DerivedColumns>,
     default: Arc<dyn PhysicalExprAdapter>,
 }
 
@@ -682,10 +683,7 @@ impl PhysicalExprAdapter for ProjectingExprAdapter {
                                 return None;
                             }
                         }
-                        Some(Arc::new(DerivedColumnExpr {
-                            value: Arc::new(Column::new("_value", value_idx)),
-                            spec: spec.clone(),
-                        }) as Arc<dyn PhysicalExpr>)
+                        Some(self.derived.column(Arc::new(Column::new("_value", value_idx)), spec.clone()))
                     });
                     Ok(match derived {
                         Some(d) => Transformed::yes(d),
@@ -695,65 +693,6 @@ impl PhysicalExprAdapter for ProjectingExprAdapter {
                 .data()?,
         };
         self.default.rewrite(expr)
-    }
-}
-
-/// A projected column computed from the message value column.
-#[derive(Debug, Eq)]
-struct DerivedColumnExpr {
-    value: Arc<dyn PhysicalExpr>,
-    spec: ColumnSpec,
-}
-
-impl PartialEq for DerivedColumnExpr {
-    fn eq(&self, other: &Self) -> bool {
-        self.value.eq(&other.value) && self.spec == other.spec
-    }
-}
-
-impl std::hash::Hash for DerivedColumnExpr {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
-        self.spec.hash(state);
-    }
-}
-
-impl fmt::Display for DerivedColumnExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({})", crate::udfs::json_project_udf_name(self.spec.ty), self.value)
-    }
-}
-
-impl PhysicalExpr for DerivedColumnExpr {
-    fn return_field(&self, _input_schema: &Schema) -> DFResult<FieldRef> {
-        Ok(Arc::new(Field::new(&self.spec.name, self.spec.ty.sql_arrow_type(), true)))
-    }
-
-    fn evaluate(&self, batch: &RecordBatch) -> DFResult<ColumnarValue> {
-        let values = self.value.evaluate(batch)?.into_array(batch.num_rows())?;
-        let array = match crate::udfs::project_binary_array(values.as_ref(), &self.spec) {
-            Some(array) => array,
-            None => new_null_array(&self.spec.ty.sql_arrow_type(), batch.num_rows()),
-        };
-        Ok(ColumnarValue::Array(array))
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        vec![&self.value]
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        mut children: Vec<Arc<dyn PhysicalExpr>>,
-    ) -> DFResult<Arc<dyn PhysicalExpr>> {
-        match (children.pop(), children.is_empty()) {
-            (Some(value), true) => Ok(Arc::new(DerivedColumnExpr { value, spec: self.spec.clone() })),
-            _ => Err(DataFusionError::Internal(format!("{self}: expected exactly one child"))),
-        }
-    }
-
-    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
     }
 }
 

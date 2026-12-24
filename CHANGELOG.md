@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`/_sql` over several declared columns parses each message once.** Columns computed from the message (declared after a segment was written, or of records not yet in Parquet) each parsed it for themselves. Over 1M records, a query on ten such columns takes 200 ms instead of 1,280 (185 instead of 1,249 before Parquet) and a seventh of the CPU; on one column, as before.
+
 ## [2.23.10] - 2026-12-23
 
 ### Upgrading
