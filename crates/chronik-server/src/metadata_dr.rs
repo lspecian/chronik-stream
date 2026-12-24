@@ -186,7 +186,7 @@ pub fn data_dir_is_blank(data_dir: &Path) -> bool {
     !has_files(data_dir.join("catalog-raft")) && !has_files(data_dir.join("metadata_wal"))
 }
 
-async fn get_image(store: &dyn ObjectStoreTrait, key: &str) -> Result<Option<Bytes>> {
+pub(crate) async fn get_image(store: &dyn ObjectStoreTrait, key: &str) -> Result<Option<Bytes>> {
     match store.get(key).await {
         Ok(bytes) => Ok(Some(bytes)),
         Err(ObjectStoreError::NotFound { .. }) => Ok(None),
@@ -321,6 +321,14 @@ async fn restore_with_policy(
             None
         }
     };
+    // Where each partition continues: above every offset the node handed out
+    // (single node; see `offset_reserve`).
+    let floors = match cluster_voters {
+        None => crate::offset_reserve::save_restored_floors(store.as_ref(), data_dir, &candidates, &lineage)
+            .await
+            .context("offset reserves")?,
+        Some(_) => 0,
+    };
     let marker = data_dir.join(RESTORED_MARKER_FILE);
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -328,7 +336,7 @@ async fn restore_with_policy(
     std::fs::write(&marker, b"").with_context(|| format!("writing {}", marker.display()))?;
 
     info!(
-        "Restored from the object store: catalog of node {} at index {} (term {}, {} topics, taken {}){}",
+        "Restored from the object store: catalog of node {} at index {} (term {}, {} topics, taken {}){}; offset reserves of {floors} partition(s)",
         header.node_id,
         header.index,
         header.term,
@@ -448,6 +456,8 @@ pub struct Uploader {
     incarnation: String,
     interval: Duration,
     state: tokio::sync::Mutex<UploadState>,
+    /// The offset reserve, settled at the last upload (single node).
+    reserve: std::sync::OnceLock<Arc<crate::offset_reserve::OffsetReserve>>,
 }
 
 #[derive(Default)]
@@ -471,7 +481,16 @@ pub fn spawn_uploader(
     incarnation: String,
     interval: Duration,
 ) -> Arc<Uploader> {
-    let uploader = Arc::new(Uploader { store, catalog, local, node_id, incarnation, interval, state: Default::default() });
+    let uploader = Arc::new(Uploader {
+        store,
+        catalog,
+        local,
+        node_id,
+        incarnation,
+        interval,
+        state: Default::default(),
+        reserve: Default::default(),
+    });
     let periodic = Arc::clone(&uploader);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -485,6 +504,19 @@ pub fn spawn_uploader(
 }
 
 impl Uploader {
+    pub fn attach_offset_reserve(&self, reserve: Arc<crate::offset_reserve::OffsetReserve>) {
+        let _ = self.reserve.set(reserve);
+    }
+
+    /// At a graceful stop, after the last records were archived: the images
+    /// once more, and every offset reserve down to its log end.
+    pub async fn upload_at_shutdown(&self) {
+        if let Some(reserve) = self.reserve.get() {
+            reserve.settle_all().await;
+        }
+        self.upload_changes().await;
+    }
+
     /// Upload the images that changed since the last upload.
     pub async fn upload_changes(&self) {
         // A node still catching up would upload an image older than its

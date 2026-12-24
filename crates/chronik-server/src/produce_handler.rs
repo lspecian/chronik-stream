@@ -612,6 +612,10 @@ pub struct ProduceHandler {
     /// The Tantivy archive catalogue, attached once the WAL indexer exists, so
     /// `held_log_start` counts archives fetch can fall back to.
     archive_index: Arc<std::sync::OnceLock<Arc<chronik_storage::SegmentIndex>>>,
+    /// With a remote object store: offsets are assigned only below a reserve
+    /// stored there first (`offset_reserve`), so a restore never hands one
+    /// out twice. Attached once disaster-recovery uploads start.
+    offset_reserve: Arc<std::sync::OnceLock<Arc<crate::offset_reserve::OffsetReserve>>>,
     producer_info: Arc<RwLock<HashMap<i64, ProducerInfo>>>,
     /// See [`InFlightSequences`].
     in_flight_sequences: InFlightSequences,
@@ -1384,6 +1388,7 @@ impl ProduceHandler {
             archived_hwm_cache: Arc::new(DashMap::new()),
             held_start_cache: Arc::new(DashMap::new()),
             archive_index: Arc::new(std::sync::OnceLock::new()),
+            offset_reserve: Arc::new(std::sync::OnceLock::new()),
             producer_info: Arc::new(RwLock::new(HashMap::new())),
             in_flight_sequences: Arc::new(DashMap::new()),
             committing_sequences: Arc::new(DashMap::new()),
@@ -2461,6 +2466,15 @@ impl ProduceHandler {
             }
         }
 
+        // Offsets are assigned only below the reserve the object store holds
+        // (remote stores): this waits for a raise when the log has reached it.
+        // Under the append lock: every other write to this partition needs the
+        // same raise.
+        if let Some(reserve) = self.offset_reserve.get() {
+            let end = partition_state.next_offset.load(Ordering::SeqCst) + record_count;
+            reserve.admit(topic, partition, end as i64).await;
+        }
+
         // ATOMIC: Reserve offset range in ONE operation (prevents race conditions)
         let base_offset = partition_state.next_offset.fetch_add(record_count, Ordering::SeqCst);
 
@@ -3117,6 +3131,72 @@ impl ProduceHandler {
         held
     }
 
+    /// One past the last offset of a partition's log, if this node has state
+    /// for it. Never creates the state.
+    pub fn log_end_if_held(&self, topic: &str, partition: i32) -> Option<i64> {
+        self.partition_states
+            .get(&(topic.to_string(), partition))
+            .map(|state| state.next_offset.load(Ordering::SeqCst) as i64)
+    }
+
+    /// Attach the offset reserve; see `offset_reserve`.
+    pub fn attach_offset_reserve(&self, reserve: Arc<crate::offset_reserve::OffsetReserve>) {
+        let _ = self.offset_reserve.set(reserve);
+    }
+
+    /// First boot after a restore from the object store
+    /// (`metadata_dr::restore_if_blank`, single node): continue every
+    /// partition above the offsets handed out before the disk was lost, and
+    /// say which offsets went with it.
+    ///
+    /// The log this node has again ends where its archive does. Its recorded
+    /// high watermark (from the restored image, up to an upload interval old)
+    /// and the offset reserves of every node say how far offsets were handed
+    /// out: the partition continues at the highest of them, and what lies
+    /// between is a gap in the offsets, never a second record at one.
+    pub async fn continue_after_restore(&self, floors: &crate::offset_reserve::Reserves) -> Result<()> {
+        let floor_of: HashMap<(&str, i32), i64> =
+            floors.partitions.iter().map(|(t, p, o)| ((t.as_str(), *p), *o)).collect();
+        let (mut partitions, mut gaps) = (0usize, 0usize);
+        for topic in self.metadata_store.list_topics().await? {
+            for partition in 0..topic.config.partition_count as i32 {
+                partitions += 1;
+                let archived = self.archived_high_watermark(&topic.name, partition).await;
+                let (recorded, log_start) = self
+                    .metadata_store
+                    .get_partition_offset(&topic.name, partition as u32)
+                    .await?
+                    .unwrap_or((0, 0));
+                let floor = floor_of.get(&(topic.name.as_str(), partition)).copied().unwrap_or(0);
+                let resume = recorded.max(floor).max(archived);
+                if resume > recorded {
+                    self.metadata_store
+                        .update_partition_offset(&topic.name, partition as u32, resume, log_start)
+                        .await?;
+                }
+                if resume > archived {
+                    gaps += 1;
+                    warn!(
+                        "{}-{}: restored from the object store, which holds its records up to offset {}. \
+                         Offsets {}..{} were handed out or reserved before the disk was lost (high watermark \
+                         recorded in the backup: {}; offset reserve: {}): records acknowledged there are \
+                         lost. New records continue at offset {}, so no offset is used twice.",
+                        topic.name, partition, archived, archived, resume, recorded, floor, resume
+                    );
+                }
+            }
+        }
+        if gaps > 0 {
+            warn!(
+                "After the restore: {gaps} of {partitions} partition(s) continue above offsets that were not archived \
+                 (see the lines above); the others lost nothing"
+            );
+        } else {
+            info!("After the restore: all {partitions} partition(s) continue where their archive ends; nothing was lost");
+        }
+        Ok(())
+    }
+
     /// Attach the Tantivy archive catalogue; see `archive_index`.
     pub fn attach_archive_index(&self, index: Arc<chronik_storage::SegmentIndex>) {
         let _ = self.archive_index.set(index);
@@ -3141,6 +3221,9 @@ impl ProduceHandler {
         self.held_start_cache.retain(|key, _| key.0 != topic);
         self.leader_epochs.forget_topic(topic);
         self.transaction_index.forget_topic(topic);
+        if let Some(reserve) = self.offset_reserve.get() {
+            reserve.forget_topic(topic);
+        }
     }
 
     /// Drop what this node remembers about one partition whose copy it no
@@ -3158,6 +3241,9 @@ impl ProduceHandler {
         self.held_start_cache.remove(&key);
         self.leader_epochs.forget_partition(topic, partition);
         self.transaction_index.forget_partition(topic, partition);
+        if let Some(reserve) = self.offset_reserve.get() {
+            reserve.forget_partition(topic, partition);
+        }
         self.rebuild_producer_state(topic, partition).await;
         if let Err(e) = self.metadata_store.update_partition_offset(topic, partition as u32, 0, 0).await {
             warn!("{}-{}: could not reset the recorded offsets of a removed copy: {:?}", topic, partition, e);
@@ -3965,6 +4051,7 @@ impl Clone for ProduceHandler {
             archived_hwm_cache: Arc::clone(&self.archived_hwm_cache),
             held_start_cache: Arc::clone(&self.held_start_cache),
             archive_index: Arc::clone(&self.archive_index),
+            offset_reserve: Arc::clone(&self.offset_reserve),
             producer_info: Arc::clone(&self.producer_info),
             in_flight_sequences: Arc::clone(&self.in_flight_sequences),
             committing_sequences: Arc::clone(&self.committing_sequences),

@@ -1255,6 +1255,17 @@ impl IntegratedKafkaServerBuilder {
             info!("Transaction state of the archived log loaded for {} partition(s)", seeded);
         }
 
+        // First boot after a restore from the object store: where each
+        // partition continues, before anything reads its offsets.
+        let data_dir = PathBuf::from(&self.config.data_dir);
+        if let Some(floors) = crate::offset_reserve::restored_floors(&data_dir).context("restored offset reserves")? {
+            produce_handler_base
+                .continue_after_restore(&floors)
+                .await
+                .map_err(|e| anyhow::anyhow!("continuing the partitions after the restore: {e}"))?;
+            crate::offset_reserve::clear_restored_floors(&data_dir)?;
+        }
+
         // Replay WAL to restore high watermarks after crash
         let recovered_partitions = wal_manager.get_partitions();
         if !recovered_partitions.is_empty() {
@@ -1694,10 +1705,29 @@ impl IntegratedKafkaServerBuilder {
         let interval = std::time::Duration::from_secs(self.config.metadata_upload_interval_secs.max(1));
         let data_dir = self.data_dir.as_ref().context("data_dir not initialized")?;
         let incarnation = crate::metadata_dr::incarnation(data_dir).context("disaster-recovery incarnation")?;
-        self.dr_uploader =
-            Some(crate::metadata_dr::spawn_uploader(object_store, catalog, local, self.config.node_id as u64, incarnation, interval));
+        let uploader = crate::metadata_dr::spawn_uploader(
+            Arc::clone(&object_store),
+            catalog,
+            local,
+            self.config.node_id as u64,
+            incarnation.clone(),
+            interval,
+        );
+        // Single node: see `offset_reserve`.
+        if let Some(produce_handler) = self.produce_handler_base.as_ref().filter(|_| self.config.cluster_config.is_none()) {
+            let log_ends = Arc::clone(produce_handler);
+            let reserve = crate::offset_reserve::OffsetReserve::spawn(
+                object_store,
+                self.config.node_id as u64,
+                incarnation,
+                Box::new(move |topic, partition| log_ends.log_end_if_held(topic, partition)),
+            );
+            produce_handler.attach_offset_reserve(Arc::clone(&reserve));
+            uploader.attach_offset_reserve(reserve);
+        }
+        self.dr_uploader = Some(uploader);
         info!(
-            "Disaster-recovery uploads every {}s to dr/catalog/ and dr/local/ in the object store",
+            "Disaster-recovery uploads every {}s to dr/catalog/ and dr/local/ in the object store; offset reserves in dr/offsets/",
             interval.as_secs()
         );
         Ok(())
