@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A `read_committed` consumer got the records of aborted transactions after a restart.** The broker learned which transactions were aborted or still open from the WAL alone. A segment that is archived has its WAL deleted, so after a restart the aborted transactions of archived records were forgotten, and a transaction open across the restart was readable too (10 committed and 10 aborted records, archived, restart: a committed read returned 20). The indexer now stores what each archived segment said about transactions (`txn-index/<topic>/<partition>.json` in the object store, `txn_state.rs`) before the WAL goes; a boot and a follower truncation load it and replay only the WAL that is left. Fetch reports only the aborted transactions that reach into the range it serves, not every one the partition ever had. Records archived by earlier versions have no such state: their aborted transactions stay forgotten. Test: `tests/cluster/e2e/txn_aborted_after_archive.sh`.
+
 ### Changed
 - **`/_sql` over several declared columns parses each message once.** Columns computed from the message (declared after a segment was written, or of records not yet in Parquet) each parsed it for themselves. Over 1M records, a query on ten such columns takes 200 ms instead of 1,280 (185 instead of 1,249 before Parquet) and a seventh of the CPU; on one column, as before.
 

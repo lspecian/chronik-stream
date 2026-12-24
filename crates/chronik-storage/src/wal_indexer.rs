@@ -2115,6 +2115,20 @@ impl WalIndexer {
                         "Uploaded raw segment to S3"
                     );
                     stats.bytes_written += segment_bytes;
+                    // Which transactions these batches aborted or left open:
+                    // once the WAL is gone, only this says. A failure keeps
+                    // the WAL, like a failed upload.
+                    if let Err(e) = crate::txn_state::record_segment(
+                        object_store.as_ref(), &tp.topic, tp.partition, &canonical_records,
+                    ).await {
+                        error!(
+                            topic = %tp.topic,
+                            partition = tp.partition,
+                            error = %e,
+                            "Failed to store the segment's transaction state; keeping its WAL"
+                        );
+                        stats.errors += 1;
+                    }
                 }
                 Err(e) => {
                     error!(

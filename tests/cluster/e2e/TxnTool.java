@@ -1,5 +1,6 @@
 // Transaction and idempotence checks with the stock Java client, for
-// txn_eos.sh, txn_eos_cluster.sh and idem_producer_failover.sh. Run as a single-file program:
+// txn_eos.sh, txn_eos_cluster.sh, txn_aborted_after_archive.sh and
+// idem_producer_failover.sh. Run as a single-file program:
 //   java -cp "$KAFKA_HOME/libs/*" TxnTool.java <command> <bootstrap> ...
 // Every command prints `key=value` lines the scripts compare.
 
@@ -23,6 +24,8 @@ public class TxnTool {
             case "reinit" -> reinit(a[2], a[3]);
             case "copy" -> copy(a[2], a[3], a[4], a[5], Long.parseLong(a[6]));
             case "count" -> count(a[2]);
+            case "txn" -> txn(a[2], a[3], Integer.parseInt(a[4]), a[5], a[6], Integer.parseInt(a[7]));
+            case "read" -> read(a[2], a[3].equals("committed"));
             case "idem" -> idem(a[2], Long.parseLong(a[3]));
             case "initpid" -> initPid();
             case "seqsend" -> seqSend(a[2], Integer.parseInt(a[3]), Long.parseLong(a[4]), Short.parseShort(a[5]), Integer.parseInt(a[6]), Integer.parseInt(a[7]));
@@ -383,6 +386,45 @@ public class TxnTool {
     }
 
     // read_committed count of every partition: records, distinct values.
+    // One transaction of `n` records keyed `<prefix><i>` on partition 0, then
+    // commit, abort, or leave it open (the process exits without ending it).
+    static void txn(String topic, String tid, int n, String prefix, String end, int timeoutMs) throws Exception {
+        var p = producer(tid, timeoutMs);
+        p.initTransactions();
+        p.beginTransaction();
+        for (int i = 0; i < n; i++) p.send(new ProducerRecord<>(topic, 0, prefix + i, prefix + i));
+        p.flush();
+        switch (end) {
+            case "commit" -> p.commitTransaction();
+            case "abort" -> p.abortTransaction();
+            case "leave" -> { }
+            default -> throw new IllegalArgumentException(end);
+        }
+        System.out.println("sent=" + n);
+    }
+
+    // What a consumer of partition 0 reads from the start, by the first
+    // letter of the key, and where its reading ends (the last stable offset
+    // for a committed read).
+    static void read(String topic, boolean committedOnly) {
+        var byPrefix = new TreeMap<String, Integer>();
+        long end;
+        try (var c = consumer(null, committedOnly)) {
+            var tp = new TopicPartition(topic, 0);
+            c.assign(List.of(tp));
+            c.seekToBeginning(List.of(tp));
+            end = c.endOffsets(List.of(tp)).get(tp);
+            long deadline = System.currentTimeMillis() + 60000;
+            while (System.currentTimeMillis() < deadline && c.position(tp) < end) {
+                for (var r : c.poll(Duration.ofMillis(500))) byPrefix.merge(r.key().substring(0, 1), 1, Integer::sum);
+            }
+        }
+        System.out.println("end=" + end);
+        var line = new StringBuilder();
+        byPrefix.forEach((k, v) -> line.append(k).append(v).append(' '));
+        System.out.println("read=" + line.toString().trim());
+    }
+
     static void count(String topic) {
         var values = new ArrayList<String>();
         try (var c = consumer(null, true)) {

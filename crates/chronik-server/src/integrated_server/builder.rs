@@ -1248,6 +1248,13 @@ impl IntegratedKafkaServerBuilder {
             ),
         }
 
+        // Transactions of the archived log first; the WAL replay below adds
+        // what the WAL still holds.
+        let seeded = produce_handler_base.seed_archived_transactions().await;
+        if seeded > 0 {
+            info!("Transaction state of the archived log loaded for {} partition(s)", seeded);
+        }
+
         // Replay WAL to restore high watermarks after crash
         let recovered_partitions = wal_manager.get_partitions();
         if !recovered_partitions.is_empty() {
@@ -1323,9 +1330,6 @@ impl IntegratedKafkaServerBuilder {
         wal_manager: &Arc<WalManager>,
         partitions: &[chronik_wal::manager::TopicPartition],
     ) {
-        use chronik_wal::record::WalRecord;
-        use chronik_storage::CanonicalRecord;
-
         let window = crate::produce_handler::log_state_rebuild_window();
 
         let txn_index = produce_handler.transaction_index();
@@ -1353,39 +1357,7 @@ impl IntegratedKafkaServerBuilder {
                 if let Some(batch) = crate::produce_handler::LogProducerBatch::from_wal_record(wal_record) {
                     produce_handler.observe_producer_batch(&tp.topic, tp.partition, batch).await;
                 }
-                let WalRecord::V2 { flags, canonical_data, .. } = wal_record;
-                // A Kafka batch says in its attributes (bytes 21..23: 0x10
-                // transactional, 0x20 control) whether it matters here, so the
-                // rest are skipped without decoding them.
-                if flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0
-                    && canonical_data.get(22).is_some_and(|attrs| attrs & 0x30 == 0)
-                {
-                    continue;
-                }
-                let canonical = match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-                if canonical.producer_id < 0 {
-                    continue;
-                }
-                if canonical.is_control {
-                    // Control batch: the single control record's key encodes the
-                    // marker type (i16 version, i16 type: 0 = ABORT, 1 = COMMIT).
-                    let marker_type = canonical.records.first()
-                        .and_then(|r| r.key.as_ref())
-                        .filter(|k| k.len() >= 4)
-                        .map(|k| i16::from_be_bytes([k[2], k[3]]));
-                    match marker_type {
-                        Some(1) => txn_index.on_commit(&tp.topic, tp.partition, canonical.producer_id),
-                        Some(0) => txn_index.on_abort(&tp.topic, tp.partition, canonical.producer_id),
-                        _ => {}
-                    }
-                } else if canonical.is_transactional {
-                    txn_index.on_transactional_produce(
-                        &tp.topic, tp.partition, canonical.producer_id, canonical.base_offset,
-                    );
-                }
+                txn_index.apply_wal_record(&tp.topic, tp.partition, wal_record);
             }
 
             let hwm = (max_offset + 1) as i64;

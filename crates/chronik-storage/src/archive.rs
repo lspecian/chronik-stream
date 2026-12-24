@@ -402,6 +402,9 @@ pub async fn truncate_archive(
     if let Some(index) = segment_index {
         removed += remove_indexed_from(store, index, topic, partition, cut).await;
     }
+    // The transactions of what was cut away, too: a read_committed consumer
+    // must not be told about an abort this log no longer holds.
+    crate::txn_state::cut(store, topic, partition, cut).await?;
 
     let archived_end = list_archived_segments(store, topic, partition)
         .await?
@@ -483,6 +486,13 @@ pub async fn trim_archive_below(
         }
         store.delete(&segment.object_key).await?;
         removed += 1;
+    }
+    // The whole copy is going (retention trims the transaction state itself,
+    // and only for partitions that have one).
+    if start == i64::MAX {
+        if let Err(e) = crate::txn_state::remove(store, topic, partition).await {
+            warn!("archive: transaction state of {}-{} not removed: {}", topic, partition, e);
+        }
     }
     if let Some(index) = segment_index {
         let mut paths: HashSet<String> = HashSet::new();
