@@ -404,11 +404,14 @@ impl ColdSegmentCache {
             let built = tokio::task::spawn_blocking(move || TermFilter::build(reader.index())).await;
             match built {
                 Ok(Ok(filter)) => {
+                    // Remembered before it is stored: whoever finds it in
+                    // the store finds it here too.
                     let key = term_filter_key(&object_key);
-                    if let Err(e) = store.put(&key, bytes::Bytes::from(filter.to_bytes())).await {
+                    let bytes = bytes::Bytes::from(filter.to_bytes());
+                    this.remember_filter(&object_key, Some(Arc::new(filter)), None);
+                    if let Err(e) = store.put(&key, bytes).await {
                         debug!(object_key = %key, "could not store a term filter: {}", e);
                     }
-                    this.remember_filter(&object_key, Some(Arc::new(filter)), None);
                 }
                 Ok(Err(e)) => debug!(object_key = %object_key, "could not build a term filter: {}", e),
                 Err(e) => debug!(object_key = %object_key, "term filter task failed: {}", e),
