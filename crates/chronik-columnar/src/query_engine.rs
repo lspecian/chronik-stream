@@ -121,7 +121,7 @@ impl ColumnarQueryEngine {
             .with_batch_size(8192)
             .with_collect_statistics(false);
 
-        let ctx = SessionContext::new_with_config(session_config);
+        let ctx = Self::context_with(session_config, Arc::default());
         if let Some(catalog) = ctx.catalog("datafusion") {
             if let Err(e) = catalog.register_schema("public", Arc::new(ReplacingSchema::default())) {
                 tracing::error!("Failed to install the SQL schema: {}", e);
@@ -134,6 +134,18 @@ impl ColumnarQueryEngine {
         }
 
         Self { ctx, config, hot_buffer: std::sync::RwLock::new(None) }
+    }
+
+    /// A context as DataFusion makes it by default, plus this crate's plan rule.
+    fn context_with(config: SessionConfig, runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>) -> SessionContext {
+        SessionContext::new_with_state(
+            datafusion::execution::session_state::SessionStateBuilder::new()
+                .with_config(config)
+                .with_runtime_env(runtime)
+                .with_default_features()
+                .with_physical_optimizer_rule(Arc::new(crate::derived::ShareMessageParsing))
+                .build(),
+        )
     }
 
     /// Read files whose URL starts with `url` (scheme and authority) from
@@ -710,7 +722,7 @@ impl ColumnarQueryEngine {
         if let Some(view) = view {
             config = config.with_extension(view);
         }
-        let ctx = SessionContext::new_with_config_rt(config, self.ctx.runtime_env());
+        let ctx = Self::context_with(config, self.ctx.runtime_env());
         if let Err(e) = crate::udfs::register_udfs(&ctx) {
             tracing::warn!("Failed to register custom UDFs on a scratch context: {}", e);
         }
