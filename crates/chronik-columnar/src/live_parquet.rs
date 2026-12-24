@@ -646,7 +646,7 @@ impl PhysicalExprAdapterFactory for ProjectingExprAdapterFactory {
             projected: self.projected.clone(),
             value_idx: physical_file_schema.index_of("_value").ok(),
             physical_file_schema: physical_file_schema.clone(),
-            derived: Arc::default(),
+            derived: Arc::new(crate::derived::DerivedColumns::of_file()),
             default: DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)?,
         }))
     }
@@ -654,7 +654,7 @@ impl PhysicalExprAdapterFactory for ProjectingExprAdapterFactory {
 
 /// Whether a file's column of type `file` holds what one of type `want`
 /// would: the same type, another encoding of text, or integers for floats.
-fn reads_as(file: &DataType, want: &DataType) -> bool {
+pub(crate) fn reads_as(file: &DataType, want: &DataType) -> bool {
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
     file == want || (text(file) && text(want)) || (*file == DataType::Int64 && *want == DataType::Float64)
 }

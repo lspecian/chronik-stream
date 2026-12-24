@@ -1672,8 +1672,9 @@ impl IntegratedKafkaServerBuilder {
         });
         // Merge each partition's small Parquet files, per time partition
         // (CHRONIK_COLUMNAR_MERGE=false turns it off).
-        chronik_storage::parquet_merge::spawn(wal_indexer.clone(), |merges, files, bytes| {
-            chronik_monitoring::MetricsRecorder::record_columnar_merge(merges, files, bytes)
+        chronik_storage::parquet_merge::spawn(wal_indexer.clone(), |merges, files, bytes, backfilled| {
+            chronik_monitoring::MetricsRecorder::record_columnar_merge(merges, files, bytes);
+            chronik_monitoring::MetricsRecorder::record_columnar_backfill(backfilled);
         });
         // Rebuild archives found damaged (checksums), and scrub the local ones.
         chronik_storage::archive_health::spawn(wal_indexer.clone());

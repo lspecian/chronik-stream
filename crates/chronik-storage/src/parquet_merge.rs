@@ -23,13 +23,25 @@
 //!   a query that listed them a moment ago still reads them. Files a crash left
 //!   behind (a merged file never swapped in, sources never deleted) are swept
 //!   once unreferenced for `CHRONIK_COLUMNAR_MERGE_ORPHAN_AGE_SECS`.
+//! - **Columns declared later (#259).** A file written before the topic
+//!   projected a column lacks it, and every query that uses the column
+//!   computes it from the file's messages (about 50 ms per column and query
+//!   over a small file, seconds over a day). A merge writes its result in the
+//!   layout the topic's writer uses now, the missing columns computed once;
+//!   and each pass writes again, on its own, any file no run took that lacks
+//!   one, newest first, up to `CHRONIK_COLUMNAR_BACKFILL_BYTES` of files a
+//!   pass. A file is checked by its footer alone (read by range from an
+//!   object store), once per column set.
 
 use crate::object_store::ObjectStore;
 use crate::segment_index::{ParquetSegmentMetadata, SegmentIndex};
 use crate::wal_indexer::WalIndexer;
-use chronik_columnar::merge::{merge_parquet, parquet_schema, same_columns, MergeSource};
+use chronik_columnar::merge::{
+    lacks_columns, merge_parquet, parquet_schema, parquet_schema_of_tail, same_columns, MergeSource,
+};
+use chronik_columnar::projection::ColumnSpec;
 use chronik_common::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +61,10 @@ pub struct ParquetMergePolicy {
     pub grace: Duration,
     /// Unreferenced files older than this are swept.
     pub orphan_age: Duration,
+    /// Bytes of files a pass writes again, each on its own, to give them the
+    /// projected columns they lack (a file larger than this still goes, alone
+    /// in its pass). 0: none.
+    pub backfill_bytes: u64,
 }
 
 impl Default for ParquetMergePolicy {
@@ -59,6 +75,7 @@ impl Default for ParquetMergePolicy {
             tier_base_bytes: 1024 * 1024,
             grace: Duration::from_secs(60),
             orphan_age: Duration::from_secs(3600),
+            backfill_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -78,6 +95,31 @@ pub struct ParquetMergeOutcome {
     pub failed: usize,
     /// Unreferenced files swept.
     pub orphans_removed: usize,
+    /// Files written again, alone, with the projected columns they lacked.
+    pub backfilled: usize,
+}
+
+/// What writing one run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunOutcome {
+    /// Files replaced (0: nothing to do).
+    files: usize,
+    /// Bytes of the file written.
+    bytes: u64,
+    /// One file, written again for the columns it lacked.
+    backfill: bool,
+}
+
+impl RunOutcome {
+    const NOTHING: Self = Self { files: 0, bytes: 0, backfill: false };
+}
+
+/// Registered Parquet paths known to hold every projected column of the set
+/// with this fingerprint: files never change, so each is opened once per
+/// column set. In memory only (a restart reads each footer once more).
+fn checked() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
 }
 
 fn weight(size: u64, policy: &ParquetMergePolicy) -> u64 {
@@ -184,6 +226,48 @@ fn merged_path(first: &str, min: i64, max: i64) -> String {
     }
 }
 
+/// The path of a merged file written again over the same offsets (to fill
+/// columns): another name than its source's, which is deleted after the swap.
+fn rewritten_path(first: &str, min: i64, max: i64, stamp: u128) -> String {
+    let name = format!("{:020}-{:020}.{}.merged.parquet", min, max, stamp);
+    match first.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{name}"),
+        None => name,
+    }
+}
+
+/// Whether the registered file `s` lacks one of the projected `columns`, by
+/// its footer: of the local file, else the last bytes of the store's object.
+async fn file_lacks_columns(store: &Arc<dyn ObjectStore>, s: &ParquetSegmentMetadata, columns: &[ColumnSpec]) -> Result<bool> {
+    let path = s.object_store_path.clone();
+    let read = |e: String| Error::Internal(format!("reading the footer of {}: {e}", s.object_store_path));
+    if Path::new(&path).is_file() {
+        let columns = columns.to_vec();
+        return tokio::task::spawn_blocking(move || {
+            parquet_schema(&MergeSource::File(PathBuf::from(path))).map(|schema| lacks_columns(&schema, &columns))
+        })
+        .await
+        .map_err(|e| read(e.to_string()))?
+        .map_err(|e| read(e.to_string()));
+    }
+    let size = s.size_bytes;
+    let mut tail = size.min(64 * 1024);
+    loop {
+        let bytes = if tail == 0 {
+            store.get(&path).await
+        } else {
+            store.get_range(&path, size - tail, tail).await
+        }
+        .map_err(|e| read(e.to_string()))?;
+        let file_size = if tail == 0 { bytes.len() as u64 } else { size };
+        match parquet_schema_of_tail(&bytes, file_size).map_err(|e| read(e.to_string()))? {
+            Ok(schema) => return Ok(lacks_columns(&schema, columns)),
+            Err(needed) if tail > 0 && needed as u64 > tail && needed as u64 <= size => tail = needed as u64,
+            Err(needed) => return Err(read(format!("its footer needs {needed} bytes, the file has {file_size}"))),
+        }
+    }
+}
+
 /// Where a source's bytes are: the local file at its path, else the object
 /// store's copy.
 async fn source(store: &Arc<dyn ObjectStore>, path: &str) -> Result<MergeSource> {
@@ -207,15 +291,17 @@ async fn delete_file(store: &Arc<dyn ObjectStore>, path: &str, local_twin: Optio
     }
 }
 
-/// Merge one run and swap it in. `Ok(None)`: a source left the catalogue
-/// during the merge; nothing changed.
+/// Merge one run and swap it in, written in the layout of a topic that
+/// projects `columns`. `Ok(None)`: a source left the catalogue during the
+/// merge; nothing changed.
 async fn merge_run(
     indexer: &WalIndexer,
     index: &Arc<SegmentIndex>,
     run: &[ParquetSegmentMetadata],
     policy: &ParquetMergePolicy,
     log_start: i64,
-) -> Result<Option<(usize, u64)>> {
+    columns: &[ColumnSpec],
+) -> Result<Option<RunOutcome>> {
     let store = indexer.object_store();
     let (first, last) = (run.first().expect("a run"), run.last().expect("a run"));
     let (topic, partition) = (first.topic.clone(), first.partition);
@@ -241,10 +327,12 @@ async fn merge_run(
         sources.push(src);
     }
     // One file alone is rewritten only to leave out what lies below the log
-    // start (`plan_above`).
-    if sources.len() < 2 && first.min_offset >= log_start {
-        return Ok(Some((0, 0)));
+    // start (`plan_above`), or for the projected columns it lacks.
+    let lacking = schema.as_ref().is_some_and(|s| lacks_columns(s, columns));
+    if sources.len() < 2 && first.min_offset >= log_start && !lacking {
+        return Ok(Some(RunOutcome::NOTHING));
     }
+    let backfill = sources.len() < 2 && lacking;
     // What lies below the log start is deleted: the result starts there.
     let min_offset = first.min_offset.max(log_start);
     let run = &run[..sources.len()];
@@ -256,7 +344,12 @@ async fn merge_run(
         Err(e) => return Err(Error::Internal(format!("topic {topic}: {e}"))),
     };
 
-    let key = merged_path(&first.object_store_path, min_offset, last.max_offset);
+    let mut key = merged_path(&first.object_store_path, min_offset, last.max_offset);
+    if run.iter().any(|s| s.object_store_path == key) {
+        // A merged file written again over the same offsets.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        key = rewritten_path(&first.object_store_path, min_offset, last.max_offset, stamp);
+    }
     let local = Path::new(&first.object_store_path).is_file();
     // A local merge is written beside its sources and renamed into place; a
     // remote one in the scratch directory, then uploaded.
@@ -267,8 +360,8 @@ async fn merge_run(
         scratch.path().join("merged.parquet")
     };
     let merged = {
-        let (sources, tmp) = (sources, tmp.clone());
-        tokio::task::spawn_blocking(move || merge_parquet(&sources, &tmp, &columnar_config, log_start))
+        let (sources, tmp, columns) = (sources, tmp.clone(), columns.to_vec());
+        tokio::task::spawn_blocking(move || merge_parquet(&sources, &tmp, &columnar_config, log_start, &columns))
             .await
             .map_err(|e| Error::Internal(format!("merge task: {e}")))?
     };
@@ -305,7 +398,7 @@ async fn merge_run(
     if merged.rows == 0 {
         // Everything below the log start: retention deletes the sources whole.
         delete_file(&store, &key, None).await;
-        return Ok(Some((0, 0)));
+        return Ok(Some(RunOutcome::NOTHING));
     }
     let entry = ParquetSegmentMetadata {
         segment_id: format!("{}-{}-{}-{}-parquet-merged", topic, partition, min_offset, last.max_offset),
@@ -344,6 +437,7 @@ async fn merge_run(
         max_offset = last.max_offset,
         rows = merged.rows,
         bytes = merged.bytes,
+        backfill,
         "merged Parquet files"
     );
 
@@ -359,7 +453,7 @@ async fn merge_run(
             delete_file(&store, &path, twin).await;
         }
     });
-    Ok(Some((run.len(), merged.bytes)))
+    Ok(Some(RunOutcome { files: run.len(), bytes: merged.bytes, backfill }))
 }
 
 /// Local Parquet files under the directories of `registered` that no entry
@@ -409,6 +503,25 @@ async fn sweep_orphans(registered: &[ParquetSegmentMetadata], min_age: Duration)
 pub async fn merge_all(indexer: &WalIndexer, policy: &ParquetMergePolicy) -> ParquetMergeOutcome {
     let mut outcome = ParquetMergeOutcome::default();
     let index = indexer.segment_index().clone();
+    let store = indexer.object_store();
+    // What this pass may still write again for missing columns, and the
+    // registered files it saw (the rest leave `checked`).
+    let mut budget = policy.backfill_bytes;
+    let mut registered: HashSet<String> = HashSet::new();
+    fn tally(outcome: &mut ParquetMergeOutcome, done: RunOutcome) {
+        match done {
+            RunOutcome { files: 0, .. } => {}
+            RunOutcome { backfill: true, bytes, .. } => {
+                outcome.backfilled += 1;
+                outcome.bytes_written += bytes;
+            }
+            RunOutcome { files, bytes, .. } => {
+                outcome.merges += 1;
+                outcome.files_merged += files;
+                outcome.bytes_written += bytes;
+            }
+        }
+    }
     let topics = match indexer.metadata_store().list_topics().await {
         Ok(t) => t,
         Err(e) => {
@@ -425,17 +538,18 @@ pub async fn merge_all(indexer: &WalIndexer, policy: &ParquetMergePolicy) -> Par
         partitions.sort_unstable();
         partitions.dedup();
         outcome.orphans_removed += sweep_orphans(&segments, policy.orphan_age).await;
+        registered.extend(segments.iter().map(|s| s.object_store_path.clone()));
+        // The columns the topic's writer writes now, and queries read.
+        let (columns, _) = chronik_columnar::projection::effective_columns(&topic.config.config);
+        let fingerprint = chronik_columnar::projection::fingerprint(&columns);
         for partition in partitions {
             let of_partition: Vec<_> = segments.iter().filter(|s| s.partition == partition).cloned().collect();
             let log_start = index.log_start(&topic.name, partition).await;
-            for run in plan_above(of_partition, log_start, policy) {
-                match merge_run(indexer, &index, &run, policy, log_start).await {
-                    Ok(Some((0, _))) => {}
-                    Ok(Some((files, bytes))) => {
-                        outcome.merges += 1;
-                        outcome.files_merged += files;
-                        outcome.bytes_written += bytes;
-                    }
+            let runs = plan_above(of_partition.clone(), log_start, policy);
+            let taken: HashSet<String> = runs.iter().flatten().map(|s| s.segment_id.clone()).collect();
+            for run in runs {
+                match merge_run(indexer, &index, &run, policy, log_start, &columns).await {
+                    Ok(Some(done)) => tally(&mut outcome, done),
                     Ok(None) => outcome.raced += 1,
                     Err(e) => {
                         outcome.failed += 1;
@@ -443,8 +557,57 @@ pub async fn merge_all(indexer: &WalIndexer, policy: &ParquetMergePolicy) -> Par
                     }
                 }
             }
+            if columns.is_empty() {
+                continue;
+            }
+            // The files no run took that lack a projected column, each
+            // written again on its own: the newest first, which queries read
+            // most.
+            let mut alone: Vec<_> = of_partition
+                .into_iter()
+                .filter(|s| !taken.contains(&s.segment_id) && s.max_offset >= log_start)
+                .collect();
+            alone.sort_by_key(|s| std::cmp::Reverse(s.min_offset));
+            for s in alone {
+                let known = checked().lock().unwrap_or_else(|e| e.into_inner()).get(&s.object_store_path) == Some(&fingerprint);
+                if known {
+                    continue;
+                }
+                // Within the budget, or alone in a pass when larger than all of it.
+                if s.size_bytes > budget && budget < policy.backfill_bytes {
+                    continue;
+                }
+                if budget == 0 {
+                    break;
+                }
+                match file_lacks_columns(&store, &s, &columns).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        checked().lock().unwrap_or_else(|e| e.into_inner()).insert(s.object_store_path.clone(), fingerprint);
+                        continue;
+                    }
+                    Err(e) => {
+                        debug!(topic = %topic.name, partition, "parquet backfill: {}", e);
+                        continue;
+                    }
+                }
+                match merge_run(indexer, &index, std::slice::from_ref(&s), policy, log_start, &columns).await {
+                    Ok(Some(done)) => {
+                        if done.files > 0 {
+                            budget = budget.saturating_sub(s.size_bytes.max(1));
+                        }
+                        tally(&mut outcome, done);
+                    }
+                    Ok(None) => outcome.raced += 1,
+                    Err(e) => {
+                        outcome.failed += 1;
+                        warn!(topic = %topic.name, partition, "parquet backfill failed: {}", e);
+                    }
+                }
+            }
         }
     }
+    checked().lock().unwrap_or_else(|e| e.into_inner()).retain(|path, _| registered.contains(path));
     outcome
 }
 
@@ -452,8 +615,9 @@ pub async fn merge_all(indexer: &WalIndexer, policy: &ParquetMergePolicy) -> Par
 /// `CHRONIK_COLUMNAR_MERGE_DELAY_SECS` (default 120), then every
 /// `CHRONIK_COLUMNAR_MERGE_INTERVAL_SECS` (default 300), skipping a pass while
 /// the indexer is behind. `CHRONIK_COLUMNAR_MERGE=false` turns it off.
-/// `on_merge(merges, files, bytes)` is told what each pass merged (metrics).
-pub fn spawn(indexer: Arc<WalIndexer>, on_merge: impl Fn(u64, u64, u64) + Send + 'static) {
+/// `on_merge(merges, files, bytes, backfilled)` is told what each pass wrote
+/// (metrics).
+pub fn spawn(indexer: Arc<WalIndexer>, on_merge: impl Fn(u64, u64, u64, u64) + Send + 'static) {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
     if matches!(env("CHRONIK_COLUMNAR_MERGE").as_deref(), Some("false" | "0" | "off" | "no")) {
         return;
@@ -465,6 +629,9 @@ pub fn spawn(indexer: Arc<WalIndexer>, on_merge: impl Fn(u64, u64, u64) + Send +
     }
     policy.grace = Duration::from_secs(secs("CHRONIK_COLUMNAR_MERGE_GRACE_SECS", 60));
     policy.orphan_age = Duration::from_secs(secs("CHRONIK_COLUMNAR_MERGE_ORPHAN_AGE_SECS", 3600));
+    if let Some(b) = chronik_common::env::bytes("CHRONIK_COLUMNAR_BACKFILL_BYTES") {
+        policy.backfill_bytes = b;
+    }
     let delay = Duration::from_secs(secs("CHRONIK_COLUMNAR_MERGE_DELAY_SECS", 120));
     let interval = Duration::from_secs(secs("CHRONIK_COLUMNAR_MERGE_INTERVAL_SECS", 300).max(1));
     tokio::spawn(async move {
@@ -472,14 +639,20 @@ pub fn spawn(indexer: Arc<WalIndexer>, on_merge: impl Fn(u64, u64, u64) + Send +
         loop {
             if !crate::wal_indexer::indexing_behind() {
                 let outcome = merge_all(&indexer, &policy).await;
-                if outcome.merges > 0 {
-                    on_merge(outcome.merges as u64, outcome.files_merged as u64, outcome.bytes_written);
+                if outcome.merges > 0 || outcome.backfilled > 0 {
+                    on_merge(
+                        outcome.merges as u64,
+                        outcome.files_merged as u64,
+                        outcome.bytes_written,
+                        outcome.backfilled as u64,
+                    );
                 }
                 if outcome != ParquetMergeOutcome::default() {
                     info!(
                         merges = outcome.merges,
                         files = outcome.files_merged,
                         bytes = outcome.bytes_written,
+                        backfilled = outcome.backfilled,
                         raced = outcome.raced,
                         failed = outcome.failed,
                         orphans = outcome.orphans_removed,
@@ -605,5 +778,11 @@ mod tests {
             "/d/columnar/t/partition=0/hour=0000000005/00000000000000000000-00000000000000000099.merged.parquet"
         );
         assert_eq!(merged_path("x.parquet", 1, 2), "00000000000000000001-00000000000000000002.merged.parquet");
+        // A merged file written again over the same offsets gets another name.
+        let merged = "/d/t/hour=5/00000000000000000000-00000000000000000099.merged.parquet";
+        assert_eq!(merged_path(merged, 0, 99), merged);
+        let again = rewritten_path(merged, 0, 99, 1234);
+        assert_eq!(again, "/d/t/hour=5/00000000000000000000-00000000000000000099.1234.merged.parquet");
+        assert!(again.ends_with(".parquet") && again != merged);
     }
 }
