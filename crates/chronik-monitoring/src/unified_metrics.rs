@@ -192,6 +192,11 @@ pub struct UnifiedMetrics {
     pub sql_early_parquet_files: AtomicU64,    // Parquet files written early for the hot buffer
     pub sql_derived_file_rows: AtomicU64,      // Rows of Parquet files whose projected columns queries computed from the messages
     pub columnar_backfilled_files: AtomicU64,  // Parquet files rewritten with projected columns they lacked
+    pub sql_remote_heads: AtomicU64,           // HEADs /_sql sent for Parquet objects the registry does not size
+    pub sql_remote_reads: AtomicU64,           // Ranged GETs /_sql sent for Parquet objects
+    pub sql_remote_read_bytes: AtomicU64,      // Bytes of those GETs
+    pub sql_remote_cache_hits: AtomicU64,      // Ranges /_sql read from its read cache instead
+    pub sql_remote_cache_bytes: AtomicU64,     // Memory held by that cache
     pub sql_result_cache_entries: AtomicU64,   // Entries in the SQL result cache
     pub search_result_cache_hits: AtomicU64,    // Per-archive (or archive-set) search counts/aggregations served from the result cache
     pub search_result_cache_misses: AtomicU64,  // ... computed because the cache did not hold them
@@ -408,6 +413,11 @@ impl UnifiedMetrics {
             sql_early_parquet_files: AtomicU64::new(0),
             sql_derived_file_rows: AtomicU64::new(0),
             columnar_backfilled_files: AtomicU64::new(0),
+            sql_remote_heads: AtomicU64::new(0),
+            sql_remote_reads: AtomicU64::new(0),
+            sql_remote_read_bytes: AtomicU64::new(0),
+            sql_remote_cache_hits: AtomicU64::new(0),
+            sql_remote_cache_bytes: AtomicU64::new(0),
             sql_result_cache_entries: AtomicU64::new(0),
             search_result_cache_hits: AtomicU64::new(0),
             search_result_cache_misses: AtomicU64::new(0),
@@ -979,6 +989,11 @@ impl UnifiedMetrics {
             ("chronik_sql_early_parquet_files_total", "counter", "Parquet files written ahead of the indexer to make room in the hot buffer", &self.sql_early_parquet_files),
             ("chronik_sql_derived_file_rows_total", "counter", "Rows of Parquet files for which /_sql computed a projected column from the message (the file was written before the column was declared)", &self.sql_derived_file_rows),
             ("chronik_columnar_backfilled_files_total", "counter", "Parquet files rewritten with the projected columns they lacked", &self.columnar_backfilled_files),
+            ("chronik_sql_remote_heads_total", "counter", "HEAD requests /_sql sent to the object store for Parquet objects whose size the metadata store does not hold", &self.sql_remote_heads),
+            ("chronik_sql_remote_reads_total", "counter", "Ranged GETs /_sql sent to the object store for Parquet objects", &self.sql_remote_reads),
+            ("chronik_sql_remote_read_bytes_total", "counter", "Bytes of the ranged GETs /_sql sent to the object store", &self.sql_remote_read_bytes),
+            ("chronik_sql_remote_cache_hits_total", "counter", "Ranges of Parquet objects /_sql read from its read cache instead of the object store", &self.sql_remote_cache_hits),
+            ("chronik_sql_remote_cache_bytes", "gauge", "Memory held by the ranges of Parquet objects /_sql keeps (CHRONIK_SQL_REMOTE_CACHE_BYTES)", &self.sql_remote_cache_bytes),
         ] {
             output.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {}\n", value.load(Ordering::Relaxed)));
         }
@@ -1569,6 +1584,22 @@ impl MetricsRecorder {
     /// a Parquet file that lacks them.
     pub fn record_sql_derived_file_rows(rows: u64) {
         global_metrics().sql_derived_file_rows.fetch_add(rows, Ordering::Relaxed);
+    }
+    /// `/_sql` asked the object store for a Parquet object's size.
+    pub fn record_sql_remote_head() {
+        global_metrics().sql_remote_heads.fetch_add(1, Ordering::Relaxed);
+    }
+    /// `/_sql` read `bytes` of a Parquet object from the object store.
+    pub fn record_sql_remote_read(bytes: u64) {
+        global_metrics().sql_remote_reads.fetch_add(1, Ordering::Relaxed);
+        global_metrics().sql_remote_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+    /// `/_sql` read `ranges` ranges of Parquet objects from its read cache.
+    pub fn record_sql_remote_cache_hits(ranges: u64) {
+        global_metrics().sql_remote_cache_hits.fetch_add(ranges, Ordering::Relaxed);
+    }
+    pub fn set_sql_remote_cache_bytes(bytes: u64) {
+        global_metrics().sql_remote_cache_bytes.store(bytes, Ordering::Relaxed);
     }
     /// `files` Parquet files were rewritten with projected columns they lacked.
     pub fn record_columnar_backfill(files: u64) {

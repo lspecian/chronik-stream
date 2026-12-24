@@ -115,6 +115,7 @@ run columnar_merge "$E2E/columnar_merge.sh" "$BIN" "$LABEL"
 run columnar_backfill "$E2E/columnar_backfill.sh" "$BIN" "$LABEL"
 run columnar_settings "$E2E/columnar_settings.sh" "$BIN" "$LABEL"
 run columnar_backfill_bucket "$E2E/columnar_backfill.sh" "$BIN" "$LABEL-bucket" bucket
+run sql_bucket_requests "$E2E/sql_bucket_requests.sh" "$BIN" "$LABEL"
 run s3_roundtrip "$E2E/s3_roundtrip.sh" "$BIN" "$LABEL"
 run dr_restore "$E2E/dr_restore.sh" "$BIN" "$LABEL"
 run dr_restore_queryable "$E2E/dr_restore_queryable.sh" "$BIN" "$LABEL"
