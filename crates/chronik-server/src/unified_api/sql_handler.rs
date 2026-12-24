@@ -346,6 +346,34 @@ impl TopicParquetSource {
         }
     }
 
+    /// The topic's Parquet segments as the metadata store registered them, by path.
+    async fn registered_segments(&self) -> std::collections::HashMap<String, chronik_common::metadata::ParquetSegmentMetadata> {
+        self.metadata_store
+            .list_parquet_segments(&self.topic, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.record_count > 0)
+            .map(|s| (s.object_store_path.clone(), s))
+            .collect()
+    }
+
+    /// Tell the bucket reader the registered size of those of `paths` it
+    /// reads from the store, so it does not ask the store for it (#268).
+    fn note_sizes(
+        &self,
+        segments: &std::collections::HashMap<String, chronik_common::metadata::ParquetSegmentMetadata>,
+        paths: &[ParquetPath],
+    ) {
+        super::parquet_bucket::note_topic(
+            &self.topic,
+            paths.iter().filter(|p| super::parquet_bucket::in_store(&p.readable)).filter_map(|p| {
+                let segment = segments.get(&p.registered)?;
+                Some((p.registered.clone(), segment.size_bytes, segment.created_at))
+            }),
+        );
+    }
+
     /// The topic's files this node answers for.
     async fn owned_paths(&self) -> Vec<ParquetPath> {
         let paths = resolve_parquet_paths(self.metadata_store.as_ref(), self.wal_indexer.as_deref(), &self.topic).await;
@@ -375,15 +403,7 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
     /// on disk before its metadata landed) carries no range and is always
     /// scanned.
     async fn parquet_files(&self) -> Vec<chronik_columnar::ParquetFile> {
-        let segments: std::collections::HashMap<String, chronik_common::metadata::ParquetSegmentMetadata> = self
-            .metadata_store
-            .list_parquet_segments(&self.topic, None)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.record_count > 0)
-            .map(|s| (s.object_store_path.clone(), s))
-            .collect();
+        let segments = self.registered_segments().await;
         // Each partition's log start: records below it are deleted, and a
         // merged file may still hold some (#206).
         let mut log_starts: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
@@ -392,8 +412,9 @@ impl chronik_columnar::ParquetPathSource for TopicParquetSource {
                 e.insert(log_start_of(self.metadata_store.as_ref(), &self.topic, s.partition).await);
             }
         }
-        self.owned_paths()
-            .await
+        let owned = self.owned_paths().await;
+        self.note_sizes(&segments, &owned);
+        owned
             .into_iter()
             .map(|ParquetPath { registered, readable: path }| {
                 let segment = segments.get(&registered);
@@ -573,6 +594,7 @@ async fn resolve_parquet_paths(
         }
     }
 
+    super::parquet_bucket::through_one_store(paths.iter_mut().map(|p| &mut p.readable));
     paths
 }
 
@@ -1175,6 +1197,8 @@ impl SqlHandler {
                     return false;
                 }
                 let source = std::sync::Arc::new(TopicParquetSource::new(state, topic));
+                // The registration reads the sample's schema.
+                source.note_sizes(&source.registered_segments().await, &paths);
 
                 match engine
                     .register_live_parquet_table(

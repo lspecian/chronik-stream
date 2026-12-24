@@ -271,10 +271,8 @@ impl Cache {
 /// A local segment's identity: a file replaced under the same name (a
 /// truncated partition re-archived) has another size or modification time.
 fn segment_identity(path: &str) -> Option<String> {
-    if path.contains("://") {
-        return None;
-    }
-    let meta = std::fs::metadata(path).ok()?;
+    let file = super::parquet_bucket::disk_path(path)?;
+    let meta = std::fs::metadata(file).ok()?;
     let mtime = meta
         .modified()
         .ok()?
