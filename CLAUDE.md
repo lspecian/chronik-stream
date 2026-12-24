@@ -876,12 +876,16 @@ curl http://localhost:6092/_sql/describe/orders
 | Config Key | Values | Default | Description |
 |------------|--------|---------|-------------|
 | `columnar.enabled` | `true`, `false` | `false` | Enable columnar storage |
-| `columnar.format` | `parquet`, `arrow` | `parquet` | Storage format |
-| `columnar.compression` | `zstd`, `snappy`, `lz4`, `none` | `zstd` | Compression codec |
-| `columnar.partitioning` | `none`, `hourly`, `daily` | `daily` | Time partitioning |
+| `columnar.format` | `parquet` | `parquet` | Storage format (the only one written) |
+| `columnar.compression` | `zstd`, `snappy`, `lz4`, `gzip`, `none` | `zstd` | Compression codec |
+| `columnar.compression.level` | `1`–`22` | `3` | zstd level (9–19: files 10–20% smaller, slower to write) |
+| `columnar.partitioning` | `none`, `hourly`, `daily` | `hourly` | Time partitioning |
+| `columnar.bloom_filter.columns` | `name;name` | none | Columns written with a bloom filter (ID lookups) |
 | `columnar.projection` | `auto`, `otlp-logs`, `none` | `auto` | Typed columns projected out of JSON values (#73) |
 | `columnar.columns` | `name:type:/json/pointer;...` | none | Declared projected columns (string, int64, float64, boolean, timestamp, json) |
 | `columnar.projection.attributes` | `key;key` | none | `otlp-logs`: attributes projected as `attr_<key>` |
+
+Every writer setting of a topic (also `columnar.row_group_size`, `.page_size`, `.dictionary`, `.dictionary.columns`, `.statistics`, `.bloom_filter`) is read in one place, `ColumnarConfig::for_topic` (`chronik-columnar/src/config.rs`), and its values are checked when set (`check_topic_config_value`, `chronik-common/src/metadata/traits.rs`; #271: up to v2.23.10 all but three were stored and ignored). A new `columnar.*` writer setting needs both. Test: `tests/cluster/e2e/columnar_settings.sh`.
 
 **See [docs/COLUMNAR_STORAGE_GUIDE.md](docs/COLUMNAR_STORAGE_GUIDE.md) for full documentation.**
 
@@ -1061,8 +1065,7 @@ Key environment variables:
 - `CHRONIK_ONTOLOGY_ENABLED` - Enable the Ontology layer (`/ontology/v1/*` — typed objects, links, MCP tools for agents; v2.13.0+). Default `false`. Requires a `--features memory` build + the memory registry env (`CHRONIK_MEMORY_KAFKA`, `CHRONIK_MEMORY_API`) + an embedding provider (`CHRONIK_EMBEDDING_*`). Authored with the `chronik` CLI (`chronik ontology {validate,apply,ingest}`). See docs/ONTOLOGY_SDK.md. O-3 Actions are NOT included/wired.
 - `OPENAI_API_KEY` - OpenAI API key for vector embeddings
 - `CHRONIK_EMBEDDING_PROVIDER` - Default embedding provider: `openai`, `external`
-- `CHRONIK_COLUMNAR_FORMAT` - Default columnar format: `parquet`, `arrow`
-- `CHRONIK_COLUMNAR_COMPRESSION` - Default compression: `zstd`, `snappy`, `lz4`, `none`
+
 - `CHRONIK_QUERY_THREADS` - Threads that `/_sql`, `/_vector` and `/_query` requests run on (default: three quarters of the cores the process may use, at least 1), at nice 10 and apart from those serving Kafka clients (`query_runtime.rs`; #248). A query ends when its client disconnects.
 - `CHRONIK_HOT_BUFFER_ENABLED` - Enable hot buffer for sub-second SQL query latency (default: `true`)
 - `CHRONIK_HOT_BUFFER_MAX_BYTES` - Memory per node for the records `/_sql` serves before they are in Parquet (default: a sixteenth of what the process may use, between `128MB` and `512MB`; `KB`/`MB`/`GB` or bytes). A columnar topic serves every record waiting for Parquet, in offset order: if an offset is visible, so is every lower one of its partition (#247; up to v2.23.9 only the newest 100,000 were served and the ones before them were nowhere, silently). Refreshes read only what the log gained. A partition holding 64 MB, or its share once the buffer is 60% full, is written to Parquet ahead of the indexer (`early_parquet.rs`); at the limit its newest records wait for that. Rows no query read for a minute are dropped and read again when needed. Metrics `chronik_sql_hot_bytes`, `chronik_sql_early_parquet_files_total`, `chronik_sql_hot_held_back_total`, `chronik_sql_hot_waiting_records`. Test: `tests/cluster/e2e/sql_offsets_in_order.sh`.

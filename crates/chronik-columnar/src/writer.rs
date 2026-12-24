@@ -88,8 +88,8 @@ impl ParquetSegmentWriter {
             .set_compression(self.map_compression())
             .set_max_row_group_row_count(Some(self.config.row_group_size))
             .set_data_page_size_limit(self.config.page_size)
-            .set_dictionary_enabled(self.config.dictionary_enabled)
             .set_encoding(Encoding::PLAIN);
+        builder = self.configure_dictionaries(builder);
 
         // Set statistics level
         builder = self.set_statistics_level(builder);
@@ -130,6 +130,22 @@ impl ParquetSegmentWriter {
                 parquet::file::properties::EnabledStatistics::Page,
             ),
         }
+    }
+
+    /// Dictionary encoding: every column, none, or only the listed ones.
+    fn configure_dictionaries(&self, mut builder: WriterPropertiesBuilder) -> WriterPropertiesBuilder {
+        let listed = &self.config.dictionary_columns;
+        if !self.config.dictionary_enabled || listed.is_empty() {
+            return builder.set_dictionary_enabled(self.config.dictionary_enabled);
+        }
+        builder = builder.set_dictionary_enabled(false);
+        for column in listed {
+            builder = builder.set_column_dictionary_enabled(
+                parquet::schema::types::ColumnPath::from(column.as_str()),
+                true,
+            );
+        }
+        builder
     }
 
     /// Configure bloom filters for specified columns.
@@ -263,9 +279,86 @@ mod tests {
         assert!(matches!(compression, Compression::SNAPPY));
     }
 
+    fn written_with(config: ColumnarConfig) -> (Vec<u8>, parquet::file::metadata::ParquetMetaData) {
+        let batch = RecordBatchConverter::new().convert(&make_test_records(20_000)).unwrap();
+        let bytes = ParquetSegmentWriter::new(kafka_message_schema(), config).write_to_bytes(&[batch]).unwrap().0;
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+            .unwrap();
+        (bytes, metadata)
+    }
+
+    fn column<'a>(
+        metadata: &'a parquet::file::metadata::ParquetMetaData,
+        name: &str,
+    ) -> &'a parquet::file::metadata::ColumnChunkMetaData {
+        metadata.row_group(0).columns().iter().find(|c| c.column_path().string() == name).unwrap()
+    }
+
+    /// Only the listed columns get a bloom filter, sized for the rows of
+    /// their row group (about 13 bits a row), and none when turned off.
+    #[test]
+    fn a_bloom_filter_is_written_for_the_listed_columns_only() {
+        let bloom = |enabled: bool, columns: &[&str]| ColumnarConfig {
+            bloom_filter_enabled: enabled,
+            bloom_filter_columns: columns.iter().map(|c| c.to_string()).collect(),
+            row_group_size: 10_000,
+            ..Default::default()
+        };
+        let (plain, metadata) = written_with(ColumnarConfig { row_group_size: 10_000, ..Default::default() });
+        assert!(metadata.row_group(0).columns().iter().all(|c| c.bloom_filter_offset().is_none()));
+
+        let (listed, metadata) = written_with(bloom(true, &["_key"]));
+        assert!(column(&metadata, "_key").bloom_filter_offset().is_some());
+        assert!(column(&metadata, "_offset").bloom_filter_offset().is_none());
+        let cost = listed.len() - plain.len();
+        assert!(cost > 0 && cost < 64 * 1024, "two row groups of 10,000 rows cost {cost} bytes of bloom filter");
+
+        let (_, metadata) = written_with(bloom(false, &["_key"]));
+        assert!(column(&metadata, "_key").bloom_filter_offset().is_none());
+    }
+
+    /// Every codec a topic may name writes a file that reads back.
+    #[test]
+    fn every_codec_a_topic_may_name_is_written() {
+        for codec in ["none", "snappy", "gzip", "lz4", "zstd"] {
+            let config = ColumnarConfig { compression: codec.parse().unwrap(), ..Default::default() };
+            let (_, metadata) = written_with(config);
+            assert_eq!(metadata.file_metadata().num_rows(), 20_000, "{codec}");
+        }
+    }
+
+    /// The level, the dictionary, the statistics and the row group size of
+    /// the config are the file's.
+    #[test]
+    fn the_files_follow_the_writer_settings() {
+        let (level3, metadata) = written_with(ColumnarConfig::default());
+        assert_eq!(metadata.num_row_groups(), 1);
+        assert!(column(&metadata, "_key").statistics().is_some());
+        assert!(column(&metadata, "_key").dictionary_page_offset().is_some());
+
+        let (level19, _) = written_with(ColumnarConfig { compression_level: 19, ..Default::default() });
+        assert!(level19.len() < level3.len(), "level 19: {} bytes, level 3: {}", level19.len(), level3.len());
+
+        let (_, metadata) = written_with(ColumnarConfig { dictionary_enabled: false, ..Default::default() });
+        assert!(metadata.row_group(0).columns().iter().all(|c| c.dictionary_page_offset().is_none()));
+
+        let only = ColumnarConfig { dictionary_columns: vec!["_key".to_string()], ..Default::default() };
+        let (_, metadata) = written_with(only);
+        assert!(column(&metadata, "_key").dictionary_page_offset().is_some());
+        assert!(column(&metadata, "_value").dictionary_page_offset().is_none());
+
+        let none = ColumnarConfig { statistics: StatisticsLevel::None, ..Default::default() };
+        let (_, metadata) = written_with(none);
+        assert!(metadata.row_group(0).columns().iter().all(|c| c.statistics().is_none()));
+
+        let (_, metadata) = written_with(ColumnarConfig { row_group_size: 5_000, ..Default::default() });
+        assert_eq!(metadata.num_row_groups(), 4);
+    }
+
     #[test]
     fn test_parquet_path_no_partitioning() {
-        let config = ColumnarConfig::default();
+        let config = ColumnarConfig { partitioning: crate::config::PartitioningStrategy::None, ..Default::default() };
         let path = parquet_path(
             Path::new("/data"),
             "my-topic",

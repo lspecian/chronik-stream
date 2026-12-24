@@ -24,7 +24,6 @@ use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata as Metadat
 use chronik_columnar::{
     ParquetSegmentWriter,
     ColumnarConfig,
-    CompressionCodec,
     PartitioningStrategy,
     converter::{RecordBatchConverter, KafkaRecord},
     json_schema::InferredJsonSchema,
@@ -3335,33 +3334,10 @@ impl WalIndexer {
         }
     }
 
-    /// v2.2.21: Build ColumnarConfig from TopicConfig settings
+    /// What a topic's Parquet files are written with: every `columnar.*`
+    /// setting of the topic (`ColumnarConfig::for_topic`).
     fn build_columnar_config(topic_config: &chronik_common::metadata::traits::TopicConfig) -> ColumnarConfig {
-        let mut config = ColumnarConfig {
-            // Compression from the topic config
-            compression: match topic_config.columnar_compression() {
-                "none" => CompressionCodec::None,
-                "snappy" => CompressionCodec::Snappy,
-                "gzip" => CompressionCodec::Gzip,
-                "lz4" => CompressionCodec::Lz4,
-                "zstd" => CompressionCodec::Zstd,
-                _ => CompressionCodec::Zstd, // Default
-            },
-            ..Default::default()
-        };
-
-        // Set row group size
-        config.row_group_size = topic_config.columnar_row_group_size();
-
-        // Set partitioning strategy
-        config.partitioning = match topic_config.columnar_partitioning() {
-            "none" => PartitioningStrategy::None,
-            "hourly" => PartitioningStrategy::Hourly,
-            "daily" => PartitioningStrategy::Daily,
-            _ => PartitioningStrategy::Hourly, // Default
-        };
-
-        config
+        ColumnarConfig::for_topic(&topic_config.config)
     }
 
     /// v2.2.21: Generate Parquet file path with time-based partitioning

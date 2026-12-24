@@ -113,6 +113,7 @@ run sql_query_isolated "$E2E/sql_query_isolated.sh" "$BIN" "$LABEL"
 run sql_row_cap_truncated "$E2E/sql_row_cap_truncated.sh" "$BIN" "$LABEL"
 run columnar_merge "$E2E/columnar_merge.sh" "$BIN" "$LABEL"
 run columnar_backfill "$E2E/columnar_backfill.sh" "$BIN" "$LABEL"
+run columnar_settings "$E2E/columnar_settings.sh" "$BIN" "$LABEL"
 run columnar_backfill_bucket "$E2E/columnar_backfill.sh" "$BIN" "$LABEL-bucket" bucket
 run s3_roundtrip "$E2E/s3_roundtrip.sh" "$BIN" "$LABEL"
 run dr_restore "$E2E/dr_restore.sh" "$BIN" "$LABEL"

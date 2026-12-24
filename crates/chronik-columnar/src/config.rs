@@ -1,8 +1,11 @@
 //! Columnar storage configuration.
 //!
-//! Configuration is extracted from topic config HashMap keys prefixed with `columnar.`.
+//! What a topic's Parquet files are written with: its `columnar.*` configs
+//! over the defaults ([`ColumnarConfig::for_topic`]). Flushes, early writes,
+//! catch-up, merges and backfills all write with it.
 
 use anyhow::{anyhow, Result};
+use chronik_common::metadata::column_list;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -12,8 +15,6 @@ pub struct ColumnarConfig {
     /// Whether columnar storage is enabled for this topic.
     pub enabled: bool,
 
-    /// Output format (parquet, arrow).
-    pub format: ColumnarFormat,
 
     /// Compression codec.
     pub compression: CompressionCodec,
@@ -30,11 +31,17 @@ pub struct ColumnarConfig {
     /// Enable bloom filters.
     pub bloom_filter_enabled: bool,
 
-    /// Columns to include in bloom filter.
+    /// Columns written with a bloom filter (about 13 bits a row): ID-like
+    /// columns looked up by `=` or `IN`, which row-group min/max cannot
+    /// prune. None by default: `_offset` and `_timestamp` are in order,
+    /// so their statistics already decide.
     pub bloom_filter_columns: Vec<String>,
 
     /// Enable dictionary encoding.
     pub dictionary_enabled: bool,
+
+    /// When not empty, only these columns are dictionary-encoded.
+    pub dictionary_columns: Vec<String>,
 
     /// Statistics collection level.
     pub statistics: StatisticsLevel,
@@ -47,163 +54,69 @@ impl Default for ColumnarConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            format: ColumnarFormat::Parquet,
+
             compression: CompressionCodec::Zstd,
             compression_level: 3,
-            row_group_size: 100_000,
+            row_group_size: 65_536,
             page_size: 1_048_576, // 1MB
             bloom_filter_enabled: true,
-            bloom_filter_columns: vec!["_offset".to_string(), "_timestamp".to_string()],
+            bloom_filter_columns: Vec::new(),
             dictionary_enabled: true,
+            dictionary_columns: Vec::new(),
             statistics: StatisticsLevel::Full,
-            partitioning: PartitioningStrategy::None,
+            partitioning: PartitioningStrategy::Hourly,
         }
     }
 }
 
 impl ColumnarConfig {
-    /// Parse columnar configuration from topic config HashMap.
+    /// The settings a topic's Parquet files are written with: its
+    /// `columnar.*` configs over the defaults. Values are checked when they
+    /// are set (`check_topic_config_value` in chronik-common); one that does
+    /// not parse here was stored before that check and leaves its default.
     ///
-    /// Keys are expected to be prefixed with `columnar.`, e.g.:
-    /// - `columnar.enabled` = "true"
-    /// - `columnar.format` = "parquet"
-    /// - `columnar.compression` = "zstd"
-    pub fn from_topic_config(config: &HashMap<String, String>) -> Result<Self> {
+    /// Up to v2.23.10 the indexer read only the codec, the row group size
+    /// and the partitioning: the level, page size, dictionary, statistics
+    /// and bloom filter settings were stored, listed, and ignored (#271).
+    pub fn for_topic(config: &HashMap<String, String>) -> Self {
         let mut result = Self::default();
-
-        // columnar.enabled
-        if let Some(v) = config.get("columnar.enabled") {
-            result.enabled = v.eq_ignore_ascii_case("true");
-        }
-
-        // columnar.format
-        if let Some(v) = config.get("columnar.format") {
-            result.format = v.parse()?;
-        }
-
-        // columnar.compression
-        if let Some(v) = config.get("columnar.compression") {
-            result.compression = v.parse()?;
-        }
-
-        // columnar.compression.level
-        if let Some(v) = config.get("columnar.compression.level") {
-            result.compression_level = v.parse()
-                .map_err(|_| anyhow!("Invalid compression level: {}", v))?;
-            if result.compression_level > 22 {
-                return Err(anyhow!("Compression level must be 1-22, got {}", result.compression_level));
+        let get = |name: &str| config.get(name).map(|value| value.trim());
+        let flag = |name: &str, into: &mut bool| {
+            match get(name) {
+                Some("true") => *into = true,
+                Some("false") => *into = false,
+                _ => {}
+            }
+        };
+        fn parsed<T: std::str::FromStr>(value: Option<&str>, into: &mut T) {
+            if let Some(Ok(value)) = value.map(str::parse) {
+                *into = value;
             }
         }
 
-        // columnar.row_group_size
-        if let Some(v) = config.get("columnar.row_group_size") {
-            result.row_group_size = v.parse()
-                .map_err(|_| anyhow!("Invalid row_group_size: {}", v))?;
-            if result.row_group_size < 1000 {
-                return Err(anyhow!("row_group_size must be at least 1000, got {}", result.row_group_size));
-            }
+        flag("columnar.enabled", &mut result.enabled);
+
+        parsed(get("columnar.compression"), &mut result.compression);
+        if let Some(Ok(level @ 1..=22)) = get("columnar.compression.level").map(str::parse::<u8>) {
+            result.compression_level = level;
         }
-
-        // columnar.page_size
-        if let Some(v) = config.get("columnar.page_size") {
-            result.page_size = v.parse()
-                .map_err(|_| anyhow!("Invalid page_size: {}", v))?;
+        if let Some(Ok(rows @ 1..)) = get("columnar.row_group_size").map(str::parse::<usize>) {
+            result.row_group_size = rows;
         }
-
-        // columnar.bloom_filter
-        if let Some(v) = config.get("columnar.bloom_filter") {
-            result.bloom_filter_enabled = v.eq_ignore_ascii_case("true");
+        if let Some(Ok(bytes @ 1024..)) = get("columnar.page_size").map(str::parse::<usize>) {
+            result.page_size = bytes;
         }
-
-        // columnar.bloom_filter.columns
-        if let Some(v) = config.get("columnar.bloom_filter.columns") {
-            result.bloom_filter_columns = v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+        flag("columnar.bloom_filter", &mut result.bloom_filter_enabled);
+        if let Some(columns) = get("columnar.bloom_filter.columns") {
+            result.bloom_filter_columns = column_list(columns);
         }
-
-        // columnar.dictionary
-        if let Some(v) = config.get("columnar.dictionary") {
-            result.dictionary_enabled = v.eq_ignore_ascii_case("true");
+        flag("columnar.dictionary", &mut result.dictionary_enabled);
+        if let Some(columns) = get("columnar.dictionary.columns") {
+            result.dictionary_columns = column_list(columns);
         }
-
-        // columnar.statistics
-        if let Some(v) = config.get("columnar.statistics") {
-            result.statistics = v.parse()?;
-        }
-
-        // columnar.partitioning
-        if let Some(v) = config.get("columnar.partitioning") {
-            result.partitioning = v.parse()?;
-        }
-
-        Ok(result)
-    }
-
-    /// Validate the configuration.
-    pub fn validate(&self) -> Result<()> {
-        if self.compression_level > 22 {
-            return Err(anyhow!("Compression level must be 1-22"));
-        }
-
-        if self.row_group_size < 1000 {
-            return Err(anyhow!("row_group_size must be at least 1000"));
-        }
-
-        if self.page_size < 1024 {
-            return Err(anyhow!("page_size must be at least 1024"));
-        }
-
-        Ok(())
-    }
-
-    /// Get all valid columnar config keys for validation.
-    pub fn valid_keys() -> &'static [&'static str] {
-        &[
-            "columnar.enabled",
-            "columnar.format",
-            "columnar.compression",
-            "columnar.compression.level",
-            "columnar.row_group_size",
-            "columnar.page_size",
-            "columnar.bloom_filter",
-            "columnar.bloom_filter.columns",
-            "columnar.dictionary",
-            "columnar.dictionary.columns",
-            "columnar.statistics",
-            "columnar.partitioning",
-        ]
-    }
-}
-
-/// Columnar output format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ColumnarFormat {
-    #[default]
-    Parquet,
-    Arrow,
-}
-
-impl std::str::FromStr for ColumnarFormat {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "parquet" => Ok(Self::Parquet),
-            "arrow" => Ok(Self::Arrow),
-            _ => Err(anyhow!("Invalid columnar format: {}. Valid: parquet, arrow", s)),
-        }
-    }
-}
-
-impl std::fmt::Display for ColumnarFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Parquet => write!(f, "parquet"),
-            Self::Arrow => write!(f, "arrow"),
-        }
+        parsed(get("columnar.statistics"), &mut result.statistics);
+        parsed(get("columnar.partitioning"), &mut result.partitioning);
+        result
     }
 }
 
@@ -312,53 +225,89 @@ impl std::fmt::Display for PartitioningStrategy {
 mod tests {
     use super::*;
 
+    fn topic(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+    }
+
+    /// The defaults are what a topic with no `columnar.*` setting is
+    /// written with.
     #[test]
-    fn test_default_config() {
-        let config = ColumnarConfig::default();
+    fn a_topic_without_settings_gets_the_defaults() {
+        let config = ColumnarConfig::for_topic(&HashMap::new());
         assert!(!config.enabled);
-        assert_eq!(config.format, ColumnarFormat::Parquet);
+
         assert_eq!(config.compression, CompressionCodec::Zstd);
-        assert_eq!(config.row_group_size, 100_000);
+        assert_eq!(config.compression_level, 3);
+        assert_eq!(config.row_group_size, 65_536);
+        assert_eq!(config.page_size, 1_048_576);
+        assert_eq!(config.partitioning, PartitioningStrategy::Hourly);
+        assert_eq!(config.statistics, StatisticsLevel::Full);
+        assert!(config.dictionary_enabled && config.dictionary_columns.is_empty());
+        assert!(config.bloom_filter_enabled && config.bloom_filter_columns.is_empty());
     }
 
+    /// Every writer setting a topic can be given reaches the config (#271:
+    /// all but three were stored and ignored).
     #[test]
-    fn test_from_topic_config() {
-        let mut topic_config = HashMap::new();
-        topic_config.insert("columnar.enabled".to_string(), "true".to_string());
-        topic_config.insert("columnar.format".to_string(), "parquet".to_string());
-        topic_config.insert("columnar.compression".to_string(), "snappy".to_string());
-        topic_config.insert("columnar.row_group_size".to_string(), "50000".to_string());
-
-        let config = ColumnarConfig::from_topic_config(&topic_config).unwrap();
+    fn every_setting_of_a_topic_is_read() {
+        let config = ColumnarConfig::for_topic(&topic(&[
+            ("columnar.enabled", "true"),
+            ("columnar.compression", "snappy"),
+            ("columnar.compression.level", "19"),
+            ("columnar.row_group_size", "50000"),
+            ("columnar.page_size", "65536"),
+            ("columnar.bloom_filter", "false"),
+            ("columnar.bloom_filter.columns", "trace_id; span_id,key"),
+            ("columnar.dictionary", "false"),
+            ("columnar.dictionary.columns", "service"),
+            ("columnar.statistics", "chunk"),
+            ("columnar.partitioning", "daily"),
+        ]));
         assert!(config.enabled);
-        assert_eq!(config.format, ColumnarFormat::Parquet);
         assert_eq!(config.compression, CompressionCodec::Snappy);
+        assert_eq!(config.compression_level, 19);
         assert_eq!(config.row_group_size, 50_000);
+        assert_eq!(config.page_size, 65_536);
+        assert!(!config.bloom_filter_enabled);
+        assert_eq!(config.bloom_filter_columns, vec!["trace_id", "span_id", "key"]);
+        assert!(!config.dictionary_enabled);
+        assert_eq!(config.dictionary_columns, vec!["service"]);
+        assert_eq!(config.statistics, StatisticsLevel::Chunk);
+        assert_eq!(config.partitioning, PartitioningStrategy::Daily);
     }
 
+    /// The values a topic may be given (`check_topic_config_value`) are the
+    /// ones read here, and a value it refuses changes nothing.
     #[test]
-    fn test_bloom_filter_columns() {
-        let mut topic_config = HashMap::new();
-        topic_config.insert("columnar.bloom_filter.columns".to_string(), "offset, timestamp, key".to_string());
-
-        let config = ColumnarConfig::from_topic_config(&topic_config).unwrap();
-        assert_eq!(config.bloom_filter_columns, vec!["offset", "timestamp", "key"]);
-    }
-
-    #[test]
-    fn test_invalid_compression_level() {
-        let mut topic_config = HashMap::new();
-        topic_config.insert("columnar.compression.level".to_string(), "30".to_string());
-
-        let result = ColumnarConfig::from_topic_config(&topic_config);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_format_parsing() {
-        assert_eq!("parquet".parse::<ColumnarFormat>().unwrap(), ColumnarFormat::Parquet);
-        assert_eq!("arrow".parse::<ColumnarFormat>().unwrap(), ColumnarFormat::Arrow);
-        assert!("invalid".parse::<ColumnarFormat>().is_err());
+    fn the_values_accepted_are_the_values_read() {
+        use chronik_common::metadata::check_topic_config_value as check;
+        let defaults = format!("{:?}", ColumnarConfig::default());
+        for (name, good, bad) in [
+            ("columnar.enabled", vec!["true"], vec!["yes", "1", ""]),
+            ("columnar.format", vec![], vec!["arrow", "csv"]),
+            ("columnar.compression", vec!["none", "snappy", "gzip", "lz4"], vec!["bzip2", ""]),
+            ("columnar.compression.level", vec!["1", "9", "22"], vec!["0", "23", "-1", "high"]),
+            ("columnar.row_group_size", vec!["1000", "1000000"], vec!["0", "-5", "many"]),
+            ("columnar.page_size", vec!["1024", "65536"], vec!["0", "1023", "big"]),
+            ("columnar.bloom_filter", vec!["false"], vec!["off"]),
+            ("columnar.bloom_filter.columns", vec!["trace_id", "a;b", "a, b"], vec!["", " ; ,"]),
+            ("columnar.dictionary", vec!["false"], vec!["no"]),
+            ("columnar.dictionary.columns", vec!["service"], vec![""]),
+            ("columnar.statistics", vec!["none", "chunk"], vec!["page", ""]),
+            ("columnar.partitioning", vec!["none", "daily"], vec!["weekly"]),
+        ] {
+            for value in good {
+                assert!(check(name, value).is_ok(), "{name}={value} is refused");
+                let read = format!("{:?}", ColumnarConfig::for_topic(&topic(&[(name, value)])));
+                assert_ne!(read, defaults, "{name}={value} is accepted and changes nothing");
+            }
+            for value in bad {
+                assert!(check(name, value).is_err(), "{name}={value:?} is accepted");
+                let read = format!("{:?}", ColumnarConfig::for_topic(&topic(&[(name, value)])));
+                assert_eq!(read, defaults, "{name}={value:?} is refused and still read");
+            }
+        }
+        assert!(check("columnar.format", "parquet").is_ok());
     }
 
     #[test]

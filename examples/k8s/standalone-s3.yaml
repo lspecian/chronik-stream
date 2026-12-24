@@ -36,5 +36,4 @@ spec:
   env:
     - name: CHRONIK_HOT_BUFFER_ENABLED
       value: "true"
-    - name: CHRONIK_COLUMNAR_COMPRESSION
-      value: zstd
+

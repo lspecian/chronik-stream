@@ -171,13 +171,57 @@ pub fn check_topic_config_name(name: &str) -> std::result::Result<(), String> {
     Err(format!("Unknown topic config name: {name}"))
 }
 
+/// Whether `value` is one the topic config `name` can take, for the configs
+/// that have a rule here (the `columnar.*` writer settings), or the message
+/// to refuse it with (`INVALID_CONFIG`). CreateTopics, AlterConfigs and
+/// IncrementalAlterConfigs all ask this, and `ColumnarConfig::for_topic`
+/// reads what it lets through: a value stored but not understood changed
+/// nothing and was listed by DescribeConfigs as if it had (#271).
+pub fn check_topic_config_value(name: &str, value: &str) -> std::result::Result<(), String> {
+    let value = value.trim();
+    let one_of = |allowed: &[&str]| allowed.contains(&value);
+    let expected = match name {
+        "columnar.enabled" | "columnar.bloom_filter" | "columnar.dictionary" => {
+            (!one_of(&["true", "false"])).then_some("true or false")
+        }
+        // The only format written. `arrow` was accepted and written as Parquet.
+        "columnar.format" => (!one_of(&["parquet"])).then_some("parquet"),
+        "columnar.compression" => {
+            (!one_of(&["zstd", "snappy", "lz4", "gzip", "none"])).then_some("zstd, snappy, lz4, gzip or none")
+        }
+        "columnar.compression.level" => {
+            (!value.parse::<u8>().is_ok_and(|level| (1..=22).contains(&level))).then_some("a zstd level, 1 to 22")
+        }
+        "columnar.row_group_size" => (!value.parse::<usize>().is_ok_and(|rows| rows > 0)).then_some("a positive number of rows"),
+        "columnar.page_size" => (!value.parse::<usize>().is_ok_and(|bytes| bytes >= 1024)).then_some("a number of bytes, at least 1024"),
+        "columnar.partitioning" => (!one_of(&["none", "hourly", "daily"])).then_some("none, hourly or daily"),
+        "columnar.statistics" => (!one_of(&["none", "chunk", "full"])).then_some("none, chunk or full"),
+        "columnar.bloom_filter.columns" | "columnar.dictionary.columns" => {
+            column_list(value).is_empty().then_some("column names separated by ; or ,")
+        }
+        _ => None,
+    };
+    match expected {
+        Some(expected) => Err(format!("Invalid value {value} for configuration {name}: must be {expected}")),
+        None => Ok(()),
+    }
+}
+
+/// The names in a topic config that lists columns, separated by `;` or `,`
+/// (`kafka-configs.sh` cannot pass a `,` inside a value).
+pub fn column_list(value: &str) -> Vec<String> {
+    value.split([';', ',']).map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect()
+}
+
 impl TopicConfig {
     /// Sets one topic config, as AlterConfigs and IncrementalAlterConfigs
     /// receive it. `retention.ms` and `segment.bytes` live in their own
     /// fields and are checked here; any other name goes in `config`. A name
-    /// that is no topic config is refused ([`check_topic_config_name`]).
+    /// that is no topic config is refused ([`check_topic_config_name`]), and
+    /// so is a value its config cannot take ([`check_topic_config_value`]).
     pub fn set(&mut self, name: &str, value: &str) -> std::result::Result<(), String> {
         check_topic_config_name(name)?;
+        check_topic_config_value(name, value)?;
         match name {
             "retention.ms" => match value.trim().parse::<i64>() {
                 Ok(-1) => self.retention_ms = None,
@@ -335,31 +379,6 @@ impl TopicConfig {
             .unwrap_or(false)  // 3. Hardcoded default: false (max performance)
     }
 
-    /// Get the columnar format (parquet or arrow).
-    /// Defaults to "parquet".
-    pub fn columnar_format(&self) -> &str {
-        self.config.get("columnar.format").map(|s| s.as_str()).unwrap_or("parquet")
-    }
-
-    /// Get the columnar compression codec.
-    /// Defaults to "zstd".
-    pub fn columnar_compression(&self) -> &str {
-        self.config.get("columnar.compression").map(|s| s.as_str()).unwrap_or("zstd")
-    }
-
-    /// Get the columnar row group size.
-    /// Defaults to 65536.
-    pub fn columnar_row_group_size(&self) -> usize {
-        self.config.get("columnar.row_group_size")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(65536)
-    }
-
-    /// Get the columnar partitioning strategy (none, hourly, daily).
-    /// Defaults to "hourly".
-    pub fn columnar_partitioning(&self) -> &str {
-        self.config.get("columnar.partitioning").map(|s| s.as_str()).unwrap_or("hourly")
-    }
 
     /// Create a columnar-enabled topic config
     pub fn with_columnar(mut self, enabled: bool) -> Self {
@@ -1140,7 +1159,7 @@ mod topic_config_tests {
             "min.insync.replicas",
             "searchable",
             "searchable.value.index",
-            "columnar.enabled",
+            "columnar.projection",
             "columnar.columns",
             "vector.embedding.model",
             "vector.reranker.model",
@@ -1152,5 +1171,39 @@ mod topic_config_tests {
         c.config.insert("made.up.key".into(), "1".into());
         c.reset("made.up.key");
         assert!(!c.config.contains_key("made.up.key"));
+    }
+
+    /// A value its config cannot take is refused and nothing is stored
+    /// (#271: AlterConfigs stored any value of a `columnar.*` setting).
+    #[test]
+    fn values_a_config_cannot_take_are_refused() {
+        let mut c = TopicConfig::default();
+        for (name, value) in [
+            ("columnar.enabled", "yes"),
+            ("columnar.format", "arrow"),
+            ("columnar.compression", "bzip2"),
+            ("columnar.compression.level", "0"),
+            ("columnar.compression.level", "23"),
+            ("columnar.row_group_size", "0"),
+            ("columnar.page_size", "512"),
+            ("columnar.statistics", "all"),
+            ("columnar.partitioning", "weekly"),
+            ("columnar.bloom_filter.columns", " ; "),
+        ] {
+            let refused = c.set(name, value).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+            assert!(!c.config.contains_key(name), "{name}={value} was stored");
+        }
+        for (name, value) in [
+            ("columnar.enabled", "true"),
+            ("columnar.format", "parquet"),
+            ("columnar.compression.level", "19"),
+            ("columnar.bloom_filter.columns", "trace_id;span_id"),
+            ("columnar.dictionary.columns", "service, level"),
+        ] {
+            c.set(name, value).unwrap();
+            assert_eq!(c.config.get(name).map(String::as_str), Some(value));
+        }
+        assert_eq!(super::column_list("trace_id; span_id,,key "), vec!["trace_id", "span_id", "key"]);
     }
 }
