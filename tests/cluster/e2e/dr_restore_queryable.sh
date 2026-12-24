@@ -26,7 +26,7 @@ search() { curl -s -m 30 $API/$T/_search -H 'Content-Type: application/json' -d 
 until_is() { for _ in $(seq "$3"); do [ "$($1)" = "$2" ] && return; sleep 2; done; }
 produce() { seq "$1" "$2" | sed 's/.*/{"n":&,"msg":"payment accepted"}/' | kcat -P -b $B -t $T -X acks=all; }
 start_node() {
-  env CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_DR_UPLOAD_INTERVAL_SECS=$2 CHRONIK_COLUMNAR_USE_OBJECT_STORE=true \
+  env CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_DR_UPLOAD_INTERVAL_SECS=$2 CHRONIK_OFFSET_RESERVE_SETTLE_SECS=5 CHRONIK_COLUMNAR_USE_OBJECT_STORE=true \
     OBJECT_STORE_BACKEND=s3 S3_ENDPOINT=$S3 S3_BUCKET=$BUCKET S3_PREFIX=$PREFIX S3_REGION=us-east-1 \
     S3_ACCESS_KEY=any S3_SECRET_KEY=any S3_PATH_STYLE=true S3_DISABLE_SSL=true "$BIN" start --data-dir "$D" > "$LOG-$1.log" 2>&1 &
   pid=$!

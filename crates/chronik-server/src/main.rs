@@ -36,6 +36,7 @@ mod fetch_handler;
 #[cfg(feature = "search")]
 mod wal_integration;
 mod metadata_dr;
+mod offset_reserve; // offsets handed out once, also across a lost disk
 mod replication;  // Phase 2.3: Extracted replication modules (frame_reader, record_processor)
 // v2.2.7 Phase 2: Raft for metadata coordination only (NOT data replication)
 // v2.2.9 Option A: REMOVED raft_metadata_store (replaced by WalMetadataStore in chronik-common)
