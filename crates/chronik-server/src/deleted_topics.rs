@@ -68,6 +68,9 @@ impl TopicPurge {
                 info!("Deleted topic {}: removed its Parquet files", topic);
             }
         }
+        if let Err(e) = chronik_storage::txn_state::remove_topic(self.store.as_ref(), topic).await {
+            warn!("Deleted topic {}: could not remove its transaction state: {}", topic, e);
+        }
         let partitions =
             match chronik_storage::archive::archived_partitions(self.store.as_ref(), self.index.as_ref(), topic).await {
                 Ok(partitions) => partitions,

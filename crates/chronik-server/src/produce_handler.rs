@@ -1155,6 +1155,8 @@ impl ProduceHandler {
         // its producer resends it, not answered as a duplicate of records
         // this log no longer holds.
         self.rebuild_producer_state(topic, partition).await;
+        // And its transactions: an ABORT marker cut away is not an abort.
+        self.rebuild_transaction_state(topic, partition).await;
         let key = (topic.to_string(), partition);
         let Some(state) = self.partition_states.get(&key) else {
             // No state to walk back. Creating one at the truncated end keeps
@@ -3138,6 +3140,7 @@ impl ProduceHandler {
         self.archived_hwm_cache.retain(|key, _| key.0 != topic);
         self.held_start_cache.retain(|key, _| key.0 != topic);
         self.leader_epochs.forget_topic(topic);
+        self.transaction_index.forget_topic(topic);
     }
 
     /// Drop what this node remembers about one partition whose copy it no
@@ -3154,6 +3157,7 @@ impl ProduceHandler {
         self.archived_hwm_cache.remove(&key);
         self.held_start_cache.remove(&key);
         self.leader_epochs.forget_partition(topic, partition);
+        self.transaction_index.forget_partition(topic, partition);
         self.rebuild_producer_state(topic, partition).await;
         if let Err(e) = self.metadata_store.update_partition_offset(topic, partition as u32, 0, 0).await {
             warn!("{}-{}: could not reset the recorded offsets of a removed copy: {:?}", topic, partition, e);
@@ -3845,6 +3849,59 @@ impl ProduceHandler {
             info.sequence_numbers.clear();
         }
         info.sequence_numbers.insert((topic.to_string(), partition), batch.last_sequence());
+    }
+
+    /// Load what the archived part of every partition's log said about
+    /// transactions (`chronik_storage::txn_state`), at boot and before the
+    /// WAL replay adds what the WAL still holds. Returns how many partitions
+    /// had a state.
+    pub async fn seed_archived_transactions(&self) -> usize {
+        match chronik_storage::txn_state::load_all(self.storage.as_ref()).await {
+            Ok(states) => {
+                let n = states.len();
+                for (topic, partition, state) in states {
+                    self.transaction_index.seed(&topic, partition, Some(state));
+                }
+                n
+            }
+            Err(e) => {
+                error!(
+                    "Transaction state of the archived log could not be read: {}. Aborted \
+                     transactions of archived records will be served to read_committed consumers.",
+                    e
+                );
+                0
+            }
+        }
+    }
+
+    /// Build a partition's transaction index again from its log, after the
+    /// log changed under it (truncation): what the archive holds of it, then
+    /// the tail of the WAL the boot replay reads.
+    pub async fn rebuild_transaction_state(&self, topic: &str, partition: i32) {
+        let archived = match chronik_storage::txn_state::load(self.storage.as_ref(), topic, partition).await {
+            Ok(state) => state,
+            Err(e) => {
+                warn!("{}-{}: archived transaction state unreadable, rebuilding from the WAL only: {}", topic, partition, e);
+                None
+            }
+        };
+        self.transaction_index.seed(topic, partition, archived);
+        let Some(wal) = &self.wal_manager else { return };
+        let Ok(Some(max)) = wal.get_max_offset_for_partition(topic, partition).await else { return };
+        if max < 0 {
+            return;
+        }
+        let window = log_state_rebuild_window();
+        let start = (max + 1).saturating_sub(window as i64).max(0);
+        match wal.read_from(topic, partition, start, window).await {
+            Ok(records) => {
+                for record in &records {
+                    self.transaction_index.apply_wal_record(topic, partition, record);
+                }
+            }
+            Err(e) => warn!("{}-{}: transaction state not rebuilt from the WAL: {}", topic, partition, e),
+        }
     }
 
     /// Rebuild a partition's producer sequences from what its log holds, after

@@ -362,7 +362,7 @@ impl FetchHandler {
 
             let mut response_partitions = Vec::with_capacity(topic_request.partitions.len());
 
-            for partition_response in served {
+            for (partition_response, pr) in served.into_iter().zip(&topic_request.partitions) {
                 let mut partition_response = partition_response?;
 
                 // EOS layer 6: for read_committed (isolation_level == 1) report the real
@@ -378,7 +378,7 @@ impl FetchHandler {
                             &topic_request.name, partition_response.partition, hwm);
                         partition_response.last_stable_offset = lso;
                         let aborted: Vec<chronik_protocol::AbortedTransaction> =
-                            idx.aborted_below(&topic_request.name, partition_response.partition, hwm)
+                            idx.aborted_in(&topic_request.name, partition_response.partition, pr.fetch_offset, hwm)
                                 .into_iter()
                                 .map(|a| chronik_protocol::AbortedTransaction {
                                     producer_id: a.producer_id,

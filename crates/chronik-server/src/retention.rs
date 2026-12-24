@@ -196,6 +196,13 @@ pub async fn run_pass(
                 Ok(n) => outcome.segments_removed += n,
                 Err(e) => warn!(topic = %topic.name, partition, log_start, "retention: archive trim failed: {}", e),
             }
+            // Aborted transactions wholly below it: nothing left for a
+            // consumer to drop. Only partitions that had some touch the store.
+            if produce.transaction_index().trim_below(&topic.name, partition, log_start) {
+                if let Err(e) = chronik_storage::txn_state::trim(store.as_ref(), &topic.name, partition, log_start).await {
+                    warn!(topic = %topic.name, partition, log_start, "retention: transaction state not trimmed: {}", e);
+                }
+            }
             outcome.vectors_removed += vectors.drop_below(&topic.name, partition, log_start).await;
             if let Some(text) = &hot.text {
                 let _ = text.evict_up_to(&topic.name, partition, log_start - 1).await;
