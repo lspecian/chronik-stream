@@ -302,8 +302,16 @@ Anything that does not convert is NULL. `_value` is never changed.
 written after it was configured. Segments written earlier do not carry it;
 for those, the scan reads `_value` and computes the column exactly as the
 writer would have, so counts over the whole topic are complete. Only those
-older segments pay for decoding `_value`. A column whose type changed reads
-older segments through a cast (text to timestamp works for RFC 3339 text).
+older segments pay for decoding `_value`, and only until the Parquet merge
+job has written them again with the column: each pass (every
+`CHRONIK_COLUMNAR_MERGE_INTERVAL_SECS`, 300) rewrites such files, the newest
+first, up to `CHRONIK_COLUMNAR_BACKFILL_BYTES` (1GB) of them.
+`chronik_sql_derived_file_rows_total` counts the rows queries still computed
+this way and stands still once the files are done;
+`chronik_columnar_backfilled_files_total` counts the files written again. A
+column whose type changed reads older segments through a cast where the
+stored values allow it (integers as floats), and is computed again from
+`_value` otherwise.
 
 **Checking pushdown.** `POST /_sql/explain` returns the physical plan; a
 filter on a projected column shows a Parquet scan whose `projection=[...]`

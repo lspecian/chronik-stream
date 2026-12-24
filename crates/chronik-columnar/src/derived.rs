@@ -43,11 +43,18 @@ struct Computed {
     columns: Vec<ArrayRef>,
 }
 
+
 /// The projected columns a group of expressions computes from the same values.
 #[derive(Default)]
 pub(crate) struct DerivedColumns {
     specs: Mutex<Vec<ColumnSpec>>,
     computed: Mutex<VecDeque<Computed>>,
+    /// The values are a Parquet file's, not records still waiting for one:
+    /// the file lacks a column the topic projects now, and its rows are
+    /// counted (`chronik_sql_derived_file_rows_total`). The Parquet merge job
+    /// rewrites such files with the column (#259), so the count stops rising
+    /// once it has.
+    of_file: bool,
 }
 
 impl fmt::Debug for DerivedColumns {
@@ -57,6 +64,11 @@ impl fmt::Debug for DerivedColumns {
 }
 
 impl DerivedColumns {
+    /// A group for the messages of a Parquet file that lacks the columns.
+    pub(crate) fn of_file() -> Self {
+        Self { of_file: true, ..Self::default() }
+    }
+
     /// The expression of `spec` over `value`, computed with the others of this
     /// group.
     pub(crate) fn column(self: &Arc<Self>, value: Arc<dyn PhysicalExpr>, spec: ColumnSpec) -> Arc<dyn PhysicalExpr> {
@@ -82,6 +94,9 @@ impl DerivedColumns {
             }
         }
         let columns = project_binary_columns(values.as_ref(), &specs)?;
+        if self.of_file {
+            chronik_monitoring::MetricsRecorder::record_sql_derived_file_rows(values.len() as u64);
+        }
         let column = columns[index].clone();
         if columns.len() > 1 {
             let mut computed = self.computed.lock().unwrap_or_else(PoisonError::into_inner);
