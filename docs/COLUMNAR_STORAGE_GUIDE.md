@@ -92,28 +92,38 @@ Configure columnar storage via topic configuration:
 | Config Key | Values | Default | Description |
 |------------|--------|---------|-------------|
 | `columnar.enabled` | `true`, `false` | `false` | Enable columnar storage for this topic |
-| `columnar.format` | `parquet`, `arrow` | `parquet` | Storage format |
-| `columnar.compression` | `zstd`, `snappy`, `lz4`, `none` | `zstd` | Compression codec |
-| `columnar.row_group_size` | integer | `100000` | Rows per Parquet row group |
-| `columnar.bloom_filter` | `true`, `false` | `true` | Enable bloom filters |
-| `columnar.bloom_filter.columns` | comma-separated | `offset,timestamp,key` | Columns with bloom filters |
-| `columnar.partitioning` | `none`, `hourly`, `daily` | `daily` | Time-based partitioning |
+| `columnar.format` | `parquet` | `parquet` | Storage format (Parquet is the only one written) |
+| `columnar.compression` | `zstd`, `snappy`, `lz4`, `gzip`, `none` | `zstd` | Compression codec |
+| `columnar.compression.level` | `1`–`22` | `3` | zstd level. 9 to 19 writes files 10–20% smaller and takes longer to write; reads cost the same |
+| `columnar.row_group_size` | rows | `65536` | Rows per Parquet row group |
+| `columnar.page_size` | bytes, at least 1024 | `1048576` | Data page size |
+| `columnar.dictionary` | `true`, `false` | `true` | Dictionary encoding |
+| `columnar.dictionary.columns` | `name;name` | all | Dictionary-encode only these columns |
+| `columnar.statistics` | `full`, `chunk`, `none` | `full` | Min/max statistics per page, per row group, or none (queries then cannot skip files or row groups) |
+| `columnar.bloom_filter` | `true`, `false` | `true` | Write the bloom filters listed below |
+| `columnar.bloom_filter.columns` | `name;name` | none | Columns written with a bloom filter (about 1 byte a row): ID-like columns looked up with `=` or `IN` |
+| `columnar.partitioning` | `none`, `hourly`, `daily` | `hourly` | Time-based partitioning |
 | `columnar.projection` | `auto`, `otlp-logs`, `none` | `auto` | Which typed columns are projected out of JSON values (see [Projected Columns](#projected-columns)) |
 | `columnar.columns` | `name:type:/pointer;...` | none | Declared projected columns |
 | `columnar.projection.attributes` | `key;key` | none | `otlp-logs`: attributes projected as `attr_<key>` |
 
+Every Parquet file of the topic is written with these settings: flushes,
+merges and the files a merge pass writes again. A setting changed later
+applies to files written from then on; older files take it when they are
+merged. A value a setting cannot take (a level of 99, `columnar.format=arrow`)
+is refused with `INVALID_CONFIG`. Up to v2.23.10 only the codec, the row group
+size and the partitioning were used; the other settings were stored and
+ignored (#271).
+
+Lists are separated by `;` (a `,` works too, but `kafka-configs.sh` cannot
+pass one inside a value).
+
 ### Example: Full Configuration
 
 ```bash
-kafka-topics.sh --create --topic logs \
-  --partitions 12 \
-  --config columnar.enabled=true \
-  --config columnar.format=parquet \
-  --config columnar.compression=zstd \
-  --config columnar.row_group_size=50000 \
-  --config columnar.bloom_filter=true \
-  --config columnar.bloom_filter.columns=offset,timestamp,key,partition \
-  --config columnar.partitioning=hourly
+kafka-topics.sh --create --topic logs --partitions 12 --bootstrap-server localhost:9092
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name logs \
+  --add-config 'columnar.enabled=true,columnar.compression=zstd,columnar.compression.level=9,columnar.row_group_size=50000,columnar.bloom_filter.columns=trace_id;span_id,columnar.partitioning=hourly'
 ```
 
 ---
@@ -392,11 +402,13 @@ Parquet files are organized by topic, partition, and time:
 
 ### Bloom Filters
 
-Enable bloom filters for columns you frequently filter on:
+List the columns you look up by exact value (`=`, `IN`) and whose values are
+spread over every file, such as IDs. Row-group min/max statistics cannot rule
+such a value out; a bloom filter can. None are written by default: `_offset`
+and `_timestamp` are in order, so their statistics already decide.
 
 ```bash
---config columnar.bloom_filter=true
---config columnar.bloom_filter.columns=offset,timestamp,key,customer_id
+--add-config 'columnar.bloom_filter.columns=customer_id;order_id'
 ```
 
 ### Result Cache (repeated aggregates)
@@ -489,7 +501,7 @@ Benefits:
 
 Only add bloom filters for columns you filter on:
 ```bash
---config columnar.bloom_filter.columns=customer_id,order_id
+--add-config 'columnar.bloom_filter.columns=customer_id;order_id'
 ```
 
 ### 4. Monitor Indexing Lag

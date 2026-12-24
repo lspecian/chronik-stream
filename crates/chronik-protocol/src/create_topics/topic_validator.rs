@@ -170,89 +170,18 @@ impl TopicValidator {
         Ok(())
     }
 
-    /// Validate columnar storage configuration keys
-    ///
-    /// Supported keys:
-    /// - columnar.enabled: "true" | "false"
-    /// - columnar.format: "parquet" | "arrow"
-    /// - columnar.compression: "zstd" | "snappy" | "lz4" | "gzip" | "none"
-    /// - columnar.row_group_size: positive integer
-    /// - columnar.page_size: positive integer
-    /// - columnar.bloom_filter: "true" | "false"
-    /// - columnar.bloom_filter.columns: comma-separated column names
-    /// - columnar.partitioning: "none" | "hourly" | "daily"
-    /// - columnar.statistics: "none" | "chunk" | "full"
-    /// - columnar.dictionary: "true" | "false"
+    /// The `columnar.*` writer settings take the values
+    /// `check_topic_config_value` allows, as AlterConfigs checks them.
     fn validate_columnar_configs(configs: &HashMap<String, String>) -> Result<(), i16> {
         for (key, value) in configs {
             if !key.starts_with("columnar.") {
                 continue;
             }
-
-            match key.as_str() {
-                "columnar.enabled" => {
-                    if !Self::is_valid_bool(value) {
-                        error!("Invalid columnar.enabled value: {} (expected 'true' or 'false')", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                    debug!("Columnar storage enabled for topic");
-                }
-                "columnar.format" => {
-                    if !["parquet", "arrow"].contains(&value.as_str()) {
-                        error!("Invalid columnar.format value: {} (expected 'parquet' or 'arrow')", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.compression" => {
-                    if !["zstd", "snappy", "lz4", "gzip", "none"].contains(&value.as_str()) {
-                        error!("Invalid columnar.compression value: {} (expected zstd/snappy/lz4/gzip/none)", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.row_group_size" => {
-                    if !value.parse::<usize>().map(|v| v > 0).unwrap_or(false) {
-                        error!("Invalid columnar.row_group_size value: {} (expected positive integer)", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.page_size" => {
-                    if !value.parse::<usize>().map(|v| v > 0).unwrap_or(false) {
-                        error!("Invalid columnar.page_size value: {} (expected positive integer)", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.bloom_filter" | "columnar.dictionary" => {
-                    if !Self::is_valid_bool(value) {
-                        error!("Invalid {} value: {} (expected 'true' or 'false')", key, value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.bloom_filter.columns" => {
-                    // Comma-separated list of column names - just check non-empty
-                    if value.trim().is_empty() {
-                        error!("Invalid columnar.bloom_filter.columns value: empty");
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.partitioning" => {
-                    if !["none", "hourly", "daily"].contains(&value.as_str()) {
-                        error!("Invalid columnar.partitioning value: {} (expected none/hourly/daily)", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                "columnar.statistics" => {
-                    if !["none", "chunk", "full"].contains(&value.as_str()) {
-                        error!("Invalid columnar.statistics value: {} (expected none/chunk/full)", value);
-                        return Err(error_codes::INVALID_CONFIG);
-                    }
-                }
-                _ => {
-                    warn!("Unknown columnar config key: {}", key);
-                    // Don't fail on unknown columnar keys
-                }
+            if let Err(message) = chronik_common::metadata::check_topic_config_value(key, value) {
+                error!("{message}");
+                return Err(error_codes::INVALID_CONFIG);
             }
         }
-
         Ok(())
     }
 
@@ -571,8 +500,28 @@ mod tests {
         configs.insert("columnar.format".to_string(), "parquet".to_string());
         assert!(TopicValidator::validate_configs(&configs, 1).is_ok());
 
+        // Parquet is the only format written: `arrow` is refused, not
+        // accepted and written as Parquet.
         configs.insert("columnar.format".to_string(), "arrow".to_string());
-        assert!(TopicValidator::validate_configs(&configs, 1).is_ok());
+        assert!(TopicValidator::validate_configs(&configs, 1).is_err());
+    }
+
+    #[test]
+    fn test_columnar_writer_settings_are_checked() {
+        for (key, good, bad) in [
+            ("columnar.compression.level", "19", "23"),
+            ("columnar.page_size", "65536", "100"),
+            ("columnar.statistics", "chunk", "all"),
+            ("columnar.dictionary", "false", "off"),
+            ("columnar.bloom_filter.columns", "trace_id;span_id", " ; "),
+            ("columnar.dictionary.columns", "service", ""),
+        ] {
+            let mut configs = HashMap::new();
+            configs.insert(key.to_string(), good.to_string());
+            assert!(TopicValidator::validate_configs(&configs, 1).is_ok(), "{key}={good}");
+            configs.insert(key.to_string(), bad.to_string());
+            assert!(TopicValidator::validate_configs(&configs, 1).is_err(), "{key}={bad}");
+        }
     }
 
     #[test]
