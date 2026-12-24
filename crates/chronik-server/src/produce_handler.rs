@@ -2393,6 +2393,11 @@ impl ProduceHandler {
         #[cfg(test)]
         tests::pause_before_append_lock(temp_batch.header.producer_id, temp_batch.header.base_sequence, records_data.len()).await;
 
+        // Whether the batch goes to the hot text index: asked before the
+        // lock (a cached lookup), its place in that index's order taken
+        // under it (below).
+        let searchable = self.hot_text_index.is_some() && self.is_topic_searchable(topic).await;
+
         let append_guard = partition_state.append_lock.lock().await;
         // The lock is FIFO: this batch's offsets now precede any later
         // request's, so the connection's next request may queue for it.
@@ -2463,6 +2468,14 @@ impl ProduceHandler {
 
         // ATOMIC: Reserve offset range in ONE operation (prevents race conditions)
         let base_offset = partition_state.next_offset.fetch_add(record_count, Ordering::SeqCst);
+        // The hot text index adds batches in the order of their offsets:
+        // this batch's place, taken while the append lock fixes that order
+        // (`HotTicket`). Dropped on any way out that does not hand the batch
+        // over, which lets later batches through.
+        let hot_ticket = match &self.hot_text_index {
+            Some(hot) if searchable => Some(hot.ticket(topic, partition)),
+            _ => None,
+        };
 
         // Check if we need to modify the batch at all
         let (re_encoded_bytes, kafka_batch) = if incoming_base_offset == base_offset as i64 {
@@ -2740,16 +2753,13 @@ impl ProduceHandler {
         // Index searchable topics (v2.2.16): fire-and-forget shadow into the
         // in-memory hot text index for NRT search. Cold search is served by the
         // WalIndexer's {data_dir}/tantivy_indexes.
-        {
-            let is_searchable = self.is_topic_searchable(topic).await;
-            if is_searchable {
-                let record = match hot_record.take() {
-                    Some(r) => Some(r),
-                    None => chronik_storage::canonical_record::CanonicalRecord::from_kafka_batch(&re_encoded_bytes).ok(),
-                };
-                if let Some(record) = record {
-                    self.send_to_hot_text_index(topic, partition, record);
-                }
+        if let Some(ticket) = hot_ticket {
+            let record = match hot_record.take() {
+                Some(r) => Some(r),
+                None => chronik_storage::canonical_record::CanonicalRecord::from_kafka_batch(&re_encoded_bytes).ok(),
+            };
+            if let Some(record) = record {
+                self.send_to_hot_text_index(topic, partition, record, ticket);
             }
         }
 
@@ -3514,6 +3524,7 @@ impl ProduceHandler {
         topic: &str,
         partition: i32,
         record: chronik_storage::canonical_record::CanonicalRecord,
+        ticket: chronik_search::hot_text_index::HotTicket,
     ) {
         let Some(idx) = &self.hot_text_index else { return };
         if record.records.is_empty() {
@@ -3538,11 +3549,12 @@ impl ProduceHandler {
                 _ => true,
             };
             if hot_enabled {
-                if let Err(e) = hot_idx.add_batch(&topic_owned, partition, &docs).await {
-                    trace!(topic = %topic_owned, partition, "hot_text_index add_batch failed: {}", e);
-                }
+                // Added in its turn, and counted as added then.
+                ticket.add(docs).await;
+            } else {
+                drop(ticket);
+                hot_idx.note_added(&topic_owned, partition, docs.len());
             }
-            hot_idx.note_added(&topic_owned, partition, docs.len());
         });
     }
 

@@ -326,8 +326,10 @@ Use RF ≥ 2 for anything you cannot afford to lose, and RF = 3 with
 `min_insync_replicas = 2` for production.
 
 **Failover and return.** When a partition's leader stops answering for
-`CHRONIK_FAILOVER_LIVENESS_SECS` (default 30), the Raft leader moves leadership
-to the first replica in the partition's in-sync set. It never promotes a replica
+`CHRONIK_FAILOVER_LIVENESS_SECS` (default 5; 30 up to v2.23.10), the Raft leader
+moves leadership to the first replica in the partition's in-sync set: about 8 s
+after the broker died, a few seconds more when it was the Raft leader itself,
+since the new one first watches for a whole window. It never promotes a replica
 that is merely reachable: one that is not in sync may lack acknowledged
 records, and promoting it would truncate them away everywhere else. Once the
 preferred replica (the first in the replica list) is back and in sync,

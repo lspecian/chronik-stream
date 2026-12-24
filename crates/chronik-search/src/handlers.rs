@@ -1048,9 +1048,20 @@ async fn count_and_aggregate(
         collect(searcher, &*query, aggs)
     };
 
+    // The hot partitions as they are now, before the archives are listed:
+    // see `HotTextIndex::topic_snapshots`.
+    let hot = api.hot_text_index.as_ref().map(|hot| hot.topic_snapshots(topic)).unwrap_or_default();
+    // Per partition, the highest offset the archives listed below hold.
+    let mut archived_through: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
+
     // Archived segments.
     if let (Some(wal_indexer), Some(cache)) = (api.wal_indexer(), api.cold_cache()) {
-        let segments = api.live_segments(wal_indexer.segment_index().get_segments_for_topic(topic).await.unwrap_or_default()).await;
+        let listed = wal_indexer.segment_index().get_segments_for_topic(topic).await.unwrap_or_default();
+        for seg in &listed {
+            let through = archived_through.entry(seg.partition).or_insert(seg.max_offset);
+            *through = (*through).max(seg.max_offset);
+        }
+        let segments = api.live_segments(listed).await;
         let window = required_time_window(request.query.as_ref());
         let store = wal_indexer.object_store();
         let shared = Arc::new((request.clone(), aggs.cloned()));
@@ -1150,33 +1161,28 @@ async fn count_and_aggregate(
         }
     }
 
-    // Hot partitions: only what no archive holds yet.
-    if let Some(hot) = api.hot_text_index.as_ref() {
-        let parts = hot
-            .collect_topic(topic, |p, archived, index, searcher| {
-                if !counts(p) {
-                    return None;
-                }
-                // The hot index has the archive's schema. Without its offset
-                // field the partition cannot be counted once: say so (the
-                // answer is then incomplete), never leave it out silently.
-                let floor = match archived {
-                    Some(a) => match index.schema().get_field("_offset") {
-                        Ok(offset) => Some((offset, a)),
-                        Err(e) => return Some(Err(anyhow::anyhow!("hot partition {p} has no _offset: {e}").into())),
-                    },
-                    None => None,
-                };
-                Some(run(index, searcher, floor))
-            })
-            .await;
-        for part in parts {
-            match part.and_then(|p| total.push(p)) {
-                Ok(()) => {}
-                Err(e) => {
-                    debug!(topic, "hot index could not answer the count/aggregations: {}", e);
-                    complete = false;
-                }
+    // Hot partitions: only what no archive holds yet, by the list counted
+    // above and by the watermark the snapshot was taken with.
+    for snapshot in hot.iter().filter(|s| counts(s.partition)) {
+        let archived = match (snapshot.archived_through, archived_through.get(&snapshot.partition)) {
+            (Some(a), Some(b)) => Some(a.max(*b)),
+            (a, b) => a.or(b.copied()),
+        };
+        // The hot index has the archive's schema. Without its offset field
+        // the partition cannot be counted once: say so (the answer is then
+        // incomplete), never leave it out silently.
+        let part = match archived {
+            Some(a) => match snapshot.index.schema().get_field("_offset") {
+                Ok(offset) => run(&snapshot.index, &snapshot.searcher, Some((offset, a))),
+                Err(e) => Err(anyhow::anyhow!("hot partition {} has no _offset: {e}", snapshot.partition).into()),
+            },
+            None => run(&snapshot.index, &snapshot.searcher, None),
+        };
+        match part.and_then(|p| total.push(p)) {
+            Ok(()) => {}
+            Err(e) => {
+                debug!(topic, "hot index could not answer the count/aggregations: {}", e);
+                complete = false;
             }
         }
     }

@@ -97,34 +97,12 @@ impl TopicValidator {
         configs: &HashMap<String, String>,
         replication_factor: i16,
     ) -> Result<(), i16> {
-        // Known valid Kafka config keys
-        let kafka_keys = [
-            "cleanup.policy",
-            "compression.type",
-            "retention.ms",
-            "retention.bytes",
-            "segment.bytes",
-            "segment.ms",
-            "max.message.bytes",
-            "min.insync.replicas",
-            "unclean.leader.election.enable",
-            "delete.retention.ms",
-            "searchable", // Full-text search (existing feature)
-            "searchable.throttle.enabled",
-            "searchable.hot.enabled",
-            "searchable.value.index",
-        ];
-
+        // Names are checked before this (`check_topic_config_name`); here,
+        // the values of the configs that have rules.
         for (key, value) in configs {
             // Skip advanced storage keys (validated separately)
             if key.starts_with("columnar.") || key.starts_with("vector.") {
                 continue;
-            }
-
-            // Validate key is known
-            if !kafka_keys.contains(&key.as_str()) {
-                warn!("Unknown config key: {}", key);
-                // Don't fail on unknown keys, just warn
             }
 
             // Validate specific configs

@@ -236,6 +236,16 @@ pub fn hot_merge_policy(max_docs: usize) -> Box<dyn tantivy::indexer::MergePolic
 /// timeout once more batches were in flight. The reader is shared with the
 /// partition and reloaded in place at each commit, so a search sees exactly
 /// what the locked path saw: the last commit.
+/// One partition of the hot index at one moment
+/// ([`HotTextIndex::topic_snapshots`]).
+pub struct HotSnapshot {
+    pub partition: i32,
+    /// The highest offset an archive was known to cover.
+    pub archived_through: Option<i64>,
+    pub index: Index,
+    pub searcher: tantivy::Searcher,
+}
+
 #[derive(Clone)]
 struct HotSearchView {
     topic: String,
@@ -417,6 +427,9 @@ struct HotPartitionIndex {
     doc_count: usize,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
+    /// Records added below an offset already held (tests of the add order).
+    #[cfg(test)]
+    out_of_order_adds: usize,
     config: HotTextConfig,
 }
 
@@ -478,6 +491,8 @@ impl HotPartitionIndex {
             doc_count: 0,
             min_offset: None,
             max_offset: None,
+            #[cfg(test)]
+            out_of_order_adds: 0,
             config,
         })
     }
@@ -543,6 +558,10 @@ impl HotPartitionIndex {
         for d in docs {
             self.doc_count += 1;
             let offset = d.offset();
+            #[cfg(test)]
+            if self.max_offset.is_some_and(|max| offset < max) {
+                self.out_of_order_adds += 1;
+            }
             self.min_offset = Some(self.min_offset.map_or(offset, |o| o.min(offset)));
             self.max_offset = Some(self.max_offset.map_or(offset, |o| o.max(offset)));
             // HP-3 Item 2: track the newest produce timestamp added since
@@ -873,9 +892,129 @@ pub struct HotTextIndex {
     /// Records of throttled topics admitted by produce and not yet handed
     /// over (see `try_reserve`).
     reserved: DashMap<(String, i32), usize>,
+    /// The order each partition's batches are added in (see [`HotTicket`]).
+    orders: DashMap<(String, i32), Arc<std::sync::Mutex<AddOrder>>>,
+}
+
+/// The order one partition's batches are added in.
+#[derive(Default)]
+struct AddOrder {
+    /// The next ticket to hand out.
+    next_ticket: u64,
+    /// The next ticket to add.
+    next_add: u64,
+    /// Tickets handed in and not added yet, with their records (`None`: given
+    /// up).
+    ready: std::collections::BTreeMap<u64, Option<Vec<HotDoc>>>,
+    /// A task is adding what is ready.
+    adding: bool,
+}
+
+/// A batch's place in the order its partition's batches are added to the hot
+/// index.
+///
+/// Produce hands each batch over on a task of its own, after its WAL write,
+/// and tasks run in any order: a batch could be added, and committed, before
+/// the one before it. A search in between saw the later offsets and not the
+/// earlier ones, so a count was short of the highest offset it showed until
+/// the next commit (100 ms and more). Produce takes a ticket where the
+/// batches' own order is fixed (under the partition's append lock) and hands
+/// the batch in with it later; a batch is added once every earlier ticket was
+/// handed in or dropped. A ticket dropped without its batch (a failed write,
+/// a request the client abandoned) holds nothing up.
+pub struct HotTicket {
+    index: Arc<HotTextIndex>,
+    order: Arc<std::sync::Mutex<AddOrder>>,
+    topic: String,
+    partition: i32,
+    ticket: u64,
+    handed_in: bool,
+}
+
+impl HotTicket {
+    /// Hand the batch in. Returns once it is added, or once a task already
+    /// adding this partition's batches has it to add in its turn.
+    pub async fn add(mut self, docs: Vec<HotDoc>) {
+        self.handed_in = true;
+        self.order.lock().unwrap().ready.insert(self.ticket, Some(docs));
+        self.index.add_in_order(&self.order, &self.topic, self.partition).await;
+    }
+}
+
+impl Drop for HotTicket {
+    fn drop(&mut self) {
+        if self.handed_in {
+            return;
+        }
+        let waiting = {
+            let mut order = self.order.lock().unwrap();
+            order.ready.insert(self.ticket, None);
+            !order.adding && order.ready.len() > 1
+        };
+        // Batches handed in behind this ticket were waiting for it: add them
+        // now (without a runtime, the next batch handed in does).
+        if waiting {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let (index, order) = (self.index.clone(), self.order.clone());
+                let (topic, partition) = (std::mem::take(&mut self.topic), self.partition);
+                runtime.spawn(async move { index.add_in_order(&order, &topic, partition).await });
+            }
+        }
+    }
 }
 
 impl HotTextIndex {
+    /// The partition's next place in the order its batches are added in. Take
+    /// it where that order is fixed; see [`HotTicket`].
+    pub fn ticket(self: &Arc<Self>, topic: &str, partition: i32) -> HotTicket {
+        let order = self.orders.entry((topic.to_string(), partition)).or_default().clone();
+        let ticket = {
+            let mut o = order.lock().unwrap();
+            o.next_ticket += 1;
+            o.next_ticket - 1
+        };
+        HotTicket { index: self.clone(), order, topic: topic.to_string(), partition, ticket, handed_in: false }
+    }
+
+    /// Add the batches whose turn it is, in ticket order, unless a task is at
+    /// it already (it takes what was handed in meanwhile before it stops).
+    async fn add_in_order(&self, order: &Arc<std::sync::Mutex<AddOrder>>, topic: &str, partition: i32) {
+        /// Lets the next task add, also when this one is dropped mid-add.
+        struct Adding<'a>(&'a std::sync::Mutex<AddOrder>);
+        impl Drop for Adding<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().adding = false;
+            }
+        }
+        loop {
+            let batches: Vec<Vec<HotDoc>> = {
+                let mut o = order.lock().unwrap();
+                if o.adding {
+                    return;
+                }
+                let mut due = Vec::new();
+                while o.ready.first_key_value().is_some_and(|(ticket, _)| *ticket == o.next_add) {
+                    if let Some((_, Some(docs))) = o.ready.pop_first() {
+                        due.push(docs);
+                    }
+                    o.next_add += 1;
+                }
+                if due.is_empty() {
+                    return;
+                }
+                o.adding = true;
+                due
+            };
+            let _adding = Adding(order);
+            for docs in batches {
+                if let Err(e) = self.add_batch(topic, partition, &docs).await {
+                    trace!(topic, partition, "hot_text_index add_batch failed: {}", e);
+                }
+                self.note_added(topic, partition, docs.len());
+            }
+        }
+    }
+
     pub fn new(config: HotTextConfig) -> Self {
         Self {
             partitions: DashMap::new(),
@@ -890,6 +1029,7 @@ impl HotTextIndex {
             held: DashMap::new(),
             queued: DashMap::new(),
             reserved: DashMap::new(),
+            orders: DashMap::new(),
         }
     }
 
@@ -999,6 +1139,7 @@ impl HotTextIndex {
         self.held.remove(&key);
         self.queued.remove(&key);
         self.reserved.remove(&key);
+        self.orders.remove(&key);
     }
 
     /// The topic was deleted: drop everything held for it, its archived
@@ -1019,6 +1160,7 @@ impl HotTextIndex {
         self.held.retain(|(t, _), _| t != topic);
         self.queued.retain(|(t, _), _| t != topic);
         self.reserved.retain(|(t, _), _| t != topic);
+        self.orders.retain(|(t, _), _| t != topic);
     }
 
     /// The partition's log was cut at `new_end` (a follower discarding a
@@ -1455,24 +1597,28 @@ impl HotTextIndex {
     /// query string), this path preserves the structure of bool queries —
     /// `bool.must` actually ANDs its clauses, `bool.should` actually ORs,
     /// etc.
-    /// Run `f` on each partition of `topic` with its archived watermark (the
+    /// Each partition of `topic` as it is now: its archived watermark (the
     /// highest offset an archive is known to cover), its index and a
-    /// searcher, collecting what it returns. For counts and aggregations,
-    /// which must skip what the archive already holds.
-    pub async fn collect_topic<R, F>(&self, topic: &str, mut f: F) -> Vec<R>
-    where
-        F: FnMut(i32, Option<i64>, &tantivy::Index, &tantivy::Searcher) -> Option<R> + Send,
-    {
-        let keys: Vec<(String, i32)> =
-            self.topic_keys(topic);
+    /// searcher. For counts and aggregations, which must skip what the
+    /// archive already holds.
+    ///
+    /// A caller that also counts archives takes this **before** it lists
+    /// them, and skips from each partition what the listed archives hold
+    /// (not only what the watermark says): an archive is in the catalogue a
+    /// moment before the watermark moves, and a record leaves the hot index
+    /// only after that. Listed after the snapshot, the archives hold every
+    /// record the snapshot no longer does; skipped by the list, no record is
+    /// counted in both (#257).
+    pub fn topic_snapshots(&self, topic: &str) -> Vec<HotSnapshot> {
         let mut out = Vec::new();
-        for (t, p) in keys {
+        for (t, p) in self.topic_keys(topic) {
             let Some(view) = self.views.get(&(t.clone(), p)).map(|v| v.clone()) else { continue };
-            let archived = self.archived_through(&t, p);
-            let searcher = view.reader.searcher();
-            if let Some(r) = f(p, archived, &view.index, &searcher) {
-                out.push(r);
-            }
+            out.push(HotSnapshot {
+                partition: p,
+                archived_through: self.archived_through(&t, p),
+                searcher: view.reader.searcher(),
+                index: view.index,
+            });
         }
         out
     }
@@ -2301,12 +2447,8 @@ mod tests {
             .expect("search waited for the partition lock")
             .unwrap();
         assert_eq!(hits.len(), 10);
-        let counted = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            idx.collect_topic("t", |_, _, _, searcher| Some(searcher.num_docs())),
-        )
-        .await
-        .expect("collect_topic waited for the partition lock");
+        // Never waits for the partition lock.
+        let counted: Vec<u64> = idx.topic_snapshots("t").iter().map(|s| s.searcher.num_docs()).collect();
         assert_eq!(counted, vec![10]);
     }
 
@@ -2535,5 +2677,74 @@ mod tests {
         );
 
         assert!(hot_merge_policy(0).compute_merge_candidates(&small).is_empty(), "0 never merges");
+    }
+
+    /// Batches handed in out of order are added in the order of their
+    /// tickets: the later one waits for the earlier.
+    #[tokio::test]
+    async fn batches_are_added_in_ticket_order() {
+        let idx = Arc::new(HotTextIndex::new(HotTextConfig::default()));
+        let (first, second, third) = (idx.ticket("t", 0), idx.ticket("t", 0), idx.ticket("t", 0));
+
+        third.add(vec![make_doc(2, "third")]).await;
+        second.add(vec![make_doc(1, "second")]).await;
+        assert_eq!(idx.doc_count("t", 0).await, 0, "nothing is added ahead of the first batch");
+
+        first.add(vec![make_doc(0, "first")]).await;
+        assert_eq!(idx.doc_count("t", 0).await, 3, "the first batch brings the waiting ones with it");
+
+        // Another partition has its own order.
+        let other = idx.ticket("t", 1);
+        let _held = idx.ticket("t", 0);
+        other.add(vec![make_doc(0, "other")]).await;
+        assert_eq!(idx.doc_count("t", 1).await, 1);
+    }
+
+    /// A ticket dropped without its batch (a failed write) holds nothing up.
+    #[tokio::test]
+    async fn a_dropped_ticket_lets_later_batches_through() {
+        let idx = Arc::new(HotTextIndex::new(HotTextConfig::default()));
+
+        // Dropped before the later batch is handed in.
+        let (lost, later) = (idx.ticket("t", 0), idx.ticket("t", 0));
+        drop(lost);
+        later.add(vec![make_doc(1, "later")]).await;
+        assert_eq!(idx.doc_count("t", 0).await, 1);
+
+        // Dropped after: the waiting batch is added by a task of its own.
+        let (lost, later) = (idx.ticket("t", 0), idx.ticket("t", 0));
+        later.add(vec![make_doc(3, "later still")]).await;
+        assert_eq!(idx.doc_count("t", 0).await, 1, "waits for the ticket before it");
+        drop(lost);
+        for _ in 0..200 {
+            if idx.doc_count("t", 0).await == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(idx.doc_count("t", 0).await, 2, "the dropped ticket let it through");
+    }
+
+    /// Many batches handed in at once from many tasks end up in offset
+    /// order, each once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hand_ins_keep_the_order() {
+        let idx = Arc::new(HotTextIndex::new(HotTextConfig::default()));
+        let tickets: Vec<HotTicket> = (0..200).map(|_| idx.ticket("t", 0)).collect();
+        let mut tasks = Vec::new();
+        // Handed in from the last to the first.
+        for (offset, ticket) in tickets.into_iter().enumerate().rev() {
+            tasks.push(tokio::spawn(async move {
+                ticket.add(vec![make_doc(offset as i64, "payload")]).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(idx.doc_count("t", 0).await, 200);
+        // Added in offset order: the partition never saw an offset below one
+        // it already held.
+        let entry = idx.partitions.get(&("t".to_string(), 0)).unwrap().clone();
+        assert_eq!(entry.read().await.out_of_order_adds, 0);
     }
 }

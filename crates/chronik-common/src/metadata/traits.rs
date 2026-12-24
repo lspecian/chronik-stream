@@ -46,11 +46,138 @@ impl Default for TopicConfig {
     }
 }
 
+/// Kafka's topic configs that can be set here. Most change nothing (the log
+/// has no index files to size, no message format to convert): a Kafka client
+/// or tool that sets them must not fail for it. `retention.ms`,
+/// `retention.bytes`, `segment.bytes`, `cleanup.policy` and
+/// `min.insync.replicas` are acted on.
+const KAFKA_TOPIC_CONFIGS: &[&str] = &[
+    "cleanup.policy",
+    "compression.type",
+    "compression.gzip.level",
+    "compression.lz4.level",
+    "compression.zstd.level",
+    "delete.retention.ms",
+    "file.delete.delay.ms",
+    "flush.messages",
+    "flush.ms",
+    "follower.replication.throttled.replicas",
+    "index.interval.bytes",
+    "leader.replication.throttled.replicas",
+    "max.compaction.lag.ms",
+    "max.message.bytes",
+    "message.downconversion.enable",
+    "message.format.version",
+    "message.timestamp.after.max.ms",
+    "message.timestamp.before.max.ms",
+    "message.timestamp.difference.max.ms",
+    "message.timestamp.type",
+    "min.cleanable.dirty.ratio",
+    "min.compaction.lag.ms",
+    "min.insync.replicas",
+    "preallocate",
+    "retention.bytes",
+    "retention.ms",
+    "segment.bytes",
+    "segment.index.bytes",
+    "segment.jitter.ms",
+    "segment.ms",
+    "unclean.leader.election.enable",
+];
+
+/// Kafka's tiered-storage topic configs. Every topic's sealed segments go to
+/// the object store and the local log is trimmed once they are there; nothing
+/// per topic turns that off or times it, so these are refused instead of
+/// stored and ignored.
+const TIERING_TOPIC_CONFIGS: &[&str] = &[
+    "remote.storage.enable",
+    "local.retention.ms",
+    "local.retention.bytes",
+    "remote.log.copy.disable",
+    "remote.log.delete.on.disable",
+];
+
+/// The topic configs of this broker's own features (search, columnar storage,
+/// vector search), as the code reads them. `vector.reranker.*` is matched by
+/// its prefix.
+const CHRONIK_TOPIC_CONFIGS: &[&str] = &[
+    "searchable",
+    "searchable.hot.enabled",
+    "searchable.throttle.enabled",
+    "searchable.value.index",
+    "columnar.enabled",
+    "columnar.format",
+    "columnar.compression",
+    "columnar.compression.level",
+    "columnar.partitioning",
+    "columnar.row_group_size",
+    "columnar.page_size",
+    "columnar.statistics",
+    "columnar.dictionary",
+    "columnar.dictionary.columns",
+    "columnar.bloom_filter",
+    "columnar.bloom_filter.columns",
+    "columnar.json_schema",
+    "columnar.projection",
+    "columnar.projection.attributes",
+    "columnar.columns",
+    "vector.enabled",
+    "vector.hot.enabled",
+    "vector.field",
+    "vector.embedding.provider",
+    "vector.embedding.model",
+    "vector.embedding.dimensions",
+    "vector.embedding.endpoint",
+    "vector.embedding_concurrency",
+    "vector.provider",
+    "vector.model",
+    "vector.dimensions",
+    "vector.endpoint",
+    "vector.search_dimensions",
+    "vector.batch_size",
+    "vector.max_retries",
+    "vector.quantization",
+    "vector.adaptive_retrieval",
+    "vector.active_model",
+    "vector.index.type",
+    "vector.index.metric",
+    "vector.index.m",
+    "vector.index.ef_construction",
+    "vector.index.ef_search",
+    "vector.hnsw.metric",
+    "vector.hnsw.m",
+    "vector.hnsw.ef_construction",
+    "vector.hnsw.ef_search",
+];
+
+/// Whether a topic config of this name can be set (CreateTopics, AlterConfigs,
+/// IncrementalAlterConfigs), or the message to refuse it with
+/// (`INVALID_CONFIG`). A name nothing reads was stored and listed by
+/// DescribeConfigs as if it were in effect (#262): Kafka refuses an unknown
+/// name, and so does this.
+pub fn check_topic_config_name(name: &str) -> std::result::Result<(), String> {
+    if KAFKA_TOPIC_CONFIGS.contains(&name)
+        || CHRONIK_TOPIC_CONFIGS.contains(&name)
+        || name.strip_prefix("vector.reranker.").is_some_and(|rest| !rest.is_empty())
+    {
+        return Ok(());
+    }
+    if TIERING_TOPIC_CONFIGS.contains(&name) {
+        return Err(format!(
+            "Unsupported topic config {name}: tiering is not configurable per topic \
+             (every topic's sealed segments go to the object store)"
+        ));
+    }
+    Err(format!("Unknown topic config name: {name}"))
+}
+
 impl TopicConfig {
     /// Sets one topic config, as AlterConfigs and IncrementalAlterConfigs
     /// receive it. `retention.ms` and `segment.bytes` live in their own
-    /// fields and are checked here; any other name goes in `config`.
+    /// fields and are checked here; any other name goes in `config`. A name
+    /// that is no topic config is refused ([`check_topic_config_name`]).
     pub fn set(&mut self, name: &str, value: &str) -> std::result::Result<(), String> {
+        check_topic_config_name(name)?;
         match name {
             "retention.ms" => match value.trim().parse::<i64>() {
                 Ok(-1) => self.retention_ms = None,
@@ -991,5 +1118,39 @@ mod topic_config_tests {
         assert!(c.set("segment.bytes", "x").is_err());
         c.set("segment.bytes", "1048576").unwrap();
         assert_eq!(c.segment_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn names_that_are_no_topic_config_are_refused() {
+        let mut c = TopicConfig::default();
+        for name in ["made.up.key", "columnar.enabeld", "vector.reranker.", "vector", "retention", ""] {
+            let refused = c.set(name, "1").unwrap_err();
+            assert_eq!(refused, format!("Unknown topic config name: {name}"));
+            assert!(!c.config.contains_key(name), "{name} is not stored");
+        }
+        for name in ["remote.storage.enable", "local.retention.ms", "local.retention.bytes"] {
+            let refused = c.set(name, "1").unwrap_err();
+            assert!(refused.contains(name) && refused.contains("tiering"), "{refused}");
+            assert!(!c.config.contains_key(name));
+        }
+        // Kafka's own, this broker's, and the reranker's by prefix.
+        for name in [
+            "cleanup.policy",
+            "message.timestamp.type",
+            "min.insync.replicas",
+            "searchable",
+            "searchable.value.index",
+            "columnar.enabled",
+            "columnar.columns",
+            "vector.embedding.model",
+            "vector.reranker.model",
+        ] {
+            c.set(name, "x").unwrap();
+            assert_eq!(c.config.get(name).map(String::as_str), Some("x"), "{name}");
+        }
+        // A name stored before names were checked can still be removed.
+        c.config.insert("made.up.key".into(), "1".into());
+        c.reset("made.up.key");
+        assert!(!c.config.contains_key("made.up.key"));
     }
 }

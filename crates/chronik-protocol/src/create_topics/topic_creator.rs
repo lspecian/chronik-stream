@@ -26,35 +26,58 @@ impl TopicCreator {
         // creation and the response all see the counts the topic really gets.
         let topic = handler.resolve_topic_counts(topic);
 
+        // A config name that is no topic config: refused by name, as Kafka
+        // does (the first in name order, so the answer does not depend on the
+        // map's order).
+        let mut names: Vec<&String> = topic.configs.keys().collect();
+        names.sort();
+        let unknown_config =
+            names.into_iter().find_map(|name| chronik_common::metadata::check_topic_config_name(name).err());
+
+        let error_code = if unknown_config.is_some() {
+            error_codes::INVALID_CONFIG
+        } else {
+            Self::validate_and_create(handler, &topic, validate_only).await
+        };
+
+        // Build response
+        let name = topic.name.clone();
+        let mut response = Self::build_topic_response(topic, error_code, api_version);
+        if let Some(message) = unknown_config {
+            error!(topic = %name, "CreateTopics: {}", message);
+            response.error_message = Some(message);
+        }
+        response
+    }
+
+    /// Validates a topic whose config names are known and creates it (or, for
+    /// `validate_only`, stops before creating). The error code to answer.
+    async fn validate_and_create(
+        handler: &ProtocolHandler,
+        topic: &CreateTopicRequest,
+        validate_only: bool,
+    ) -> i16 {
         // Phase 1: Validate topic parameters (and configs owned by other crates)
-        let error_code = match Self::validate_topic(&topic).and_then(|_| {
+        let checked = Self::validate_topic(topic).and_then(|_| {
             handler.check_topic_config(&topic.configs).map_err(|msg| {
                 error!(topic = %topic.name, "CreateTopics: invalid config: {}", msg);
                 error_codes::INVALID_CONFIG
             })
-        }) {
-            Ok(_) => {
-                // Phase 2: Validate replication factor against available brokers
-                match handler.validate_replication_factor(&topic).await {
-                    Ok(_) => {
-                        // Phase 3: Create topic or validate only
-                        if validate_only {
-                            error_codes::NONE
-                        } else {
-                            Self::create_topic_in_metadata(handler, &topic).await
-                        }
-                    }
-                    Err(e) => {
-                        error!("Replication factor validation failed: {}", e);
-                        error_codes::INVALID_REPLICATION_FACTOR
-                    }
-                }
-            }
-            Err(error_code) => error_code,
-        };
-
-        // Build response
-        Self::build_topic_response(topic, error_code, api_version)
+        });
+        if let Err(error_code) = checked {
+            return error_code;
+        }
+        // Phase 2: Validate replication factor against available brokers
+        if let Err(e) = handler.validate_replication_factor(topic).await {
+            error!("Replication factor validation failed: {}", e);
+            return error_codes::INVALID_REPLICATION_FACTOR;
+        }
+        // Phase 3: Create topic or validate only
+        if validate_only {
+            error_codes::NONE
+        } else {
+            Self::create_topic_in_metadata(handler, topic).await
+        }
     }
 
     /// Validate all topic parameters

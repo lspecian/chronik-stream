@@ -462,26 +462,35 @@ async fn test_unknown_config_warning() {
     };
     metadata_store.register_broker(broker).await.unwrap();
     
-    // Test with unknown config (should succeed but log warning)
+    // A name that is no topic config is refused, as Kafka does, and the
+    // topic is not created (#262: it was stored and listed as if in effect).
     let mut configs = HashMap::new();
     configs.insert("custom.config".to_string(), "some-value".to_string());
     configs.insert("retention.ms".to_string(), "86400000".to_string());
-    
+
     let request = encode_create_topics_request(
         vec![("custom-config-topic", 1, 1, configs)],
         5000,
         false,
         0,
     );
-    
+
     let response = handler.handle_request(&request).await.unwrap();
-    let error_code = parse_error_code(&response);
-    assert_eq!(error_code, 0); // Should succeed
-    
-    // Verify unknown config was still stored
-    let topic_meta = metadata_store.get_topic("custom-config-topic").await.unwrap().unwrap();
-    assert_eq!(
-        topic_meta.config.config.get("custom.config").unwrap(),
-        "some-value"
+    assert_eq!(parse_error_code(&response), 40); // INVALID_CONFIG
+    assert!(metadata_store.get_topic("custom-config-topic").await.unwrap().is_none());
+
+    // The same topic with configs Kafka defines is created, a no-op included.
+    let mut configs = HashMap::new();
+    configs.insert("retention.ms".to_string(), "86400000".to_string());
+    configs.insert("message.timestamp.type".to_string(), "CreateTime".to_string());
+    let request = encode_create_topics_request(
+        vec![("custom-config-topic", 1, 1, configs)],
+        5000,
+        false,
+        0,
     );
+    let response = handler.handle_request(&request).await.unwrap();
+    assert_eq!(parse_error_code(&response), 0);
+    let topic_meta = metadata_store.get_topic("custom-config-topic").await.unwrap().unwrap();
+    assert_eq!(topic_meta.config.retention_ms, Some(86400000));
 }
