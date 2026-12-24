@@ -17,6 +17,7 @@ are off there.
 | Tantivy archives | Full-text indexes of archived records (searchable topics) | Same |
 | `columnar/…` | Parquet files, only with `CHRONIK_COLUMNAR_USE_OBJECT_STORE=true` | Same |
 | `dr/catalog/node-<id>.img` | The cluster catalog: topics, assignments, configs, ACLs, SCRAM users, brokers; with the Raft index it was applied through | When the applied index moves, checked every `CHRONIK_DR_UPLOAD_INTERVAL_SECS` (default 60) |
+| `dr/offsets/node-<id>.img` | Per partition, the offset this node will not assign past before storing a higher one (see below) | Before the log reaches it |
 | `dr/local/node-<id>.img` | The node's local metadata: consumer offsets and groups, segment and Parquet records, watermarks, transactions, producer ids | When it changes, same interval |
 
 All keys are under the store's prefix (`S3_PREFIX`, `GCS_PREFIX`,
@@ -68,8 +69,45 @@ after boot). Until it has, `/_sql` is missing those rows. Vector indexes are
 local too; vector catch-up re-embeds archived records, which costs embedding
 API calls on large topics.
 
-Records produced after the last upload interval and not yet archived are lost
-with the disk, as anything not yet in the bucket is.
+### What is lost, and what the offsets do
+
+Records not yet archived are lost with the disk, as anything not yet in the
+bucket is. A record is archived once its WAL segment is sealed (at
+`CHRONIK_WAL_ROTATION_SIZE`, or 30 s after the partition's last segment was
+opened) and the indexer's next run, every 30 s, has taken it: about a minute
+of records at most on a quiet partition, less on a busy one.
+
+On a single node, no offset is handed out twice. The node assigns offsets only below a **reserve**
+it has stored in the bucket first (`dr/offsets/node-<id>.img`, per partition;
+raised in the background as the log approaches it, by at least 100,000
+offsets and by more on a busy partition, so a raise is needed about twice a
+minute at most; a whole cluster restored at once is under Known limits). A partition nothing was written to for
+`CHRONIK_OFFSET_RESERVE_SETTLE_SECS` (default 60) has its reserve lowered to
+its log end, and a graceful stop lowers every partition's; the next write
+to such a partition, like the first write to a new one, waits for one PUT. A restore continues each partition at the highest of its
+reserve, the recorded high watermark and the archive's end. So after a restore:
+
+- a partition that was quiet and archived continues exactly where it ended,
+  with no gap, and nothing is reported for it;
+
+- for the others, the first boot names the offsets that went with the disk:
+
+  ```
+  orders-0: restored from the object store, which holds its records up to offset 5000. Offsets 5000..108000 were handed out or reserved before the disk was lost (…): records acknowledged there are lost. New records continue at offset 108000, so no offset is used twice.
+  ```
+
+- a consumer that had read past the archive's end continues with the new
+  records; one reading from the start sees a gap in the offsets there, as it
+  does on a compacted topic, never another record at an offset it has seen.
+  Lag reported for the partition includes the gap until consumers pass it.
+
+When the object store cannot be written, a write that needs a higher reserve
+waits `CHRONIK_OFFSET_RESERVE_MAX_WAIT_MS` (default 10000) and then goes on
+without it: an outage of the store does not stop produce. The node says so at
+ERROR, `chronik_offset_reserve_unprotected` reads 1 until a reserve is stored
+again, and a disk lost in that window can reuse the offsets handed out during
+it. Metrics: `chronik_offset_reserve_uploads_total`,
+`chronik_offset_reserve_wait_ms_total`.
 
 ## Procedures
 
@@ -106,10 +144,14 @@ The node ids must be those of the lost cluster (local images are per node id).
 
 ## Known limits
 
-- **Consumer groups in a cluster** are coordinated by whichever broker a client
-  reaches, and their offsets are kept on that broker. A restore brings back each
-  node's own offsets; it cannot merge offsets a group committed through
-  different brokers.
+- **A whole cluster restored at once** (`CHRONIK_DR_RESTORE=true` on every
+  node) has no offset reserve: each replica comes back with its own archive,
+  which ends at a different offset on each, and continues at the high
+  watermark its backup recorded (up to an upload interval old). Records
+  acknowledged after that and not archived are lost and their offsets are
+  handed out again; a replica whose archive ends below the leader's is not
+  filled in from it. Restore a cluster that was writing when it was lost only
+  as a last resort, and check the replicas against each other afterwards.
 - Parquet files and vector indexes are local unless
   `CHRONIK_COLUMNAR_USE_OBJECT_STORE=true`; they are rebuilt from the archive
   after a restore (see above).

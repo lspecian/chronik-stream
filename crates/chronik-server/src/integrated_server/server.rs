@@ -205,7 +205,7 @@ impl IntegratedKafkaServer {
         // Step 3: the metadata of what was just archived, or a restore would
         // start from an image older than it.
         if let Some(uploader) = &self.dr_uploader {
-            uploader.upload_changes().await;
+            uploader.upload_at_shutdown().await;
         }
 
         info!("IntegratedKafkaServer shutdown complete");

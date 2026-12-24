@@ -204,6 +204,9 @@ pub struct UnifiedMetrics {
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
     pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
     pub produce_memory_rejections: AtomicU64,   // Produce batches refused after the longest wait for memory
+    pub offset_reserve_wait_ms: AtomicU64,      // Produce time spent waiting for an offset reserve to be stored
+    pub offset_reserve_uploads: AtomicU64,      // Offset reserves stored in the object store
+    pub offset_reserve_unprotected: AtomicU64,  // 1 while offsets are handed out beyond the stored reserve
     pub hot_text_searches: AtomicU64,          // Search calls
     pub hot_text_search_latency_us_sum: AtomicU64,
     pub hot_text_search_count: AtomicU64,
@@ -415,6 +418,9 @@ impl UnifiedMetrics {
             search_throttle_timeouts: AtomicU64::new(0),
             produce_memory_wait_ms: AtomicU64::new(0),
             produce_memory_rejections: AtomicU64::new(0),
+            offset_reserve_wait_ms: AtomicU64::new(0),
+            offset_reserve_uploads: AtomicU64::new(0),
+            offset_reserve_unprotected: AtomicU64::new(0),
             hot_text_searches: AtomicU64::new(0),
             hot_text_search_latency_us_sum: AtomicU64::new(0),
             hot_text_search_count: AtomicU64::new(0),
@@ -1020,6 +1026,15 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_produce_memory_rejections_total Produce batches refused after the longest wait for room in the produce-memory budget\n");
         output.push_str("# TYPE chronik_produce_memory_rejections_total counter\n");
         output.push_str(&format!("chronik_produce_memory_rejections_total {}\n", self.produce_memory_rejections.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_offset_reserve_wait_ms_total Produce time spent waiting for an offset reserve to be stored in the object store\n");
+        output.push_str("# TYPE chronik_offset_reserve_wait_ms_total counter\n");
+        output.push_str(&format!("chronik_offset_reserve_wait_ms_total {}\n", self.offset_reserve_wait_ms.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_offset_reserve_uploads_total Offset reserves stored in the object store\n");
+        output.push_str("# TYPE chronik_offset_reserve_uploads_total counter\n");
+        output.push_str(&format!("chronik_offset_reserve_uploads_total {}\n", self.offset_reserve_uploads.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_offset_reserve_unprotected 1 while offsets are handed out beyond the reserve stored in the object store (it could not be written)\n");
+        output.push_str("# TYPE chronik_offset_reserve_unprotected gauge\n");
+        output.push_str(&format!("chronik_offset_reserve_unprotected {}\n", self.offset_reserve_unprotected.load(Ordering::Relaxed)));
 
         output.push_str("# HELP chronik_hot_text_events_total Hot text index lifecycle events\n");
         output.push_str("# TYPE chronik_hot_text_events_total counter\n");
@@ -1588,6 +1603,15 @@ impl MetricsRecorder {
         if refused {
             m.produce_memory_rejections.fetch_add(1, Ordering::Relaxed);
         }
+    }
+    pub fn record_offset_reserve_wait(waited_ms: u64) {
+        global_metrics().offset_reserve_wait_ms.fetch_add(waited_ms, Ordering::Relaxed);
+    }
+    pub fn record_offset_reserve_upload() {
+        global_metrics().offset_reserve_uploads.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn set_offset_reserve_unprotected(unprotected: bool) {
+        global_metrics().offset_reserve_unprotected.store(unprotected as u64, Ordering::Relaxed);
     }
     pub fn record_hot_text_search(duration: std::time::Duration) {
         let us = duration.as_micros() as u64;
