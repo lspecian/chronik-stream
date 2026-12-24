@@ -19,6 +19,10 @@
 //! Footers are kept by DataFusion's own file metadata cache, which checks an
 //! entry against the object's size and time: both come from the registry
 //! here, so they are the same on every statement.
+//!
+//! The reader also reads files on this node's disk ([`through_one_store`]):
+//! the engine reads all the files of a table through one store, so a table
+//! with files of both kinds names them all through this one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -26,10 +30,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use chronik_columnar::datafusion::datasource::listing::ListingTableUrl;
 use chronik_columnar::datafusion::execution::object_store::ObjectStoreUrl;
 use chronik_columnar::datafusion::object_store::{
-    self as df_store, path::Path, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    self as df_store, local::LocalFileSystem, path::Path, CopyOptions, GetOptions, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use chronik_monitoring::MetricsRecorder;
 use chronik_storage::object_store::{ObjectMetadata, ObjectStoreError, ObjectStoreTrait};
@@ -38,6 +43,10 @@ use futures::stream::{BoxStream, StreamExt};
 
 /// Where the node's store is registered in the query engine.
 const URL_PREFIX: &str = "chronik-store://node/";
+
+/// Under [`URL_PREFIX`], a file on this node's disk: what follows is its
+/// path, as the engine's local store names it.
+const DISK_DIR: &str = "_chronik_disk/";
 
 /// How long an object no listing of its topic names any more stays known: a
 /// query that listed it a moment ago may still be about to read it.
@@ -50,12 +59,54 @@ const DEFAULT_READ_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// Let `engine` read the Parquet segments registered by their store key.
 pub fn attach(engine: &chronik_columnar::ColumnarQueryEngine, indexer: &WalIndexer) {
     let url = ObjectStoreUrl::parse(URL_PREFIX).expect("a constant URL");
-    engine.register_object_store(&url, Arc::new(BucketReader(indexer.object_store())));
+    engine.register_object_store(&url, Arc::new(BucketReader::new(indexer.object_store())));
 }
 
-/// Whether `readable` (from [`readable`]) is read from the store.
+/// Whether `readable` (from [`readable`], after [`through_one_store`]) is
+/// read from the store.
 pub fn in_store(readable: &str) -> bool {
-    readable.starts_with(URL_PREFIX)
+    readable.strip_prefix(URL_PREFIX).is_some_and(|key| !key.starts_with(DISK_DIR))
+}
+
+/// One store for every file of a table. The query engine reads all the files
+/// of a table through the store of the first one and takes "not found" there
+/// for "no such file", so a table with files on this node's disk and files
+/// only in the object store lost the rows of one kind from every answer,
+/// without an error. Once one of `locations` (each from [`readable`]) is read
+/// from the store, the files on disk are named through [`BucketReader`] too,
+/// which reads them from disk.
+pub fn through_one_store<'a>(locations: impl IntoIterator<Item = &'a mut String>) {
+    let locations: Vec<&mut String> = locations.into_iter().collect();
+    if !locations.iter().any(|l| l.starts_with(URL_PREFIX)) {
+        return;
+    }
+    for location in locations {
+        if location.contains("://") {
+            continue;
+        }
+        // As the engine itself names a local file: absolute, in its encoding.
+        match ListingTableUrl::parse(location.as_str()) {
+            Ok(url) => *location = format!("{URL_PREFIX}{DISK_DIR}{}", url.prefix()),
+            Err(e) => tracing::warn!(path = %location, "a Parquet file's path cannot be read beside the store's: {e}"),
+        }
+    }
+}
+
+/// The file on this node's disk that `readable` names, if it names one.
+pub fn disk_path(readable: &str) -> Option<std::path::PathBuf> {
+    match readable.strip_prefix(URL_PREFIX) {
+        Some(key) => {
+            let file = Path::parse(key.strip_prefix(DISK_DIR)?).ok()?;
+            LocalFileSystem::new().path_to_filesystem(&file).ok()
+        }
+        None if readable.contains("://") => None,
+        None => Some(std::path::PathBuf::from(readable)),
+    }
+}
+
+/// The file on disk that `location` names, as the local store knows it.
+fn disk_file(location: &Path) -> Option<Path> {
+    Path::parse(location.as_ref().strip_prefix(DISK_DIR)?).ok()
 }
 
 /// What the metadata store says of a Parquet object: its size and when it
@@ -204,7 +255,11 @@ pub fn readable(indexer: Option<&WalIndexer>, registered: &str) -> Option<String
     Some(local.unwrap_or_else(|| format!("{URL_PREFIX}{registered}")))
 }
 
-struct BucketReader(Arc<dyn ObjectStoreTrait>);
+struct BucketReader {
+    store: Arc<dyn ObjectStoreTrait>,
+    /// Files on this node's disk ([`through_one_store`]).
+    disk: LocalFileSystem,
+}
 
 impl std::fmt::Debug for BucketReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -240,9 +295,13 @@ fn meta(location: Path, m: &ObjectMetadata) -> ObjectMeta {
 }
 
 impl BucketReader {
+    fn new(store: Arc<dyn ObjectStoreTrait>) -> Self {
+        Self { store, disk: LocalFileSystem::new() }
+    }
+
     /// One ranged GET.
     async fn fetch(&self, key: &str, range: Range<u64>) -> df_store::Result<Bytes> {
-        let data = self.0.get_range(key, range.start, range.end - range.start).await.map_err(error)?;
+        let data = self.store.get_range(key, range.start, range.end - range.start).await.map_err(error)?;
         MetricsRecorder::record_sql_remote_read(data.len() as u64);
         Ok(data)
     }
@@ -264,6 +323,12 @@ impl BucketReader {
 #[async_trait::async_trait]
 impl ObjectStore for BucketReader {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> df_store::Result<GetResult> {
+        if let Some(file) = disk_file(location) {
+            let mut result = self.disk.get_opts(&file, options).await?;
+            // The engine keeps a file by the name it listed it under.
+            result.meta.location = location.clone();
+            return Ok(result);
+        }
         let key = location.as_ref();
         let meta = match known(key) {
             Some(object) => ObjectMeta {
@@ -276,7 +341,7 @@ impl ObjectStore for BucketReader {
             None => {
                 tracing::debug!(key, "size of an object no listing named: asking the store");
                 MetricsRecorder::record_sql_remote_head();
-                meta(location.clone(), &self.0.head(key).await.map_err(error)?)
+                meta(location.clone(), &self.store.head(key).await.map_err(error)?)
             }
         };
         options.check_preconditions(&meta)?;
@@ -302,6 +367,9 @@ impl ObjectStore for BucketReader {
 
     /// The ranges not in the read cache, one GET per run of near ones.
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> df_store::Result<Vec<Bytes>> {
+        if let Some(file) = disk_file(location) {
+            return self.disk.get_ranges(&file, ranges).await;
+        }
         let key = location.as_ref();
         let cache = ReadCache::shared();
         let keys: Vec<RangeKey> = ranges.iter().map(|r| ReadCache::key(key, r)).collect();
@@ -323,7 +391,7 @@ impl ObjectStore for BucketReader {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, df_store::Result<ObjectMeta>> {
-        let store = Arc::clone(&self.0);
+        let store = Arc::clone(&self.store);
         let prefix = prefix.map(|p| format!("{p}/")).unwrap_or_default();
         futures::stream::once(async move {
             let objects = store.list(&prefix).await.map_err(error)?;
@@ -389,6 +457,64 @@ mod tests {
         // Another topic's listing leaves this one's alone.
         note_topic_at("t-known-2", [], t0 + Duration::from_secs(3) + 3 * FORGET_AFTER);
         assert!(known("t-known/b.parquet").is_some());
+    }
+
+    /// A table with a file in the store names its files on disk through the
+    /// reader too, which reads them from disk under the name they were listed
+    /// by; a table with none in the store is left alone.
+    #[tokio::test]
+    async fn files_on_disk_are_read_through_the_reader_beside_the_stores() {
+        use chronik_columnar::datafusion::object_store::ObjectStoreExt;
+        use chronik_storage::object_store::{ObjectStoreConfig, ObjectStoreFactory, StorageBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("columnar/t/partition=0/a file.parquet");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"0123456789").unwrap();
+        let on_disk = file.to_string_lossy().to_string();
+
+        let mut local_only = vec![on_disk.clone(), on_disk.clone()];
+        through_one_store(local_only.iter_mut());
+        assert_eq!(local_only, vec![on_disk.clone(), on_disk.clone()]);
+
+        let in_bucket = format!("{URL_PREFIX}columnar/t/partition=0/b.parquet");
+        let mut mixed = vec![on_disk.clone(), in_bucket.clone()];
+        through_one_store(mixed.iter_mut());
+        assert_eq!(mixed[1], in_bucket);
+        assert!(mixed[0].starts_with(URL_PREFIX) && !in_store(&mixed[0]) && in_store(&mixed[1]));
+        assert_eq!(disk_path(&mixed[0]).as_deref(), Some(file.as_path()));
+        assert_eq!(disk_path(&on_disk).as_deref(), Some(file.as_path()));
+        assert_eq!(disk_path(&in_bucket), None);
+
+        let store = ObjectStoreFactory::create(ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().join("store").to_string_lossy().to_string() },
+            bucket: "test".to_string(),
+            prefix: None,
+            connection: Default::default(),
+            performance: Default::default(),
+            retry: Default::default(),
+            auth: Default::default(),
+            default_metadata: None,
+            encryption: None,
+        })
+        .await
+        .unwrap();
+        let store: Arc<dyn ObjectStoreTrait> = Arc::from(store);
+        store.put("columnar/t/partition=0/b.parquet", Bytes::from_static(b"abcdefgh")).await.unwrap();
+        let reader = BucketReader::new(store);
+
+        // Named as the engine names them: by the URL's path.
+        let location = |readable: &str| ListingTableUrl::parse(readable).unwrap().prefix().clone();
+        let disk = location(&mixed[0]);
+        let head = reader.head(&disk).await.unwrap();
+        assert_eq!((head.size, &head.location), (10, &disk));
+        assert_eq!(reader.get_range(&disk, 2..5).await.unwrap().as_ref(), b"234");
+        assert_eq!(reader.get_ranges(&disk, &[0..1, 8..10]).await.unwrap(), vec![Bytes::from_static(b"0"), Bytes::from_static(b"89")]);
+        let bucket = location(&mixed[1]);
+        assert_eq!(reader.head(&bucket).await.unwrap().size, 8);
+        assert_eq!(reader.get_range(&bucket, 1..3).await.unwrap().as_ref(), b"bc");
+        // A file that is gone is "not found", as in the store.
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(reader.head(&disk).await, Err(df_store::Error::NotFound { .. })));
     }
 
     #[test]

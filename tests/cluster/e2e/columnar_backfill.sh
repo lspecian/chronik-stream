@@ -85,13 +85,13 @@ PID=
 start() {
   env CHRONIK_DATA_DIR=$SCRATCH/data CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_METRICS_PORT=$METRICS \
   CHRONIK_COLUMNAR_MERGE_DELAY_SECS=3 CHRONIK_COLUMNAR_MERGE_INTERVAL_SECS=3 CHRONIK_COLUMNAR_MERGE_GRACE_SECS=3 \
-  CHRONIK_SQL_RESULT_CACHE_BYTES=0 RUST_LOG=info "${STORE[@]}" "$BIN" start >> "$SCRATCH/server.log" 2>&1 &
+  CHRONIK_SQL_RESULT_CACHE_BYTES=0 RUST_LOG=${RUST_LOG:-info} "${STORE[@]}" "$BIN" start >> "$SCRATCH/server.log" 2>&1 &
   PID=$!
   for _ in $(seq 60); do curl -sf -m 2 localhost:6092/health >/dev/null && return 0; sleep 1; done
   return 1
 }
 stop() { kill $PID 2>/dev/null; wait $PID 2>/dev/null; PID=; }
-trap '[ -n "$PID" ] && kill $PID 2>/dev/null; wait 2>/dev/null; rm -rf "$SCRATCH"; [ "$WHERE" = bucket ] && docker rm -f $SW >/dev/null 2>&1' EXIT
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; wait 2>/dev/null; [ -n "${KEEP_LOG:-}" ] && cp "$SCRATCH/server.log" "$KEEP_LOG"; rm -rf "$SCRATCH"; [ "$WHERE" = bucket ] && docker rm -f $SW >/dev/null 2>&1' EXIT
 wave() { # from n
   awk -v from="$1" -v n="$2" 'BEGIN { split("info warn error debug", lv, " "); for (o = from; o < from + n; o++)
     printf "k%d\t{\"n\":%d,\"level\":\"%s\",\"attributes\":{\"x\":\"v%d\",\"d\":%d}}\n", o, o, lv[o % 4 + 1], o % 50, o % 1000 }' \

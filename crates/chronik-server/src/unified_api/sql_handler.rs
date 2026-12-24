@@ -594,6 +594,7 @@ async fn resolve_parquet_paths(
         }
     }
 
+    super::parquet_bucket::through_one_store(paths.iter_mut().map(|p| &mut p.readable));
     paths
 }
 
