@@ -536,7 +536,7 @@ struct TailCache {
 impl Drop for TailCache {
     /// A deleted partition's cache returns what it held to the budget.
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.shrink(self.bytes);
     }
 }
 
@@ -591,6 +591,16 @@ impl TailBudget {
     fn over(&self) -> bool {
         self.used.load(Ordering::Relaxed) > self.total
     }
+
+    fn grow(&self, bytes: usize) {
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        chronik_monitoring::heap::adjust(chronik_monitoring::heap::Part::WalTail, bytes as isize);
+    }
+
+    fn shrink(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        chronik_monitoring::heap::adjust(chronik_monitoring::heap::Part::WalTail, -(bytes as isize));
+    }
 }
 
 impl TailCache {
@@ -627,7 +637,7 @@ impl TailCache {
             };
             let size = evicted.heap_size();
             self.bytes = self.bytes.saturating_sub(size);
-            self.budget.used.fetch_sub(size, Ordering::Relaxed);
+            self.budget.shrink(size);
             // Dropping the front can only raise where the gap-free run starts.
             if let Some(front) = self.records.front() {
                 let front_base = front.get_base_offset();
@@ -685,7 +695,7 @@ impl TailCache {
             }
             self.records.push_back(Arc::new(record));
             self.bytes += size;
-            self.budget.used.fetch_add(size, Ordering::Relaxed);
+            self.budget.grow(size);
         } else {
             // Out of order, and legitimately so: offsets are assigned before
             // the WAL append, so two produces to one partition can reach this
@@ -708,7 +718,7 @@ impl TailCache {
             }
             self.records.insert(pos, Arc::new(record));
             self.bytes += size;
-            self.budget.used.fetch_add(size, Ordering::Relaxed);
+            self.budget.grow(size);
             self.recompute_contiguous_from();
         }
 
@@ -720,7 +730,7 @@ impl TailCache {
     /// next append re-anchors the cache wherever the log now ends.
     fn clear(&mut self) {
         self.records.clear();
-        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.shrink(self.bytes);
         self.bytes = 0;
         self.contiguous_from = None;
     }

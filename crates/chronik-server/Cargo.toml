@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
+# `mi_process_info` (bytes mimalloc holds from the system, for chronik_memory_bytes)
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 # Core Chronik dependencies
 chronik-common = { path = "../chronik-common" }
 chronik-protocol = { path = "../chronik-protocol" }

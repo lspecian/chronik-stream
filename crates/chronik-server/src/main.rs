@@ -17,8 +17,20 @@ use chronik_monitoring::init_monitoring;
 // mimalloc instead of the system allocator: search requests allocate many
 // short-lived buffers (column reads, aggregation buckets, JSON), and glibc
 // malloc/free took 7-15% of the CPU of a query load.
+// Wrapped to count the bytes allocated and not freed (`chronik_memory_bytes`).
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: chronik_monitoring::heap::Counting<mimalloc::MiMalloc> =
+    chronik_monitoring::heap::Counting(mimalloc::MiMalloc);
+
+/// Bytes mimalloc holds from the system (committed), in use or kept for reuse.
+#[allow(unsafe_code)]
+fn mimalloc_committed() -> u64 {
+    let mut v = [0usize; 8];
+    let [a, b, c, d, e, f, g, h] = &mut v;
+    // SAFETY: every argument is a valid pointer to a usize mimalloc writes.
+    unsafe { libmimalloc_sys::mi_process_info(a, b, c, d, e, f, g, h) };
+    v[5] as u64
+}
 
 mod integrated_server;
 mod error_handler;
@@ -1143,6 +1155,7 @@ fn hot_buffer_max_bytes() -> usize {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    chronik_monitoring::heap::set_allocator_held(mimalloc_committed);
 
     // Initialize logging
     std::env::set_var("RUST_LOG", log_filter_with_quiet_dependencies(&cli.log_level));

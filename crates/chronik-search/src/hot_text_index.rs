@@ -426,6 +426,8 @@ struct HotPartitionIndex {
     /// The index's directory, read raw (file footers included) by archive
     /// hand-offs ([`HotTextIndex::snapshot`]).
     raw: RamDirectory,
+    /// The directory's size, as reported to `chronik_memory_bytes`.
+    memory: chronik_monitoring::heap::Reported,
     doc_count: usize,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
@@ -490,6 +492,7 @@ impl HotPartitionIndex {
             last_add_produce_ts_ms: None,
             fields,
             raw,
+            memory: chronik_monitoring::heap::Reported::new(chronik_monitoring::heap::Part::HotText),
             doc_count: 0,
             min_offset: None,
             max_offset: None,
@@ -619,6 +622,9 @@ impl HotPartitionIndex {
     /// Returns whether there was pending work: a clean partition is a no-op, so
     /// the commit timer does not churn thousands of idle writers every tick.
     fn make_visible(&mut self) -> Result<bool> {
+        // Every tick, clean or not: merges and trims change the size between
+        // commits.
+        self.memory.set(self.raw.total_mem_usage());
         if !self.dirty {
             return Ok(false);
         }
