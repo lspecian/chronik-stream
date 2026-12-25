@@ -57,30 +57,93 @@ fn internal(what: &str, e: impl std::fmt::Display) -> chronik_common::Error {
     chronik_common::Error::Internal(format!("{what}: {e}"))
 }
 
+/// Length of a v2 record batch's header, up to its records.
+const V2_BATCH_HEADER_BYTES: usize = 61;
+
+/// Whether `wire` is a v2 record batch with `batch`'s offsets, leader epoch
+/// and number of records: `batch` is still what decoding `wire` gives.
+fn wire_holds(batch: &crate::canonical_record::CanonicalRecord, wire: &[u8]) -> bool {
+    if wire.len() < V2_BATCH_HEADER_BYTES || wire[16] != 2 {
+        return false;
+    }
+    let i32_at = |at: usize| i32::from_be_bytes([wire[at], wire[at + 1], wire[at + 2], wire[at + 3]]);
+    let base_offset = i64::from_be_bytes(wire[..8].try_into().expect("8 bytes"));
+    let Some(last) = batch.records.last() else {
+        return false;
+    };
+    base_offset == batch.base_offset
+        && i64::from(i32_at(8)) + 12 == wire.len() as i64
+        && i32_at(12) == batch.partition_leader_epoch
+        && base_offset + i64::from(i32_at(23)) == last.offset
+        && i64::from(i32_at(57)) == batch.records.len() as i64
+}
+
+/// What a raw segment stores of `batch`. A batch decoded from a v2 wire batch
+/// holds its records three times: decoded, as the records section of the wire
+/// batch, and inside the whole wire batch a fetch returns. Records a producer
+/// compressed do not compress again, so they cost the segment their size a
+/// second time (#269). Only the wire batch is stored; [`whole`] decodes it
+/// again on read. A batch that is no longer what its wire bytes say (records
+/// trimmed off it), a v0/v1 message set and a batch built in memory are
+/// stored as they are.
+fn stored(batch: &crate::canonical_record::CanonicalRecord) -> std::borrow::Cow<'_, crate::canonical_record::CanonicalRecord> {
+    use crate::canonical_record::CanonicalRecord;
+    match batch.original_v2_wire_format.as_deref() {
+        Some(wire) if wire_holds(batch, wire) => std::borrow::Cow::Owned(CanonicalRecord {
+            base_offset: batch.base_offset,
+            partition_leader_epoch: batch.partition_leader_epoch,
+            producer_id: batch.producer_id,
+            producer_epoch: batch.producer_epoch,
+            base_sequence: batch.base_sequence,
+            is_transactional: batch.is_transactional,
+            is_control: batch.is_control,
+            compression: batch.compression,
+            timestamp_type: batch.timestamp_type,
+            base_timestamp: batch.base_timestamp,
+            max_timestamp: batch.max_timestamp,
+            records: Vec::new(),
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: Some(wire.to_vec()),
+        }),
+        _ => std::borrow::Cow::Borrowed(batch),
+    }
+}
+
+/// A batch as it was before [`stored`]: one that holds nothing but its v2
+/// wire batch is decoded from it.
+fn whole(batch: crate::canonical_record::CanonicalRecord) -> chronik_common::Result<crate::canonical_record::CanonicalRecord> {
+    match &batch.original_v2_wire_format {
+        Some(wire) if batch.records.is_empty() && batch.compressed_records_wire_bytes.is_none() => {
+            crate::canonical_record::CanonicalRecord::from_kafka_batch(wire)
+                .map_err(|e| internal("decode a raw segment's wire batch", e))
+        }
+        _ => Ok(batch),
+    }
+}
+
 /// A raw segment's bytes: the WAL's batches (bincode `Vec<CanonicalRecord>`,
-/// original wire bytes included) in compressed chunks of about
+/// each as [`stored`]) in compressed chunks of about
 /// [`RAW_SEGMENT_CHUNK_BYTES`] behind [`RAW_SEGMENT_CHUNKED_MAGIC`].
 pub fn encode_raw_segment(records: &[crate::canonical_record::CanonicalRecord]) -> chronik_common::Result<Vec<u8>> {
     let mut index = Vec::new();
     let mut body = Vec::new();
-    let mut start = 0;
-    let mut pending = 0u64;
-    for i in 0..records.len() {
-        pending += bincode::serialized_size(&records[i]).map_err(|e| internal("size raw segment batch", e))?;
+    let mut chunk = Vec::new();
+    let (mut pending, mut base_offset, mut last_offset) = (0u64, i64::MAX, i64::MIN);
+    for (i, batch) in records.iter().enumerate() {
+        let kept = stored(batch);
+        pending += bincode::serialized_size(kept.as_ref()).map_err(|e| internal("size raw segment batch", e))?;
+        base_offset = base_offset.min(batch.base_offset);
+        last_offset = last_offset.max(batch.last_offset());
+        chunk.push(kept);
         if pending >= RAW_SEGMENT_CHUNK_BYTES || i + 1 == records.len() {
-            let chunk = &records[start..=i];
-            let plain = bincode::serialize(chunk).map_err(|e| internal("serialize raw segment chunk", e))?;
+            let plain = bincode::serialize(&chunk).map_err(|e| internal("serialize raw segment chunk", e))?;
             let compressed = zstd::stream::encode_all(plain.as_slice(), RAW_SEGMENT_ZSTD_LEVEL)
                 .map_err(|e| internal("compress raw segment chunk", e))?;
-            index.push(RawChunk {
-                base_offset: chunk.iter().map(|c| c.base_offset).min().unwrap_or(0),
-                last_offset: chunk.iter().map(|c| c.last_offset()).max().unwrap_or(0),
-                offset: body.len() as u64,
-                len: compressed.len() as u64,
-            });
+            index.push(RawChunk { base_offset, last_offset, offset: body.len() as u64, len: compressed.len() as u64 });
             body.extend_from_slice(&compressed);
-            start = i + 1;
-            pending = 0;
+            chunk.clear();
+            (pending, base_offset, last_offset) = (0, i64::MAX, i64::MIN);
         }
     }
     let index = bincode::serialize(&index).map_err(|e| internal("serialize raw segment index", e))?;
@@ -119,7 +182,9 @@ fn parse_chunked_head(head: &[u8]) -> chronik_common::Result<Option<ChunkedHead>
 
 fn decode_chunk(compressed: &[u8]) -> chronik_common::Result<Vec<crate::canonical_record::CanonicalRecord>> {
     let plain = zstd::stream::decode_all(compressed).map_err(|e| internal("decompress raw segment chunk", e))?;
-    bincode::deserialize(&plain).map_err(|e| internal("deserialize raw segment chunk", e))
+    let batches: Vec<crate::canonical_record::CanonicalRecord> =
+        bincode::deserialize(&plain).map_err(|e| internal("deserialize raw segment chunk", e))?;
+    batches.into_iter().map(whole).collect()
 }
 
 /// Every batch of a raw segment.
@@ -720,6 +785,98 @@ mod tests {
             encryption: None,
         };
         Arc::from(ObjectStoreFactory::create(config).await.unwrap())
+    }
+
+    /// `n` records of JSON as a producer sends them: one v2 wire batch,
+    /// decoded as the WAL's batches are.
+    fn produced(base: i64, n: i64, compression: CompressionType) -> CanonicalRecord {
+        let entries = (base..base + n)
+            .map(|o| CanonicalRecordEntry {
+                offset: o,
+                timestamp: 1_700_000_000_000 + o,
+                key: (o % 3 != 0).then(|| format!("key-{o}").into_bytes()),
+                value: (o % 7 != 0).then(|| {
+                    format!(r#"{{"n":{o},"level":"info","body":"request {o} answered in {} ms","trace":"{:032x}"}}"#, o % 900, o * 7919)
+                        .into_bytes()
+                }),
+                headers: vec![crate::canonical_record::RecordHeader { key: "h".into(), value: Some(vec![o as u8]) }],
+                attributes: 0,
+            })
+            .collect();
+        let mut built = CanonicalRecord::from_entries(entries, compression, TimestampType::CreateTime).unwrap();
+        built.partition_leader_epoch = 4;
+        let wire = built.to_kafka_batch().unwrap();
+        CanonicalRecord::from_kafka_batch(&wire).unwrap()
+    }
+
+    fn same(a: &[CanonicalRecord], b: &[CanonicalRecord]) -> bool {
+        bincode::serialize(a).unwrap() == bincode::serialize(b).unwrap()
+    }
+
+    /// Every batch reads back from a raw segment as it went in, whatever the
+    /// producer compressed it with: the records, the wire bytes a fetch
+    /// returns, the transaction fields.
+    #[test]
+    fn a_batch_reads_back_from_a_raw_segment_as_it_went_in() {
+        let codecs = [CompressionType::None, CompressionType::Gzip, CompressionType::Snappy, CompressionType::Lz4, CompressionType::Zstd];
+        let mut written: Vec<CanonicalRecord> =
+            codecs.iter().enumerate().map(|(i, c)| produced(i as i64 * 500, 500, *c)).collect();
+        // A transactional batch and its commit marker.
+        let mut entries = produced(2500, 20, CompressionType::Zstd);
+        entries.is_transactional = true;
+        entries.producer_id = 77;
+        entries.producer_epoch = 3;
+        entries.base_sequence = 40;
+        entries.original_v2_wire_format = None;
+        entries.compressed_records_wire_bytes = None;
+        written.push(CanonicalRecord::from_kafka_batch(&entries.to_kafka_batch().unwrap()).unwrap());
+        let mut marker = produced(2520, 1, CompressionType::None);
+        marker.is_transactional = true;
+        marker.is_control = true;
+        marker.producer_id = 77;
+        marker.producer_epoch = 3;
+        marker.original_v2_wire_format = None;
+        marker.compressed_records_wire_bytes = None;
+        written.push(CanonicalRecord::from_kafka_batch(&marker.to_kafka_batch().unwrap()).unwrap());
+        assert!(written[5].is_transactional && written[6].is_control && written[5].producer_id == 77);
+        // Batches that are not stored by their wire bytes alone: one built in
+        // memory, and one trimmed after it was decoded.
+        written.extend(batches(1).into_iter().map(|mut b| {
+            b.base_offset += 3000;
+            b.records.iter_mut().for_each(|r| r.offset += 3000);
+            b
+        }));
+        let mut trimmed = produced(4000, 50, CompressionType::Zstd);
+        trimmed.records.retain(|r| r.offset >= 4020);
+        written.push(trimmed);
+
+        let read = decode_raw_segment(&encode_raw_segment(&written).unwrap()).unwrap();
+        assert_eq!(read.len(), written.len());
+        for (r, w) in read.iter().zip(&written) {
+            assert!(same(std::slice::from_ref(r), std::slice::from_ref(w)), "batch at {} changed", w.base_offset);
+        }
+        assert_eq!(read[8].records.len(), 30, "a trimmed batch stays trimmed");
+        assert_eq!(read[4].to_kafka_batch().unwrap(), written[4].to_kafka_batch().unwrap());
+    }
+
+    /// Records a producer compressed are stored once (#269): the segment is
+    /// about the size of the wire batches, not twice that.
+    #[test]
+    fn a_compressed_batch_is_stored_once() {
+        for codec in [CompressionType::Zstd, CompressionType::Gzip, CompressionType::Snappy, CompressionType::Lz4] {
+            let written: Vec<CanonicalRecord> = (0..40).map(|b| produced(b * 500, 500, codec)).collect();
+            let wire: usize = written.iter().map(|b| b.original_v2_wire_format.as_ref().unwrap().len()).sum();
+            let segment = encode_raw_segment(&written).unwrap().len();
+            assert!(segment < wire + wire / 5, "{codec:?}: {segment} bytes for {wire} bytes of batches");
+            assert!(same(&decode_raw_segment(&encode_raw_segment(&written).unwrap()).unwrap(), &written));
+        }
+        // The chunk index still says which offsets each chunk holds.
+        let written: Vec<CanonicalRecord> = (0..40).map(|b| produced(b * 500, 500, CompressionType::None)).collect();
+        let segment = encode_raw_segment(&written).unwrap();
+        let (index, _) = parse_chunked_head(&segment).unwrap().unwrap().unwrap();
+        assert!(index.len() > 1, "several chunks");
+        assert_eq!((index[0].base_offset, index.last().unwrap().last_offset), (0, 19_999));
+        assert!(index.windows(2).all(|w| w[0].last_offset + 1 == w[1].base_offset));
     }
 
     /// A fetch reads the WalIndexer's segment as its batches in offset order,
