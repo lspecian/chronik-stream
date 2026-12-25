@@ -58,6 +58,7 @@ fn replicate_to_followers(payload: &MetadataEventPayload) -> bool {
         payload,
         MetadataEventPayload::SegmentCreated { .. }
             | MetadataEventPayload::SegmentDeleted { .. }
+            | MetadataEventPayload::SegmentsDeleted { .. }
             | MetadataEventPayload::ParquetSegmentCreated { .. }
             | MetadataEventPayload::ParquetSegmentDeleted { .. }
             | MetadataEventPayload::ParquetSegmentsReplaced { .. }
@@ -477,6 +478,18 @@ impl MetadataState {
                 Ok(())
             }
 
+            MetadataEventPayload::SegmentsDeleted { topic, partition, segment_ids } => {
+                let mut segments = self.segments.write().await;
+                for id in segment_ids {
+                    let key = (topic.clone(), id.clone());
+                    // Records are keyed by topic and id; only this partition's go.
+                    if segments.get(&key).is_some_and(|s| s.partition == *partition) {
+                        segments.remove(&key);
+                    }
+                }
+                Ok(())
+            }
+
             MetadataEventPayload::ParquetSegmentCreated { metadata } => {
                 let mut parquet_segments = self.parquet_segments.write().await;
                 let key = (metadata.topic.clone(), metadata.partition, metadata.segment_id.clone());
@@ -860,12 +873,15 @@ impl MetadataStore for WalMetadataStore {
             .collect())
     }
 
-    async fn delete_segment(&self, topic: &str, segment_id: &str) -> Result<()> {
+    async fn delete_segments(&self, topic: &str, partition: u32, segment_ids: Vec<String>) -> Result<()> {
+        if segment_ids.is_empty() {
+            return Ok(());
+        }
         let event = MetadataEvent::new_with_node(
-            MetadataEventPayload::SegmentDeleted {
+            MetadataEventPayload::SegmentsDeleted {
                 topic: topic.to_string(),
-                partition: 0, // Will be looked up from segment metadata
-                segment_id: segment_id.to_string(),
+                partition,
+                segment_ids,
             },
             self.node_id,
         );
@@ -1542,6 +1558,11 @@ mod replication_filter_tests {
             partition: 0,
             segment_id: "s0".to_string(),
         }));
+        assert!(!replicate_to_followers(&MetadataEventPayload::SegmentsDeleted {
+            topic: "t".to_string(),
+            partition: 0,
+            segment_ids: vec!["s0".to_string()],
+        }));
         assert!(!replicate_to_followers(&MetadataEventPayload::ParquetSegmentDeleted {
             topic: "t".to_string(),
             partition: 0,
@@ -1680,6 +1701,62 @@ mod catalog_healing_tests {
         let recovered = WalMetadataStore::new(1, noop);
         recovered.replay_events(appended.lock().unwrap().clone()).await.unwrap();
         assert_eq!(ids(recovered.list_parquet_segments("t", Some(0)).await.unwrap()), ["ab", "d"]);
+    }
+
+    /// Raw segment records go with their files: one event drops the named
+    /// records of one partition, leaves the other partition's record of the
+    /// same id alone, costs no write for nothing to drop, and a restart
+    /// replays to the same state. Up to v2.23.10 nothing ever removed one.
+    #[tokio::test]
+    async fn raw_segment_records_are_dropped_per_partition_and_stay_dropped() {
+        let appended: Arc<Mutex<Vec<MetadataEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&appended);
+        let wal_append: WalAppendFn = Arc::new(move |bytes: Vec<u8>| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                if let Ok(event) = MetadataEvent::from_bytes(&bytes) {
+                    sink.lock().unwrap().push(event);
+                }
+                Ok(0i64)
+            })
+        });
+        let raw = |partition: u32, lo: i64, hi: i64| SegmentMetadata {
+            segment_id: format!("p{}-{}-{}", partition, lo, hi),
+            topic: "t".into(),
+            partition,
+            start_offset: lo,
+            end_offset: hi,
+            size: 100,
+            record_count: hi - lo + 1,
+            path: format!("segments/t/{}/{}-{}.segment", partition, lo, hi),
+            created_at: chrono::Utc::now(),
+        };
+        let store = WalMetadataStore::new(1, wal_append);
+        for (lo, hi) in [(0, 9), (10, 19), (20, 29)] {
+            store.persist_segment_metadata(raw(0, lo, hi)).await.unwrap();
+        }
+        store.persist_segment_metadata(raw(1, 0, 9)).await.unwrap();
+        let ids = |s: Vec<SegmentMetadata>| {
+            let mut v: Vec<String> = s.into_iter().map(|s| s.segment_id).collect();
+            v.sort();
+            v
+        };
+
+        store
+            .delete_segments("t", 0, vec!["p0-0-9".into(), "p0-10-19".into(), "p1-0-9".into(), "p0-90-99".into()])
+            .await
+            .unwrap();
+        assert_eq!(ids(store.list_segments("t", Some(0)).await.unwrap()), ["p0-20-29"]);
+        assert_eq!(ids(store.list_segments("t", Some(1)).await.unwrap()), ["p1-0-9"], "another partition's record stays");
+
+        let written = appended.lock().unwrap().len();
+        store.delete_segments("t", 0, Vec::new()).await.unwrap();
+        assert_eq!(appended.lock().unwrap().len(), written, "nothing to drop writes nothing");
+
+        let noop: WalAppendFn = Arc::new(|_b| Box::pin(async { Ok(0i64) }));
+        let recovered = WalMetadataStore::new(1, noop);
+        recovered.replay_events(appended.lock().unwrap().clone()).await.unwrap();
+        assert_eq!(ids(recovered.list_segments("t", None).await.unwrap()), ["p0-20-29", "p1-0-9"]);
     }
 
     /// The watermark sync passed a log start that a DeleteRecords had just

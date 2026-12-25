@@ -678,7 +678,18 @@ impl WalIndexer {
             buffer.forget_partition(topic, partition);
         }
         if let Some(index) = self.hot_vector_index.read().await.as_ref() {
-            let _ = index.evict_up_to(topic, partition, i64::MAX).await;
+            index.truncate(topic, partition, 0).await;
+        }
+    }
+
+    /// Forget a deleted topic's vectors in the hot vector index. Left there
+    /// they were found by searches of a topic recreated under the name, kept
+    /// its records at those offsets out (an offset held is skipped), and were
+    /// taken over into its index by the indexer, which asks the hot index for
+    /// an offset's vector before it embeds.
+    pub async fn forget_hot_topic(&self, topic: &str) {
+        if let Some(index) = self.hot_vector_index.read().await.as_ref() {
+            index.forget_topic(topic);
         }
     }
 
@@ -1300,10 +1311,7 @@ impl WalIndexer {
                     // Parquet write failed must be retried on the next run.
                     if stats.errors == errors_before {
                         if let Some(size) = segment_sizes.get(segment_id) {
-                            indexed_segments
-                                .write()
-                                .await
-                                .insert(segment_id.clone(), IndexedSegment { size: *size, awaiting_replicas });
+                            Self::remember_indexed(wal_manager, indexed_segments, segment_id, *size, awaiting_replicas).await;
                         }
                         // A clean pass clears the backoff. The next failure
                         // starts from one attempt again, so a segment that
@@ -1821,10 +1829,48 @@ impl WalIndexer {
                     }
                 }
             }
-            if let Some(done) = indexed_segments.write().await.get_mut(&segment_id) {
-                done.awaiting_replicas.clear();
-            }
+            // Its file is gone (or changed): see `remember_indexed`.
+            indexed_segments.write().await.remove(&segment_id);
         }
+    }
+
+    /// Remember a segment indexed without errors, so that later runs leave it
+    /// alone, for as long as its sealed file stays in the WAL (it waits for
+    /// followers, or deletion is off). One whose file this run deleted is
+    /// not remembered: it cannot be picked again, and its id comes back. A
+    /// topic deleted and created again numbers its segments from 0, and up to
+    /// v2.23.10 the entry of the old topic's segment made the indexer skip the
+    /// new topic's segment of the same number and size, until a restart: its
+    /// records were never archived (no raw segment, search archive or Parquet)
+    /// and its WAL never reclaimed.
+    async fn remember_indexed(
+        wal_manager: &Arc<WalManager>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
+        segment_id: &str,
+        size: u64,
+        awaiting_replicas: Vec<(TopicPartition, i64)>,
+    ) {
+        let kept = wal_manager.get_sealed_segments().iter().any(|id| id == segment_id);
+        let mut done = indexed_segments.write().await;
+        if kept {
+            done.insert(segment_id.to_string(), IndexedSegment { size, awaiting_replicas });
+        } else {
+            done.remove(segment_id);
+        }
+    }
+
+    /// The WAL of `topic` (one partition of it, or all) was removed from this
+    /// node: a deleted topic, a copy moved to other nodes. Forget which of its
+    /// segments were indexed and which failed; a WAL written there again
+    /// numbers its segments from 0.
+    pub async fn forget_wal_segments(&self, topic: &str, partition: Option<i32>) {
+        let of_it = |segment_id: &String| {
+            let mut parts = segment_id.split(':');
+            parts.next() == Some(topic)
+                && partition.is_none_or(|p| parts.next().and_then(|s| s.parse::<i32>().ok()) == Some(p))
+        };
+        self.indexed_segments.write().await.retain(|id, _| !of_it(id));
+        self.segment_failures.write().await.retain(|id, _| !of_it(id));
     }
 
     /// Attach a follower-progress source for the retention interlock (RP-1.1).
@@ -2012,7 +2058,10 @@ impl WalIndexer {
         };
 
         // Collect vector embedding work for concurrent processing after the main loop
-        let mut vector_work_items: Vec<(TopicPartition, Vec<CanonicalRecord>)> = Vec::new();
+        // With the vector index's cut mark, taken under the archive lock the
+        // records were read under: embedding runs after it is released, and a
+        // truncation since then makes the index leave out what it cut.
+        let mut vector_work_items: Vec<(TopicPartition, Vec<CanonicalRecord>, u64)> = Vec::new();
 
         // RP-1.1: highest offset this segment carries per partition, so the
         // retention interlock below can ask whether followers have it yet.
@@ -2255,7 +2304,8 @@ impl WalIndexer {
             // STEP 2c: Collect vector embedding work for concurrent processing
             // v2.4.0: Defer embedding to run concurrently across partitions
             if let Some(records) = records_for_vector {
-                vector_work_items.push((tp.clone(), records));
+                let cut_mark = vector_index_manager.cut_mark(&tp.topic);
+                vector_work_items.push((tp.clone(), records, cut_mark));
             } else {
                 debug!(
                     topic = %tp.topic,
@@ -2281,7 +2331,7 @@ impl WalIndexer {
 
             if vector_work_items.len() == 1 || max_partition_concurrency <= 1 {
                 // Serial: single partition or concurrency disabled
-                for (tp, records) in vector_work_items {
+                for (tp, records, cut_mark) in vector_work_items {
                     match Self::process_vector_embeddings(
                         config,
                         metadata_store,
@@ -2289,6 +2339,7 @@ impl WalIndexer {
                         &tp,
                         records,
                         hot_vec_for_reuse.clone(),
+                        cut_mark,
                     ).await {
                         Ok(embeddings_generated) => {
                             info!(
@@ -2314,7 +2365,7 @@ impl WalIndexer {
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(max_partition_concurrency));
                 let mut join_set = tokio::task::JoinSet::new();
 
-                for (tp, records) in vector_work_items {
+                for (tp, records, cut_mark) in vector_work_items {
                     let permit = semaphore.clone().acquire_owned().await
                         .map_err(|e| Error::Internal(format!("Semaphore closed: {}", e)))?;
                     let config = config.clone();
@@ -2330,6 +2381,7 @@ impl WalIndexer {
                             &tp,
                             records,
                             hot_vec_for_task,
+                            cut_mark,
                         ).await;
                         drop(permit);
                         (tp, result)
@@ -2839,7 +2891,7 @@ impl WalIndexer {
                         TimestampType::LogAppendTime => 1,
                     },
                     key: entry.key.clone(),
-                    value: entry.value.clone().unwrap_or_default(),
+                    value: entry.value.clone(),
                     headers: entry.headers.iter()
                         .map(|h| (h.key.clone(), h.value.clone()))
                         .collect(),
@@ -2912,7 +2964,7 @@ impl WalIndexer {
             // Every record of the flush: a sample decided a field's type by
             // which records it happened to hold, and the stored type is
             // permanent (#218). Inference reads only each value's top level.
-            let sample_values: Vec<&[u8]> = kafka_records.iter().map(|r| r.value.as_slice()).collect();
+            let sample_values: Vec<&[u8]> = kafka_records.iter().filter_map(|r| r.value.as_deref()).collect();
             if let Some(inferred) = InferredJsonSchema::infer(&sample_values, 64) {
                 topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, &inferred).await;
             }
@@ -3094,9 +3146,10 @@ impl WalIndexer {
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
         hot_vector_index: Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>,
+        cut_mark: u64,
     ) -> Result<usize> {
         Self::process_vector_embeddings_with_model(
-            config, metadata_store, vector_index_manager, tp, canonical_records, None, hot_vector_index,
+            config, metadata_store, vector_index_manager, tp, canonical_records, None, hot_vector_index, cut_mark,
         ).await
         .map(|o| o.embedded)
     }
@@ -3106,6 +3159,11 @@ impl WalIndexer {
     /// When `model_id` is Some, vectors are stored under that model's index
     /// (enabling multi-model A/B testing and re-embedding). When None, the
     /// default model is used.
+    ///
+    /// `cut_mark` is the vector index's mark (`VectorIndexManager::cut_mark`)
+    /// from before the records were read: vectors of offsets the partition
+    /// was cut back to since are left out (counted in `EmbedOutcome::cut`).
+    #[allow(clippy::too_many_arguments)]
     async fn process_vector_embeddings_with_model(
         _config: &WalIndexerConfig,
         metadata_store: &Arc<dyn MetadataStore>,
@@ -3114,6 +3172,7 @@ impl WalIndexer {
         canonical_records: Vec<CanonicalRecord>,
         model_id: Option<&str>,
         hot_vector_index: Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>,
+        cut_mark: u64,
     ) -> Result<EmbedOutcome> {
         if canonical_records.is_empty() {
             return Ok(EmbedOutcome::default());
@@ -3209,10 +3268,12 @@ impl WalIndexer {
             Arc::clone(vector_index_manager),
             vector_config.batch_size,
             vector_config.embedding_concurrency,
-        );
-        if let Some(hot) = hot_vector_index {
-            pipeline = pipeline.with_hot_vector_index(hot);
+        )
+        .since_cut(cut_mark);
+        if let Some(hot) = &hot_vector_index {
+            pipeline = pipeline.with_hot_vector_index(Arc::clone(hot));
         }
+        let last_offset = texts.iter().map(|(offset, _)| *offset).max();
 
         // Process messages through the pipeline (model-aware when specified)
         match pipeline.process_messages_for_model(&tp.topic, tp.partition, texts, model_id).await {
@@ -3236,7 +3297,30 @@ impl WalIndexer {
                         "records not embedded (provider error); the vector catch-up retries them from the log"
                     );
                 }
-                Ok(EmbedOutcome { texts: text_count, embedded: stats.embedded, failed: stats.failed })
+                if stats.cut_away > 0 {
+                    info!(
+                        topic = %tp.topic,
+                        partition = tp.partition,
+                        vectors = stats.cut_away,
+                        "vectors not added: their records were removed while they were embedded"
+                    );
+                }
+                // The index holds these records now (those the provider failed
+                // were not in the hot index either): the hot one lets go of
+                // them. It did so only when a search archive of the partition
+                // committed, so for a topic that is not searchable never, and
+                // each partition kept its newest vectors twice, up to the trim
+                // limit. Not after a cut: these offsets may be other records'.
+                if let (Some(hot), Some(last), None, 0) = (&hot_vector_index, last_offset, model_id, stats.cut_away) {
+                    match hot.evict_up_to(&tp.topic, tp.partition, last).await {
+                        Ok(evicted) if evicted > 0 => {
+                            debug!(topic = %tp.topic, partition = tp.partition, evicted, "hot vectors evicted: the index holds them")
+                        }
+                        Ok(_) => {}
+                        Err(e) => debug!(topic = %tp.topic, partition = tp.partition, "hot vector eviction failed: {}", e),
+                    }
+                }
+                Ok(EmbedOutcome { texts: text_count, embedded: stats.embedded, failed: stats.failed, cut: stats.cut_away })
             }
             Err(e) => {
                 error!(
@@ -3431,12 +3515,15 @@ impl WalIndexer {
     /// Embed `records` of a vector-enabled topic into its default-model index,
     /// skipping offsets the index already holds. Used by the vector catch-up
     /// (chronik-server `vector_catchup`), which re-reads from the log what the
-    /// seal-time pass failed to embed or never saw.
+    /// seal-time pass failed to embed or never saw. `cut_mark` is
+    /// `vector_index_manager().cut_mark(topic)` from before the records were
+    /// read from the log.
     pub async fn embed_records(
         &self,
         topic: &str,
         partition: i32,
         records: Vec<CanonicalRecord>,
+        cut_mark: u64,
     ) -> Result<EmbedOutcome> {
         let tp = TopicPartition::new(topic.to_string(), partition);
         let hot_vec = self.hot_vector_index.read().await.clone();
@@ -3448,6 +3535,7 @@ impl WalIndexer {
             records,
             None,
             hot_vec,
+            cut_mark,
         )
         .await
     }
@@ -3551,6 +3639,7 @@ impl WalIndexer {
             }
 
             // Read raw segment from object store
+            let cut_mark = self.vector_index_manager.cut_mark(topic);
             let data = match self.object_store.get(&segment.path).await {
                 Ok(d) => d,
                 Err(e) => {
@@ -3598,6 +3687,7 @@ impl WalIndexer {
                 canonical_records,
                 model_id,
                 hot_vec,
+                cut_mark,
             ).await {
                 Ok(outcome) => {
                     let embeddings_generated = outcome.embedded;
@@ -3648,6 +3738,9 @@ pub struct EmbedOutcome {
     pub embedded: usize,
     /// Texts not embedded: provider errors, or no provider at all.
     pub failed: usize,
+    /// Vectors made and not added: the partition was cut back to their
+    /// offsets (or the topic deleted) after the records were read.
+    pub cut: usize,
 }
 
 /// Statistics for a vector embedding backfill operation
@@ -4208,6 +4301,24 @@ mod tests {
                         headers: vec![],
                         attributes: 0,
                     },
+                    // A record without a value (a tombstone), and one with
+                    // an empty value.
+                    CanonicalRecordEntry {
+                        offset: 3,
+                        timestamp: now + 200,
+                        key: Some(b"k1".to_vec()),
+                        value: None,
+                        headers: vec![],
+                        attributes: 0,
+                    },
+                    CanonicalRecordEntry {
+                        offset: 4,
+                        timestamp: now + 200,
+                        key: Some(b"k2".to_vec()),
+                        value: Some(Vec::new()),
+                        headers: vec![],
+                        attributes: 0,
+                    },
                 ],
                 compressed_records_wire_bytes: None,
                 original_v1_wire_format: None,
@@ -4225,7 +4336,7 @@ mod tests {
         ).await.unwrap();
 
         assert!(bytes_written > 0);
-        assert_eq!(max_offset, 2);
+        assert_eq!(max_offset, 4);
 
         // Verify JSON schema was persisted to topic config
         let updated_topic = metadata_store.get_topic("json-test-topic").await.unwrap().unwrap();
@@ -4269,7 +4380,23 @@ mod tests {
         // Verify row count from Parquet metadata
         let metadata = reader.read_metadata(&parquet_path).unwrap();
         let total_rows: i64 = metadata.row_groups().iter().map(|rg| rg.num_rows()).sum();
-        assert_eq!(total_rows, 3, "Expected 3 rows in Parquet file");
+        assert_eq!(total_rows, 5, "Expected 5 rows in Parquet file");
+
+        // The tombstone is stored as NULL, the empty value as a value; neither
+        // has a projected column.
+        assert!(schema.field_with_name("_value").unwrap().is_nullable());
+        let nulls = |name: &str| -> u64 {
+            metadata
+                .row_groups()
+                .iter()
+                .flat_map(|rg| rg.columns())
+                .filter(|c| c.column_path().string() == name)
+                .map(|c| c.statistics().and_then(|s| s.null_count_opt()).expect("null counts are written"))
+                .sum()
+        };
+        assert_eq!(nulls("_value"), 1, "only the tombstone");
+        assert_eq!(nulls("user_id"), 2, "the tombstone and the empty value");
+        assert_eq!(nulls("_key"), 0);
     }
 
     /// #41: re-flushing a range already in cold must not write a second,
@@ -4947,6 +5074,56 @@ mod prepare_tests {
         w.run_once().await.unwrap();
         assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "no one needs it any more");
         assert_eq!(archived(&w).await, vec![(0, 99, 100)], "archived once");
+        assert!(w.indexed_segments.read().await.is_empty(), "and it is not remembered once its file is gone");
+    }
+
+    /// A segment is remembered as indexed only while its file stays in the
+    /// WAL. Up to v2.23.10 every segment was, for the life of the process: a
+    /// topic deleted and created again numbers its segments from 0, and its
+    /// segment of the old one's number and size was skipped until a restart.
+    #[tokio::test]
+    async fn a_segment_whose_wal_file_is_gone_is_not_remembered_as_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.run_once().await.unwrap();
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+        assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "archived, its WAL file deleted");
+        assert!(
+            !w.indexed_segments.read().await.contains_key(&segment),
+            "the id {segment} is free for a later segment of that number"
+        );
+
+        // One kept for a follower is remembered, so the next run leaves it alone.
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.set_replication_progress(Arc::new(Follower(std::sync::atomic::AtomicI64::new(50)))).await;
+        w.run_once().await.unwrap();
+        assert!(w.indexed_segments.read().await.contains_key(&segment));
+
+        // Until its topic's (or partition's) WAL is removed from the node.
+        let entry = |w: &WalIndexer, id: &str| {
+            let (indexed, id) = (w.indexed_segments.clone(), id.to_string());
+            async move {
+                indexed.write().await.insert(id, IndexedSegment { size: 1, awaiting_replicas: Vec::new() });
+            }
+        };
+        for id in ["prep:1:0", "prep.eu:0:0", "other:0:0"] {
+            entry(&w, id).await;
+        }
+        let keys = |w: &WalIndexer| {
+            let indexed = w.indexed_segments.clone();
+            async move {
+                let mut keys: Vec<String> = indexed.read().await.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        };
+        w.forget_wal_segments(TOPIC, Some(0)).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0", "prep:1:0"]);
+        w.forget_wal_segments(TOPIC, None).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0"]);
     }
 
     /// Prepared work is what gets published when nothing changed.

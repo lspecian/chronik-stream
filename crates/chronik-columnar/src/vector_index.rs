@@ -40,6 +40,8 @@ use chronik_embeddings::config::{HnswConfig as EmbeddingHnswConfig, Quantization
 use chronik_embeddings::provider::EmbeddingProvider;
 use chronik_monitoring::unified_metrics::MetricsRecorder;
 
+use crate::vector_cuts::CutLog;
+
 /// Configuration for the vector index manager
 #[derive(Debug, Clone)]
 pub struct VectorIndexConfig {
@@ -216,6 +218,15 @@ pub struct VectorEntry {
     pub vector: Vec<f32>,
     /// Original text that was embedded (for debugging/logging)
     pub text_preview: Option<String>,
+}
+
+/// What [`VectorIndexManager::add_vectors_since`] did with a batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Added {
+    /// Vectors the index took (or already held).
+    pub added: usize,
+    /// Vectors left out: their records were removed while they were embedded.
+    pub cut_away: usize,
 }
 
 /// Statistics for a topic-partition index
@@ -656,12 +667,34 @@ impl PartitionIndex {
     /// vectors (exact) until the next rebuild. Returns how many were dropped.
     fn drop_below(&mut self, offset: i64) -> usize {
         let floor = offset.max(0) as u64;
+        self.keep_offsets(|id| id >= floor)
+    }
+
+    /// Drop every vector at or above `offset` (the log was cut back there: a
+    /// follower discarding a divergent tail), so the records written at those
+    /// offsets next are embedded instead of skipped as already held. The
+    /// graph goes as in [`Self::drop_below`]. Returns how many were dropped.
+    fn drop_from(&mut self, offset: i64) -> usize {
+        let end = offset.max(0) as u64;
+        let dropped = self.keep_offsets(|id| id < end);
+        if dropped > 0 {
+            self.last_offset = self
+                .built_vectors
+                .iter()
+                .chain(self.pending_vectors.iter())
+                .map(|(id, _)| *id as i64)
+                .max();
+        }
+        dropped
+    }
+
+    fn keep_offsets(&mut self, keep: impl Fn(u64) -> bool) -> usize {
         let before = self.vector_count();
-        self.built_vectors.retain(|(id, _)| *id >= floor);
-        self.pending_vectors.retain(|(id, _)| *id >= floor);
-        self.quantized_built.retain(|(id, _)| *id >= floor);
-        self.quantized_pending.retain(|(id, _)| *id >= floor);
-        self.known_offsets.retain(|id| *id >= floor);
+        self.built_vectors.retain(|(id, _)| keep(*id));
+        self.pending_vectors.retain(|(id, _)| keep(*id));
+        self.quantized_built.retain(|(id, _)| keep(*id));
+        self.quantized_pending.retain(|(id, _)| keep(*id));
+        self.known_offsets.retain(|id| keep(*id));
         let dropped = before - self.vector_count();
         if dropped > 0 {
             self.euclidean_index = None;
@@ -1067,6 +1100,17 @@ pub struct VectorIndexManager {
     topic_configs: RwLock<HashMap<String, HnswIndexConfig>>,
     /// Whether initial index loading from disk is complete (v2.3.1)
     loading_complete: AtomicBool,
+    /// What truncations and deletions removed, for work in flight across
+    /// them (see `vector_cuts`). Locked only while `indexes` is held for
+    /// writing, or alone to read a mark.
+    cuts: std::sync::Mutex<CutLog>,
+    /// Indexes cut by a truncation whose snapshot still holds what was cut.
+    unsaved_cuts: std::sync::Mutex<std::collections::HashSet<TopicPartitionKey>>,
+    /// Held from copying an index for its snapshot until the file is written,
+    /// and while snapshot files are cut or removed: a snapshot copied before a
+    /// truncation or a deletion is then on disk before either touches the
+    /// files, not after.
+    snapshot_files: tokio::sync::Mutex<()>,
 }
 
 impl VectorIndexManager {
@@ -1077,6 +1121,9 @@ impl VectorIndexManager {
             indexes: RwLock::new(HashMap::new()),
             topic_configs: RwLock::new(HashMap::new()),
             loading_complete: AtomicBool::new(false),
+            cuts: std::sync::Mutex::new(CutLog::default()),
+            unsaved_cuts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            snapshot_files: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1100,17 +1147,51 @@ impl VectorIndexManager {
         configs.contains_key(topic)
     }
 
-    /// Get or create an index for a topic-partition-model
-    async fn get_or_create_index(&self, key: &TopicPartitionKey) -> Result<()> {
-        // Check if already exists
-        {
-            let indexes = self.indexes.read().await;
-            if indexes.contains_key(key) {
-                return Ok(());
-            }
-        }
+    /// Add vectors to the index for a topic-partition
+    pub async fn add_vectors(
+        &self,
+        topic: &str,
+        partition: i32,
+        entries: Vec<VectorEntry>,
+    ) -> Result<usize> {
+        let key = TopicPartitionKey::new(topic, partition);
+        Ok(self.add_to(key, entries, None).await?.added)
+    }
 
-        // Get topic config or use default
+    /// The mark to take before reading records that will be embedded and
+    /// handed to [`Self::add_vectors_since`].
+    pub fn cut_mark(&self, topic: &str) -> u64 {
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).mark(topic)
+    }
+
+    /// The lowest offset `(topic, partition)` was cut back to since `mark`
+    /// (0 for a deleted topic or a dropped partition), if it was: whatever was
+    /// concluded about its offsets from there on before then no longer holds.
+    pub fn cut_since(&self, topic: &str, partition: i32, mark: u64) -> Option<i64> {
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).cut_since(topic, partition, mark)
+    }
+
+    /// Add vectors of records read when the topic's mark was `mark`
+    /// ([`Self::cut_mark`]), to the default model's index or `model_id`'s.
+    /// Those at or above an offset the partition was cut back to since then
+    /// (or of a topic deleted since then) are left out and counted: the
+    /// records they were made from are gone.
+    pub async fn add_vectors_since(
+        &self,
+        topic: &str,
+        partition: i32,
+        model_id: Option<&str>,
+        entries: Vec<VectorEntry>,
+        mark: u64,
+    ) -> Result<Added> {
+        let key = TopicPartitionKey::with_model(topic, partition, model_id.unwrap_or(DEFAULT_MODEL_ID));
+        self.add_to(key, entries, Some(mark)).await
+    }
+
+    async fn add_to(&self, key: TopicPartitionKey, mut entries: Vec<VectorEntry>, since: Option<u64>) -> Result<Added> {
+        if entries.is_empty() {
+            return Ok(Added::default());
+        }
         let config = {
             let configs = self.topic_configs.read().await;
             configs
@@ -1119,45 +1200,41 @@ impl VectorIndexManager {
                 .unwrap_or_else(|| self.config.default_hnsw_config.clone())
         };
 
-        // Create new index
         let mut indexes = self.indexes.write().await;
-        if !indexes.contains_key(key) {
-            // VO-5: Create index with the key's model_id
-            indexes.insert(key.clone(), PartitionIndex::with_model_id(config, key.model_id.clone()));
+        // Under the lock a cut holds while it removes: either it sees these
+        // vectors and removes them, or they see it here.
+        let mut cut_away = 0;
+        if let Some(mark) = since {
+            let cut = self.cuts.lock().unwrap_or_else(|e| e.into_inner()).cut_since(&key.topic, key.partition, mark);
+            if let Some(from) = cut {
+                let before = entries.len();
+                entries.retain(|e| e.offset < from);
+                cut_away = before - entries.len();
+                if cut_away > 0 {
+                    info!(
+                        "{}-{}: {} vector(s) at or above offset {} not added: the records they were made from were removed meanwhile",
+                        key.topic, key.partition, cut_away, from
+                    );
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Ok(Added { added: 0, cut_away });
+        }
+        let index = indexes.entry(key.clone()).or_insert_with(|| {
             debug!(
                 "Created vector index for topic={}, partition={}, model={}",
                 key.topic, key.partition, key.model_id
             );
-        }
-
-        Ok(())
-    }
-
-    /// Add vectors to the index for a topic-partition
-    pub async fn add_vectors(
-        &self,
-        topic: &str,
-        partition: i32,
-        entries: Vec<VectorEntry>,
-    ) -> Result<usize> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-
-        let key = TopicPartitionKey::new(topic, partition);
-        self.get_or_create_index(&key).await?;
-
-        let mut indexes = self.indexes.write().await;
-        let index = indexes
-            .get_mut(&key)
-            .ok_or_else(|| anyhow!("Index not found after creation"))?;
+            PartitionIndex::with_model_id(config, key.model_id.clone())
+        });
 
         let mut added = 0;
         for entry in entries {
             if let Err(e) = index.add_vector(entry.offset, entry.vector) {
                 warn!(
-                    "Failed to add vector for offset {} to {}-{}: {}",
-                    entry.offset, topic, partition, e
+                    "Failed to add vector for offset {} to {}-{} model={}: {}",
+                    entry.offset, key.topic, key.partition, key.model_id, e
                 );
             } else {
                 added += 1;
@@ -1165,10 +1242,11 @@ impl VectorIndexManager {
         }
 
         debug!(
-            "Added {} vectors to index for {}-{} (total: {}, pending: {})",
+            "Added {} vectors to index for {}-{} model={} (total: {}, pending: {})",
             added,
-            topic,
-            partition,
+            key.topic,
+            key.partition,
+            key.model_id,
             index.vector_count(),
             index.pending_vectors.len()
         );
@@ -1179,8 +1257,8 @@ impl VectorIndexManager {
             let pending = index.pending_vectors.len();
             let built = index.built_vectors.len();
             info!(
-                "Auto-rebuilding HNSW for {}-{}: pending={}, built={}, total={}",
-                topic, partition, pending, built, pending + built
+                "Auto-rebuilding HNSW for {}-{} model={}: pending={}, built={}, total={}",
+                key.topic, key.partition, key.model_id, pending, built, pending + built
             );
         }
 
@@ -1191,13 +1269,13 @@ impl VectorIndexManager {
         if rebuild {
             if let Err(e) = self.build_detached(&key).await {
                 warn!(
-                    "Failed to auto-rebuild HNSW for {}-{}: {}",
-                    topic, partition, e
+                    "Failed to auto-rebuild HNSW for {}-{} model={}: {}",
+                    key.topic, key.partition, key.model_id, e
                 );
             }
         }
 
-        Ok(added)
+        Ok(Added { added, cut_away })
     }
 
     /// Build or rebuild one index's HNSW graph without holding the lock
@@ -1320,60 +1398,8 @@ impl VectorIndexManager {
         model_id: &str,
         entries: Vec<VectorEntry>,
     ) -> Result<usize> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-
         let key = TopicPartitionKey::with_model(topic, partition, model_id);
-        self.get_or_create_index(&key).await?;
-
-        let mut indexes = self.indexes.write().await;
-        let index = indexes
-            .get_mut(&key)
-            .ok_or_else(|| anyhow!("Index not found after creation"))?;
-
-        let mut added = 0;
-        for entry in entries {
-            if let Err(e) = index.add_vector(entry.offset, entry.vector) {
-                warn!(
-                    "Failed to add vector for offset {} to {}-{} model={}: {}",
-                    entry.offset, topic, partition, model_id, e
-                );
-            } else {
-                added += 1;
-            }
-        }
-
-        debug!(
-            "Added {} vectors to index for {}-{} model={} (total: {}, pending: {})",
-            added, topic, partition, model_id,
-            index.vector_count(), index.pending_vectors.len()
-        );
-
-        // VO-2: Automatically rebuild HNSW when pending buffer exceeds thresholds
-        let rebuild = index.needs_rebuild();
-        if rebuild {
-            let pending = index.pending_vectors.len();
-            let built = index.built_vectors.len();
-            info!(
-                "Auto-rebuilding HNSW for {}-{} model={}: pending={}, built={}, total={}",
-                topic, partition, model_id, pending, built, pending + built
-            );
-        }
-
-        Self::report_tier_metrics(&indexes);
-        drop(indexes);
-
-        if rebuild {
-            if let Err(e) = self.build_detached(&key).await {
-                warn!(
-                    "Failed to auto-rebuild HNSW for {}-{} model={}: {}",
-                    topic, partition, model_id, e
-                );
-            }
-        }
-
-        Ok(added)
+        Ok(self.add_to(key, entries, None).await?.added)
     }
 
     /// VO-5: List all model IDs that have indexes for a given topic.
@@ -1597,9 +1623,111 @@ impl VectorIndexManager {
             .sum()
     }
 
+    /// The partition's log was cut back to `offset` (a follower discarding a
+    /// divergent tail): drop its vectors at or above it, for every model, in
+    /// memory and in the snapshots, so the records written there next are
+    /// embedded. Returns how many were dropped.
+    ///
+    /// The snapshots are rewritten before this returns, and the caller cuts
+    /// the log only then: a node that stops in between finds the vectors
+    /// already gone, where a snapshot still holding them would be loaded at
+    /// the next start by a node whose log no longer says it was ever cut. On
+    /// an error (a snapshot could not be written) the cut is not complete;
+    /// calling again finishes it.
+    pub async fn truncate(&self, topic: &str, partition: i32, offset: i64) -> Result<usize> {
+        let mut dropped = 0;
+        let held: Vec<TopicPartitionKey> = {
+            let mut indexes = self.indexes.write().await;
+            self.cuts.lock().unwrap_or_else(|e| e.into_inner()).record(topic, Some(partition), offset);
+            let mut unsaved = self.unsaved_cuts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = Vec::new();
+            for (key, index) in indexes.iter_mut().filter(|(k, _)| k.topic == topic && k.partition == partition) {
+                let n = index.drop_from(offset);
+                if n > 0 {
+                    unsaved.insert(key.clone());
+                }
+                dropped += n;
+                held.push(key.clone());
+            }
+            Self::report_tier_metrics(&indexes);
+            held
+        };
+
+        let mut failed = None;
+        for key in &held {
+            if !self.unsaved_cuts.lock().unwrap_or_else(|e| e.into_inner()).contains(key) {
+                continue;
+            }
+            match self.save_partition_index_for_model(&key.topic, key.partition, &key.model_id).await {
+                Ok(()) => {
+                    self.unsaved_cuts.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        // Snapshots the warm-up has not loaded yet (a truncation is most
+        // often the first thing a returning node does): cut on disk. One the
+        // warm-up is reading right now is cut as it is installed.
+        if !self.loading_complete.load(Ordering::Acquire) {
+            match self.truncate_unloaded_snapshots(topic, partition, offset, &held).await {
+                Ok(n) => dropped += n,
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) => Err(anyhow!("vectors of {}-{} cut at {} but not in every snapshot: {}", topic, partition, offset, e)),
+            None => Ok(dropped),
+        }
+    }
+
+    /// Cut the partition's snapshot files of models not in `held` (not in
+    /// memory) at `offset`. Returns how many vectors went.
+    async fn truncate_unloaded_snapshots(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        held: &[TopicPartitionKey],
+    ) -> Result<usize> {
+        let _files = self.snapshot_files.lock().await;
+        let topic_dir = self.config.base_path.join(topic);
+        let mut entries = match fs::read_dir(&topic_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let end = offset.max(0) as u64;
+        let mut dropped = 0;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((p, model_id)) = Self::parse_snapshot_filename(&name) else { continue };
+            if p != partition || held.iter().any(|k| k.model_id == model_id) {
+                continue;
+            }
+            let path = entry.path();
+            let mut snapshot: PartitionIndexSnapshot = match bincode::deserialize(&fs::read(&path).await?) {
+                Ok(snapshot) => snapshot,
+                // Unreadable: the warm-up will not load it either.
+                Err(_) => continue,
+            };
+            let before = snapshot.vectors.len();
+            snapshot.vectors.retain(|(id, _)| *id < end);
+            if snapshot.vectors.len() == before {
+                continue;
+            }
+            snapshot.known_offsets.retain(|id| *id < end);
+            snapshot.last_offset = snapshot.vectors.iter().map(|(id, _)| *id as i64).max();
+            let data = bincode::serialize(&snapshot).map_err(|e| anyhow!("Failed to serialize index: {}", e))?;
+            chronik_common::durable::write_async(&path, data.into()).await?;
+            dropped += before - snapshot.vectors.len();
+        }
+        Ok(dropped)
+    }
+
     pub async fn clear_partition(&self, topic: &str, partition: i32) {
         let key = TopicPartitionKey::new(topic, partition);
         let mut indexes = self.indexes.write().await;
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).record(topic, Some(partition), 0);
         indexes.remove(&key);
         debug!("Cleared vector index for {}-{}", topic, partition);
     }
@@ -1607,6 +1735,8 @@ impl VectorIndexManager {
     /// Clear all indexes for a topic
     pub async fn clear_topic(&self, topic: &str) {
         let mut indexes = self.indexes.write().await;
+        // Vectors still being embedded for it must not bring it back.
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).record(topic, None, 0);
         indexes.retain(|k, _| k.topic != topic);
         debug!("Cleared all vector indexes for topic '{}'", topic);
     }
@@ -1625,6 +1755,7 @@ impl VectorIndexManager {
         self.clear_partition(topic, partition).await;
 
         // Delete snapshot files (both default and named models)
+        let _files = self.snapshot_files.lock().await;
         let topic_dir = self.config.base_path.join(topic);
         if topic_dir.exists() {
             let prefix = format!("{}.", partition);
@@ -1658,6 +1789,7 @@ impl VectorIndexManager {
         self.clear_topic(topic).await;
 
         // Delete snapshot directory
+        let _files = self.snapshot_files.lock().await;
         let topic_dir = self.config.base_path.join(topic);
         if topic_dir.exists() {
             let mut entries = fs::read_dir(&topic_dir).await?;
@@ -1735,6 +1867,7 @@ impl VectorIndexManager {
         model_id: &str,
     ) -> Result<()> {
         let key = TopicPartitionKey::with_model(topic, partition, model_id);
+        let _files = self.snapshot_files.lock().await;
 
         // Get the index data
         let snapshot = {
@@ -1839,7 +1972,19 @@ impl VectorIndexManager {
         // Store the index before building its graph: it answers searches by
         // brute force over the loaded vectors in the meantime, instead of
         // being absent for the minutes a large graph takes.
-        self.indexes.write().await.insert(key.clone(), index);
+        {
+            let mut indexes = self.indexes.write().await;
+            // A truncation that ran while the file was being read did not
+            // find this index to cut.
+            let cut = self.cuts.lock().unwrap_or_else(|e| e.into_inner()).cut_since(topic, partition, 0);
+            if let Some(from) = cut {
+                let dropped = index.drop_from(from);
+                if dropped > 0 {
+                    info!(topic = topic, partition = partition, dropped = dropped, "Loaded partition index cut at {}: its log was truncated there", from);
+                }
+            }
+            indexes.insert(key.clone(), index);
+        }
 
         // Rebuild the HNSW index after loading vectors (also trains quantizer for uint8)
         if vector_count > 0 {
@@ -2074,6 +2219,8 @@ pub struct EmbeddingPipeline {
     /// When set, offsets that already have a cached vector skip the
     /// embedding call — we take the hot-cached vector directly.
     hot_vector_index: Option<Arc<crate::hot_vector_index::HotVectorIndex>>,
+    /// The index's cut mark when the records to embed were read.
+    since_cut: Option<u64>,
 }
 
 impl EmbeddingPipeline {
@@ -2092,6 +2239,7 @@ impl EmbeddingPipeline {
             batch_size: effective_batch_size,
             concurrency: 4,
             hot_vector_index: None,
+            since_cut: None,
         }
     }
 
@@ -2113,6 +2261,7 @@ impl EmbeddingPipeline {
             batch_size: effective_batch_size,
             concurrency: effective_concurrency,
             hot_vector_index: None,
+            since_cut: None,
         }
     }
 
@@ -2124,6 +2273,35 @@ impl EmbeddingPipeline {
     ) -> Self {
         self.hot_vector_index = Some(hot_index);
         self
+    }
+
+    /// The records about to be processed were read when the index's mark
+    /// ([`VectorIndexManager::cut_mark`]) was `mark`: vectors of offsets cut
+    /// away since are left out instead of added.
+    pub fn since_cut(mut self, mark: u64) -> Self {
+        self.since_cut = Some(mark);
+        self
+    }
+
+    /// Hand embedded entries to the index. Returns how many it took.
+    async fn add(
+        &self,
+        topic: &str,
+        partition: i32,
+        model_id: Option<&str>,
+        entries: Vec<VectorEntry>,
+        stats: &mut ProcessingStats,
+    ) -> Result<usize> {
+        let added = match (self.since_cut, model_id) {
+            (Some(mark), _) => self.index_manager.add_vectors_since(topic, partition, model_id, entries, mark).await?,
+            (None, Some(mid)) => Added {
+                added: self.index_manager.add_vectors_for_model(topic, partition, mid, entries).await?,
+                cut_away: 0,
+            },
+            (None, None) => Added { added: self.index_manager.add_vectors(topic, partition, entries).await?, cut_away: 0 },
+        };
+        stats.cut_away += added.cut_away;
+        Ok(added.added)
     }
 
     /// Process a batch of messages and add embeddings to the index (default model).
@@ -2324,15 +2502,7 @@ impl EmbeddingPipeline {
             for (_batch_idx, result) in results {
                 match result {
                     Ok((entries, tokens_used, _topic)) => {
-                        let added = if let Some(mid) = model_id {
-                            self.index_manager
-                                .add_vectors_for_model(topic, partition, mid, entries)
-                                .await?
-                        } else {
-                            self.index_manager
-                                .add_vectors(topic, partition, entries)
-                                .await?
-                        };
+                        let added = self.add(topic, partition, model_id, entries, &mut stats).await?;
 
                         stats.embedded += added;
                         stats.batches_processed += 1;
@@ -2345,15 +2515,7 @@ impl EmbeddingPipeline {
                         stats.errors.push(error_msg);
                         // Best-effort: cached entries are still valid.
                         if !cached_entries.is_empty() {
-                            let add_result = if let Some(mid) = model_id {
-                                self.index_manager
-                                    .add_vectors_for_model(topic, partition, mid, cached_entries)
-                                    .await
-                            } else {
-                                self.index_manager
-                                    .add_vectors(topic, partition, cached_entries)
-                                    .await
-                            };
+                            let add_result = self.add(topic, partition, model_id, cached_entries, &mut stats).await;
                             if let Ok(added) = add_result {
                                 stats.embedded += added;
                             }
@@ -2424,11 +2586,7 @@ impl EmbeddingPipeline {
 
         if to_embed.is_empty() {
             // Everything was hot-cached — skip the provider entirely.
-            let add_result = if let Some(mid) = model_id {
-                self.index_manager.add_vectors_for_model(topic, partition, mid, cached_entries).await
-            } else {
-                self.index_manager.add_vectors(topic, partition, cached_entries).await
-            };
+            let add_result = self.add(topic, partition, model_id, cached_entries, stats).await;
             match add_result {
                 Ok(added) => {
                     stats.embedded += added;
@@ -2488,11 +2646,7 @@ impl EmbeddingPipeline {
                     );
                 }
 
-                let add_result = if let Some(mid) = model_id {
-                    self.index_manager.add_vectors_for_model(topic, partition, mid, entries).await
-                } else {
-                    self.index_manager.add_vectors(topic, partition, entries).await
-                };
+                let add_result = self.add(topic, partition, model_id, entries, stats).await;
                 match add_result {
                     Ok(added) => {
                         stats.embedded += added;
@@ -2540,11 +2694,7 @@ impl EmbeddingPipeline {
                 // Best-effort: even on embed failure, write cached entries so
                 // we don't waste the hot-path work.
                 if !cached_entries.is_empty() {
-                    let add_result = if let Some(mid) = model_id {
-                        self.index_manager.add_vectors_for_model(topic, partition, mid, cached_entries).await
-                    } else {
-                        self.index_manager.add_vectors(topic, partition, cached_entries).await
-                    };
+                    let add_result = self.add(topic, partition, model_id, cached_entries, stats).await;
                     if let Ok(added) = add_result {
                         stats.embedded += added;
                     }
@@ -2563,6 +2713,9 @@ pub struct ProcessingStats {
     pub embedded: usize,
     /// Failed to embed
     pub failed: usize,
+    /// Embedded, then left out: their records were removed meanwhile (the
+    /// partition truncated, the topic deleted). See `EmbeddingPipeline::since_cut`.
+    pub cut_away: usize,
     /// Number of batches processed
     pub batches_processed: usize,
     /// Total tokens used (if available)
@@ -2741,7 +2894,7 @@ impl VectorSearchService {
         k: usize,
         filters: Option<VectorSearchFilters>,
     ) -> Result<Vec<VectorSearchResult>> {
-        let cache_key = query_text.trim().to_lowercase();
+        let cache_key = crate::vector_cache::QueryEmbeddingCache::key(query_text);
 
         // Check embedding cache first
         if let Some(ref cache) = self.embedding_cache {
@@ -4106,10 +4259,11 @@ mod loading_flag_tests {
         // Seed the index directly: add_vectors would build along the way.
         let vectors = lcg_vectors(N_VECTORS, dims, 5);
         let key = TopicPartitionKey::new("t", 1);
-        manager.get_or_create_index(&key).await.unwrap();
         {
             let mut indexes = manager.indexes.write().await;
-            let index = indexes.get_mut(&key).unwrap();
+            let index = indexes.entry(key.clone()).or_insert_with(|| {
+                PartitionIndex::with_model_id(HnswIndexConfig { dimensions: dims, ..Default::default() }, key.model_id.clone())
+            });
             for (i, v) in vectors.iter().enumerate() {
                 index.add_vector(i as i64, v.clone()).unwrap();
             }
@@ -4178,6 +4332,139 @@ mod snapshot_tests {
         manager.save_partition_index("t", 0).await.unwrap();
         let saved: PartitionIndexSnapshot = bincode::deserialize(&tokio::fs::read(&path).await.unwrap()).unwrap();
         assert!(saved.vectors.iter().all(|(o, _)| *o >= 100) && saved.vectors.len() == 50);
+    }
+
+    async fn manager_in(dir: &std::path::Path) -> VectorIndexManager {
+        let manager = VectorIndexManager::new(VectorIndexConfig { base_path: dir.to_path_buf(), ..Default::default() });
+        manager.register_topic("t", HnswIndexConfig { dimensions: 3, ..Default::default() }).await;
+        manager
+    }
+
+    fn snapshot_of(offsets: std::ops::Range<u64>, model_id: &str) -> PartitionIndexSnapshot {
+        PartitionIndexSnapshot {
+            config: HnswIndexConfig { dimensions: 3, ..Default::default() },
+            vectors: offsets.clone().map(|o| (o, vec![1.0, 0.0, o as f32 / 1000.0])).collect(),
+            last_offset: offsets.clone().last().map(|o| o as i64),
+            quantizer: None,
+            model_id: model_id.to_string(),
+            known_offsets: offsets.collect(),
+        }
+    }
+
+    async fn write_snapshot(path: &std::path::Path, snapshot: &PartitionIndexSnapshot) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        tokio::fs::write(path, bincode::serialize(snapshot).unwrap()).await.unwrap();
+    }
+
+    async fn read_snapshot(path: &std::path::Path) -> PartitionIndexSnapshot {
+        bincode::deserialize(&tokio::fs::read(path).await.unwrap()).unwrap()
+    }
+
+    fn entries(offsets: std::ops::Range<i64>) -> Vec<VectorEntry> {
+        offsets.map(|o| VectorEntry { offset: o, vector: vec![0.0, 1.0, o as f32 / 1000.0], text_preview: None }).collect()
+    }
+
+    /// A follower truncation: the vectors from the cut on leave the index
+    /// (built graph included) and its snapshot, without waiting for the next
+    /// periodic save, and the offsets take the vectors of the records written
+    /// there next instead of skipping them as already held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_removes_the_vectors_from_its_offset_on_in_memory_and_in_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path()).await;
+        let path = manager.index_path("t", 0);
+        write_snapshot(&path, &snapshot_of(0..150, DEFAULT_MODEL_ID)).await;
+        manager.load_partition_index("t", 0).await.unwrap();
+        manager.add_vectors("t", 1, entries(0..150)).await.unwrap();
+        manager.add_vectors_for_model("t", 0, "other", entries(0..150)).await.unwrap();
+
+        assert_eq!(manager.truncate("t", 0, 100).await.unwrap(), 100, "50 of each model's index");
+        assert_eq!(manager.truncate("t", 0, 100).await.unwrap(), 0, "idempotent");
+        assert_eq!(manager.embedded_offsets("t", 0).await, (0..100u64).collect::<Vec<_>>());
+        assert_eq!(manager.embedded_offsets("t", 1).await.len(), 150, "other partitions untouched");
+        let hits = manager.search("t", 0, &[1.0, 0.0, 0.0], 150).await.unwrap();
+        assert_eq!(hits.len(), 100);
+        assert!(hits.iter().all(|(o, _)| *o < 100), "{hits:?}");
+
+        // On disk already: a node stopped right here must not load them back.
+        for path in [path.clone(), manager.index_path_for_model("t", 0, "other")] {
+            let saved = read_snapshot(&path).await;
+            assert_eq!(saved.vectors.len(), 100, "{}", path.display());
+            assert!(saved.vectors.iter().all(|(o, _)| *o < 100));
+            assert!(saved.known_offsets.iter().all(|o| *o < 100));
+            assert_eq!(saved.last_offset, Some(99));
+        }
+
+        // The leader's records at the cut offsets are embedded, not skipped.
+        manager.add_vectors("t", 0, entries(100..110)).await.unwrap();
+        assert_eq!(manager.embedded_offsets("t", 0).await.len(), 110);
+        let hits = manager.search("t", 0, &[0.0, 1.0, 0.105], 10).await.unwrap();
+        assert!(hits.iter().all(|(o, _)| (100..110).contains(o)), "{hits:?}");
+    }
+
+    /// Embedding runs outside every lock. Vectors of records read before the
+    /// log was cut back arrive after it: added, they would stand for the
+    /// records written at those offsets next (an offset held is skipped).
+    #[tokio::test]
+    async fn vectors_of_records_read_before_a_cut_are_not_added_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path()).await;
+        manager.add_vectors("t", 0, entries(0..10)).await.unwrap();
+
+        let before = manager.cut_mark("t");
+        manager.truncate("t", 0, 5).await.unwrap();
+        assert_eq!(manager.cut_since("t", 0, before), Some(5));
+        assert_eq!(manager.cut_since("t", 1, before), None);
+
+        let stale = manager.add_vectors_since("t", 0, None, entries(3..8), before).await.unwrap();
+        assert_eq!((stale.added, stale.cut_away), (2, 3), "3 and 4 are below the cut");
+        assert_eq!(manager.embedded_offsets("t", 0).await, vec![0, 1, 2, 3, 4]);
+        let other = manager.add_vectors_since("t", 1, None, entries(3..8), before).await.unwrap();
+        assert_eq!((other.added, other.cut_away), (5, 0), "the cut was partition 0's");
+
+        // Records read after the cut are the ones the log holds now.
+        let after = manager.cut_mark("t");
+        assert_eq!(manager.cut_since("t", 0, after), None);
+        let fresh = manager.add_vectors_since("t", 0, None, entries(5..8), after).await.unwrap();
+        assert_eq!((fresh.added, fresh.cut_away), (3, 0));
+
+        // A deleted topic: nothing read before the deletion comes back, in
+        // any partition, and no empty index is created for it.
+        manager.clear_topic("t").await;
+        let gone = manager.add_vectors_since("t", 2, None, entries(0..4), after).await.unwrap();
+        assert_eq!((gone.added, gone.cut_away), (0, 4));
+        assert!(manager.list_topics().await.is_empty());
+        let recreated = manager.add_vectors_since("t", 2, None, entries(0..4), manager.cut_mark("t")).await.unwrap();
+        assert_eq!(recreated.added, 4);
+    }
+
+    /// A returning node truncates as soon as it follows, often before the
+    /// warm-up has read the partition's snapshot: the cut must reach the file,
+    /// and a snapshot the warm-up had already read is cut when it is installed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_before_the_warm_up_loaded_the_snapshot_still_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path()).await;
+        let path = manager.index_path("t", 0);
+        let full = snapshot_of(0..150, DEFAULT_MODEL_ID);
+        write_snapshot(&path, &full).await;
+        write_snapshot(&manager.index_path("t", 1), &full).await;
+
+        assert_eq!(manager.truncate("t", 0, 100).await.unwrap(), 50);
+        let saved = read_snapshot(&path).await;
+        assert_eq!(saved.vectors.len(), 100);
+        assert_eq!(saved.last_offset, Some(99));
+        assert_eq!(read_snapshot(&manager.index_path("t", 1)).await.vectors.len(), 150);
+
+        // The warm-up read the file before the cut rewrote it.
+        write_snapshot(&path, &full).await;
+        assert_eq!(manager.load_all_indexes().await.unwrap(), 2);
+        assert_eq!(manager.embedded_offsets("t", 0).await, (0..100u64).collect::<Vec<_>>());
+        assert_eq!(manager.embedded_offsets("t", 1).await.len(), 150);
+
+        // Loaded now: a cut goes through memory and rewrites the snapshot.
+        assert_eq!(manager.truncate("t", 0, 40).await.unwrap(), 60);
+        assert_eq!(read_snapshot(&path).await.vectors.len(), 40);
     }
 
 }

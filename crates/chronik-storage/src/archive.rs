@@ -8,12 +8,18 @@
 //! end?" or "discard everything above X" must ask the archive too.
 //!
 //! The key is the index: listing the store answers for every partition this
-//! node holds. The metadata catalog is written only on the metadata leader, so
-//! on any other node it does not know the archive exists.
+//! node holds. Each raw segment also has a record in the node's metadata
+//! (`SegmentMetadata`, written by the indexer after the file), read where the
+//! store is not at hand (DescribeLogDirs, the vector catch-up, fetch when the
+//! store cannot be listed). Whatever removes a raw segment's file here removes
+//! its record with it ([`truncate_archive`], [`trim_archive_below`]); up to
+//! v2.23.10 nothing did, and a node's metadata listed every raw segment it had
+//! ever archived.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata};
 use tracing::{debug, info, warn};
 
 use crate::object_store::storage::ObjectStore;
@@ -433,14 +439,17 @@ pub async fn plan_archive_cut(
 /// straddling it is lowered here too, so the returned [`ArchiveCut::cut`] is
 /// authoritative. A follower that truncates a divergent log has to do this:
 /// otherwise its archive keeps the records it just discarded, the fetch tier
-/// serves them, and a restart reads its log end out of them.
+/// serves them, and a restart reads its log end out of them. The metadata
+/// records of the raw segments removed go with them.
 pub async fn truncate_archive(
     store: &dyn ObjectStore,
     segment_index: Option<&Arc<SegmentIndex>>,
+    metadata: &dyn MetadataStore,
     topic: &str,
     partition: i32,
     cut: i64,
 ) -> crate::object_store::errors::ObjectStoreResult<ArchiveCut> {
+    let recorded = recorded_segments(metadata, topic, partition).await;
     let ranges = archived_ranges(store, segment_index, topic, partition).await?;
     let cut = settle_cut(cut, &ranges);
     let mut removed = 0usize;
@@ -471,11 +480,9 @@ pub async fn truncate_archive(
     // must not be told about an abort this log no longer holds.
     crate::txn_state::cut(store, topic, partition, cut).await?;
 
-    let archived_end = list_archived_segments(store, topic, partition)
-        .await?
-        .iter()
-        .map(|s| s.last_offset + 1)
-        .max();
+    let left = list_archived_segments(store, topic, partition).await?;
+    forget_unheld(metadata, topic, partition, recorded, &left).await;
+    let archived_end = left.iter().map(|s| s.last_offset + 1).max();
 
     if removed > 0 {
         info!(
@@ -535,22 +542,37 @@ pub fn retention_start(
 
 /// Remove what the archive holds entirely below `start` (the partition's log
 /// start): raw segments, Tantivy and Parquet entries with their files and term
-/// filters. Anything that reaches `start` or beyond stays. Returns how many
-/// were removed.
+/// filters, and the metadata records of the raw segments. Anything that
+/// reaches `start` or beyond stays. Returns how many were removed.
 pub async fn trim_archive_below(
     store: &dyn ObjectStore,
     segment_index: Option<&Arc<SegmentIndex>>,
+    metadata: &dyn MetadataStore,
     topic: &str,
     partition: i32,
     start: i64,
 ) -> crate::object_store::errors::ObjectStoreResult<usize> {
     let mut removed = 0usize;
+    let recorded = recorded_segments(metadata, topic, partition).await;
+    let mut left = Vec::new();
+    let mut failed = None;
     for segment in list_archived_segments(store, topic, partition).await? {
-        if segment.last_offset >= start {
+        if segment.last_offset >= start || failed.is_some() {
+            left.push(segment);
             continue;
         }
-        store.delete(&segment.object_key).await?;
-        removed += 1;
+        match store.delete(&segment.object_key).await {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                failed = Some(e);
+                left.push(segment);
+            }
+        }
+    }
+    // The records of the files that went, whether or not all of them did.
+    forget_unheld(metadata, topic, partition, recorded, &left).await;
+    if let Some(e) = failed {
+        return Err(e);
     }
     // The whole copy is going (retention trims the transaction state itself,
     // and only for partitions that have one).
@@ -649,6 +671,59 @@ pub async fn archived_low_watermark(
     match (raw, indexed) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+/// The raw segments the node's metadata records for the partition.
+///
+/// Read it before listing the store. The indexer writes a segment's file, then
+/// its record, so a record read first whose file a later listing lacks is of
+/// a file that is gone, never of one just written.
+pub(crate) async fn recorded_segments(metadata: &dyn MetadataStore, topic: &str, partition: i32) -> Vec<SegmentMetadata> {
+    match metadata.list_segments(topic, Some(partition as u32)).await {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            debug!("archive: raw segment records of {}-{} unreadable: {}", topic, partition, e);
+            Vec::new()
+        }
+    }
+}
+
+/// Drop the records among `recorded` (see [`recorded_segments`]) of raw
+/// segments the store does not hold: `held` is the partition's listing, less
+/// what the caller removed. Returns how many went.
+///
+/// So the records follow the files wherever those are removed, and one a
+/// crash left behind (the file deleted, the process killed before its record
+/// was) goes with the partition's next removal or the next boot's file check.
+/// A failure is only logged: the files are what a removal is for, and the
+/// next one drops the record.
+pub(crate) async fn forget_unheld(
+    metadata: &dyn MetadataStore,
+    topic: &str,
+    partition: i32,
+    recorded: Vec<SegmentMetadata>,
+    held: &[ArchivedSegment],
+) -> usize {
+    let held: HashSet<(i64, i64)> = held.iter().map(|s| (s.base_offset, s.last_offset)).collect();
+    let gone: Vec<String> = recorded
+        .into_iter()
+        .filter(|r| !held.contains(&(r.start_offset, r.end_offset)))
+        .map(|r| r.segment_id)
+        .collect();
+    if gone.is_empty() {
+        return 0;
+    }
+    let n = gone.len();
+    match metadata.delete_segments(topic, partition as u32, gone).await {
+        Ok(()) => {
+            debug!("archive: {}-{}: {} raw segment record(s) dropped, their files are gone", topic, partition, n);
+            n
+        }
+        Err(e) => {
+            warn!("archive: {}-{}: {} raw segment record(s) not dropped: {}", topic, partition, n, e);
+            0
+        }
     }
 }
 
@@ -895,6 +970,136 @@ mod tests {
         assert_eq!(read[1].records[5].value.as_deref(), written[1].records[5].value.as_deref());
     }
 
+    /// A partition's raw segments `ranges`, as the indexer leaves them: the
+    /// file, then its record in the metadata.
+    async fn archive_raw(store: &dyn ObjectStore, metadata: &dyn MetadataStore, topic: &str, partition: i32, ranges: &[(i64, i64)]) {
+        for &(lo, hi) in ranges {
+            let key = archived_segment_key(topic, partition, lo, hi);
+            store.put(&key, bytes::Bytes::from_static(b"raw")).await.unwrap();
+            metadata.persist_segment_metadata(record(topic, partition, lo, hi)).await.unwrap();
+        }
+    }
+
+    fn record(topic: &str, partition: i32, lo: i64, hi: i64) -> SegmentMetadata {
+        SegmentMetadata {
+            segment_id: format!("p{}-{}-{}", partition, lo, hi),
+            topic: topic.to_string(),
+            partition: partition as u32,
+            start_offset: lo,
+            end_offset: hi,
+            size: 3,
+            record_count: hi - lo + 1,
+            path: archived_segment_key(topic, partition, lo, hi),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    async fn recorded(metadata: &dyn MetadataStore, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        let mut ranges: Vec<(i64, i64)> = metadata
+            .list_segments(topic, Some(partition as u32))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.start_offset, s.end_offset))
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    async fn held(store: &dyn ObjectStore, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        list_archived_segments(store, topic, partition).await.unwrap().iter().map(|s| (s.base_offset, s.last_offset)).collect()
+    }
+
+    /// Retention and DeleteRecords: the records of the raw segments removed
+    /// go with the files, those of the segments kept and of another partition
+    /// stay. Up to v2.23.10 the files went and every record stayed.
+    #[tokio::test]
+    async fn a_trim_drops_the_records_of_the_segments_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9), (10, 19), (20, 29), (30, 39)]).await;
+        archive_raw(store.as_ref(), &metadata, "t", 1, &[(0, 9)]).await;
+
+        // 20 falls inside no segment; 25 inside 20-29, which stays whole.
+        for start in [20, 25] {
+            let removed = trim_archive_below(store.as_ref(), None, &metadata, "t", 0, start).await.unwrap();
+            assert_eq!(removed, if start == 20 { 2 } else { 0 });
+            assert_eq!(held(store.as_ref(), "t", 0).await, [(20, 29), (30, 39)]);
+            assert_eq!(recorded(&metadata, "t", 0).await, [(20, 29), (30, 39)]);
+        }
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9)], "another partition's records stay");
+
+        // A copy moved to other nodes: everything goes.
+        trim_archive_below(store.as_ref(), None, &metadata, "t", 0, i64::MAX).await.unwrap();
+        assert!(held(store.as_ref(), "t", 0).await.is_empty());
+        assert!(recorded(&metadata, "t", 0).await.is_empty());
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9)]);
+    }
+
+    /// A record whose file is already gone (left by a version that never
+    /// dropped one, or by a crash between the two) goes with the next trim of
+    /// its partition, whatever its id looks like and wherever its offsets lie.
+    #[tokio::test]
+    async fn a_trim_drops_records_left_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(20, 29), (30, 39)]).await;
+        for (lo, hi) in [(0, 9), (10, 19), (40, 49)] {
+            let mut left = record("t", 0, lo, hi);
+            left.segment_id = format!("{}-{}", lo, hi);
+            metadata.persist_segment_metadata(left).await.unwrap();
+        }
+        assert_eq!(recorded(&metadata, "t", 0).await.len(), 5);
+
+        assert_eq!(trim_archive_below(store.as_ref(), None, &metadata, "t", 0, 20).await.unwrap(), 0, "no file to remove");
+        assert_eq!(recorded(&metadata, "t", 0).await, [(20, 29), (30, 39)]);
+    }
+
+    /// A follower's truncation and a topic's deletion: the records at or
+    /// above the cut go with their files, a straddling segment's too.
+    #[tokio::test]
+    async fn a_cut_drops_the_records_of_the_segments_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9), (10, 19), (20, 29), (30, 39)]).await;
+        archive_raw(store.as_ref(), &metadata, "t", 1, &[(0, 9), (10, 19)]).await;
+
+        // 25 is inside 20-29: the cut settles at 20.
+        let cut = truncate_archive(store.as_ref(), None, &metadata, "t", 0, 25).await.unwrap();
+        assert_eq!((cut.cut, cut.archived_end, cut.removed), (20, Some(20), 2));
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9), (10, 19)]);
+
+        // A deleted topic is cut at 0.
+        let cut = truncate_archive(store.as_ref(), None, &metadata, "t", 1, 0).await.unwrap();
+        assert_eq!((cut.archived_end, cut.removed), (None, 2));
+        assert!(recorded(&metadata, "t", 1).await.is_empty());
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+    }
+
+    /// The indexer writes a file, then its record. Records read before the
+    /// store was listed are judged against that listing, so the record of a
+    /// segment archived while a removal runs (not in what it read, or in the
+    /// listing if it is) is never taken for one whose file is gone.
+    #[tokio::test]
+    async fn only_records_read_before_the_listing_are_judged_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9)]).await;
+        metadata.persist_segment_metadata(record("t", 0, 90, 99)).await.unwrap(); // no file
+
+        let before = recorded_segments(&metadata, "t", 0).await;
+        let listing = list_archived_segments(store.as_ref(), "t", 0).await.unwrap();
+        // Archived after the listing.
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(10, 19)]).await;
+
+        assert_eq!(forget_unheld(&metadata, "t", 0, before, &listing).await, 1);
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+    }
 
     fn archived(base: i64, last: i64, size: u64, written_ms: u64) -> ArchivedSegment {
         ArchivedSegment {

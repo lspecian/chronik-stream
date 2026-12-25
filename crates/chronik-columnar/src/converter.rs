@@ -30,8 +30,9 @@ pub struct KafkaRecord {
     pub timestamp_type: i8,
     /// Message key (optional).
     pub key: Option<Vec<u8>>,
-    /// Message value/payload.
-    pub value: Vec<u8>,
+    /// Message value/payload; `None` for a record without one (a tombstone),
+    /// which is not a record with an empty one.
+    pub value: Option<Vec<u8>>,
     /// Message headers as key-value pairs.
     pub headers: Vec<(String, Option<Vec<u8>>)>,
     /// Embedding vector (optional, for vector-enabled topics).
@@ -98,10 +99,7 @@ impl RecordBatchConverter {
 
         let keys: BinaryArray = records.iter().map(|r| r.key.as_deref()).collect();
 
-        let values: BinaryArray = records
-            .iter()
-            .map(|r| Some(r.value.as_slice()))
-            .collect();
+        let values: BinaryArray = records.iter().map(|r| r.value.as_deref()).collect();
 
         // For headers, we create a simplified representation for now
         // Full Map type support requires more complex construction
@@ -168,7 +166,8 @@ impl RecordBatchConverter {
 
     /// Convert records to a RecordBatch carrying the envelope plus one typed
     /// column per projected column (issue #73). Each value is parsed once; a
-    /// value that is not JSON, or lacks a column, yields NULL there.
+    /// value that is not JSON (an empty one, none at all), or lacks a column,
+    /// yields NULL there.
     pub fn convert_with_columns(
         &self,
         records: &[KafkaRecord],
@@ -206,7 +205,8 @@ impl RecordBatchConverter {
             .collect();
 
         for record in records {
-            let parsed: Option<serde_json::Value> = serde_json::from_slice(&record.value).ok();
+            let parsed: Option<serde_json::Value> =
+                record.value.as_deref().and_then(|value| serde_json::from_slice(value).ok());
             for (spec, builder) in columns.iter().zip(builders.iter_mut()) {
                 let value = parsed.as_ref().and_then(|v| spec.extract(v));
                 match (builder, value) {
@@ -341,7 +341,7 @@ mod tests {
             timestamp_ms: 1704067200000 + offset, // 2024-01-01 + offset ms
             timestamp_type: 0,
             key: Some(format!("key-{}", offset).into_bytes()),
-            value: format!("value-{}", offset).into_bytes(),
+            value: Some(format!("value-{}", offset).into_bytes()),
             headers: vec![("header1".to_string(), Some(b"value1".to_vec()))],
             embedding: None,
         }
@@ -490,7 +490,7 @@ mod tests {
                 timestamp_ms: 1000,
                 timestamp_type: 0,
                 key: None,
-                value: br#"{"name":"Alice","age":30,"score":9.5}"#.to_vec(),
+                value: Some(br#"{"name":"Alice","age":30,"score":9.5}"#.to_vec()),
                 headers: vec![],
                 embedding: None,
             },
@@ -501,13 +501,13 @@ mod tests {
                 timestamp_ms: 1001,
                 timestamp_type: 0,
                 key: None,
-                value: br#"{"name":"Bob","age":25,"score":8.0}"#.to_vec(),
+                value: Some(br#"{"name":"Bob","age":25,"score":8.0}"#.to_vec()),
                 headers: vec![],
                 embedding: None,
             },
         ];
 
-        let values: Vec<&[u8]> = records.iter().map(|r| r.value.as_slice()).collect();
+        let values: Vec<&[u8]> = records.iter().filter_map(|r| r.value.as_deref()).collect();
         let json_schema = InferredJsonSchema::infer(&values, 64).unwrap();
 
         let batch = converter.convert_with_json(&records, &json_schema).unwrap();
@@ -544,7 +544,7 @@ mod tests {
                 timestamp_ms: 1000,
                 timestamp_type: 0,
                 key: None,
-                value: br#"{"name":"Alice"}"#.to_vec(), // missing "age"
+                value: Some(br#"{"name":"Alice"}"#.to_vec()), // missing "age"
                 headers: vec![],
                 embedding: None,
             },
@@ -555,7 +555,7 @@ mod tests {
                 timestamp_ms: 1001,
                 timestamp_type: 0,
                 key: None,
-                value: b"not json at all".to_vec(), // not JSON
+                value: Some(b"not json at all".to_vec()), // not JSON
                 headers: vec![],
                 embedding: None,
             },
@@ -576,6 +576,39 @@ mod tests {
             .as_any().downcast_ref::<Int64Array>().unwrap();
         assert!(age_col.is_null(0)); // missing field → null
         assert!(age_col.is_null(1)); // not JSON → null
+    }
+
+    /// A record without a value (a tombstone) is NULL, one with an empty
+    /// value is not, in the batch and in the Parquet file written from it;
+    /// neither has a projected column.
+    #[test]
+    fn a_tombstone_is_null_and_an_empty_value_is_empty() {
+        use crate::projection::{ColumnSpec, ColumnType};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let record = |offset: i64, value: Option<&[u8]>| KafkaRecord { value: value.map(<[u8]>::to_vec), ..make_test_record(offset) };
+        let records = [record(0, Some(br#"{"n":7}"#)), record(1, None), record(2, Some(b""))];
+        let columns = [ColumnSpec::new("n", ColumnType::Int64, &["/n"])];
+        let batch = RecordBatchConverter::new().convert_with_columns(&records, &columns).unwrap();
+        assert!(batch.schema().field_with_name("_value").unwrap().is_nullable());
+
+        let check = |batch: &RecordBatch| {
+            let values = batch.column_by_name("_value").unwrap().as_any().downcast_ref::<BinaryArray>().unwrap();
+            assert_eq!(
+                (0..3).map(|i| values.is_valid(i).then(|| values.value(i))).collect::<Vec<_>>(),
+                [Some(br#"{"n":7}"#.as_slice()), None, Some(b"".as_slice())]
+            );
+            let n = batch.column_by_name("n").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!((0..3).map(|i| n.is_valid(i).then(|| n.value(i))).collect::<Vec<_>>(), [Some(7), None, None]);
+        };
+        check(&batch);
+
+        let writer = crate::writer::ParquetSegmentWriter::new((*batch.schema()).clone(), crate::config::ColumnarConfig::default());
+        let (bytes, _) = writer.write_to_bytes(&[batch]).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap().build().unwrap();
+        let read = reader.next().unwrap().unwrap();
+        assert!(read.schema().field_with_name("_value").unwrap().is_nullable());
+        check(&read);
     }
 
     #[test]

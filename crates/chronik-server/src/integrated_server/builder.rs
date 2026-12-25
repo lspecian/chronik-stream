@@ -1807,6 +1807,15 @@ impl IntegratedKafkaServerBuilder {
             }
         };
 
+        // And the vectors embedded from the records it discards.
+        let fetcher = match self.wal_indexer.as_ref() {
+            Some(indexer) => fetcher.with_vectors(crate::replication::replica_fetcher::LocalVectors {
+                index: indexer.vector_index_manager().clone(),
+                hot: self.hot_vector_index.clone(),
+            }),
+            None => fetcher,
+        };
+
         // Learn about new and reassigned partitions when they happen, not on the
         // next 10s tick. A follower that has not yet heard of a partition cannot
         // acknowledge writes to it, and `acks=all` blocks until it does.
@@ -1931,6 +1940,7 @@ impl IntegratedKafkaServerBuilder {
             produce_handler,
             vectors: self.wal_indexer.as_ref().map(|indexer| indexer.vector_index_manager().clone()),
             columnar: self.wal_indexer.clone(),
+            metadata: metadata.clone(),
         };
         let runtime = tokio::runtime::Handle::current();
 

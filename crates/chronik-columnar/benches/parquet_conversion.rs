@@ -51,7 +51,7 @@ fn generate_kafka_records(count: usize, value_size: usize) -> Vec<KafkaRecord> {
                 timestamp_ms: now + (i as i64 * 100),
                 timestamp_type: 0,
                 key: Some(key.into_bytes()),
-                value: value.into_bytes(),
+                value: Some(value.into_bytes()),
                 headers,
                 embedding: None,
             }
@@ -192,7 +192,7 @@ fn bench_with_embeddings(c: &mut Criterion) {
                 timestamp_ms: now + (i as i64 * 100),
                 timestamp_type: 0,
                 key: Some(format!("key-{:08}", i).into_bytes()),
-                value: format!(r#"{{"id": {}, "text": "sample text for embedding"}}"#, i).into_bytes(),
+                value: Some(format!(r#"{{"id": {}, "text": "sample text for embedding"}}"#, i).into_bytes()),
                 headers: vec![],
                 embedding: Some(embedding),
             }
@@ -243,7 +243,7 @@ fn bench_storage_efficiency(c: &mut Criterion) {
             .map(|r| {
                 8 + 4 + 8 + // offset + partition + timestamp
                 r.key.as_ref().map(|k| k.len()).unwrap_or(0) +
-                r.value.len() +
+                r.value.as_ref().map_or(0, Vec::len) +
                 r.headers.iter().map(|(k, v)| k.len() + v.as_ref().map(|x| x.len()).unwrap_or(0)).sum::<usize>()
             })
             .sum();

@@ -137,7 +137,8 @@ pub enum MetadataEventPayload {
         mechanism: i8,
     },
 
-    // Segment events (Tantivy indexes)
+    // Raw segment events: the records of the archived raw segments this node
+    // holds (`archive.rs`), kept in step with the files.
     SegmentCreated {
         metadata: SegmentMetadata,
     },
@@ -145,6 +146,15 @@ pub enum MetadataEventPayload {
         topic: String,
         partition: u32,
         segment_id: String,
+    },
+    /// The files of these raw segments of one partition are gone (retention,
+    /// DeleteRecords, a truncation, a copy moved away): one event for all of
+    /// them, so a partition that loses a thousand segments at once costs one
+    /// write of the metadata WAL.
+    SegmentsDeleted {
+        topic: String,
+        partition: u32,
+        segment_ids: Vec<String>,
     },
 
     // Parquet segment events (columnar storage for SQL queries)
@@ -344,6 +354,7 @@ impl EventLog {
                 MetadataEventPayload::TopicDeleted { name } => name == topic,
                 MetadataEventPayload::SegmentCreated { metadata } => metadata.topic == topic,
                 MetadataEventPayload::SegmentDeleted { topic: t, .. } => t == topic,
+                MetadataEventPayload::SegmentsDeleted { topic: t, .. } => t == topic,
                 MetadataEventPayload::ParquetSegmentCreated { metadata } => metadata.topic == topic,
                 MetadataEventPayload::ParquetSegmentDeleted { topic: t, .. } => t == topic,
                 MetadataEventPayload::ParquetSegmentsReplaced { topic: t, .. } => t == topic,
