@@ -106,9 +106,20 @@ struct HotVectorPartition {
     offset_to_index: HashMap<i64, usize>,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
+    /// This partition's size, as reported to `chronik_memory_bytes`.
+    memory: chronik_monitoring::heap::Reported,
 }
 
 impl HotVectorPartition {
+    /// Report the bytes the vectors hold: each vector's floats, its slot in
+    /// `vectors` and its entry in `offset_to_index`.
+    fn report(&mut self) {
+        let per = self.config.dimensions * std::mem::size_of::<f32>()
+            + std::mem::size_of::<(i64, Vec<f32>)>()
+            + 2 * std::mem::size_of::<i64>();
+        self.memory.set(self.vectors.len() * per);
+    }
+
     fn new(topic: String, partition: i32, config: HotVectorConfig) -> Self {
         Self {
             topic,
@@ -117,6 +128,7 @@ impl HotVectorPartition {
             offset_to_index: HashMap::new(),
             min_offset: None,
             max_offset: None,
+            memory: chronik_monitoring::heap::Reported::new(chronik_monitoring::heap::Part::HotVector),
             config,
         }
     }
@@ -140,6 +152,7 @@ impl HotVectorPartition {
         self.offset_to_index.insert(offset, idx);
         self.min_offset = Some(self.min_offset.map_or(offset, |o| o.min(offset)));
         self.max_offset = Some(self.max_offset.map_or(offset, |o| o.max(offset)));
+        self.report();
         Ok(())
     }
 
@@ -219,6 +232,7 @@ impl HotVectorPartition {
         self.offset_to_index = new_map;
         self.min_offset = new_min;
         self.max_offset = new_max;
+        self.report();
         before - self.vectors.len()
     }
 

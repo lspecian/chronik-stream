@@ -68,6 +68,7 @@ impl ProduceMemory {
             }
             match self.used.compare_exchange_weak(current, current + bytes, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    chronik_monitoring::heap::adjust(chronik_monitoring::heap::Part::ProduceBuffers, bytes as isize);
                     return Some(MemoryReservation {
                         memory: Arc::clone(self),
                         bytes,
@@ -126,6 +127,7 @@ pub struct MemoryReservation {
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         self.memory.used.fetch_sub(self.bytes, Ordering::Release);
+        chronik_monitoring::heap::adjust(chronik_monitoring::heap::Part::ProduceBuffers, -(self.bytes as isize));
         self.memory.released.notify_waiters();
     }
 }
