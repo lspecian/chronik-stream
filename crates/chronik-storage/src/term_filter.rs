@@ -122,18 +122,22 @@ impl TermFilter {
         self.positions(field, value).all(|(word, mask)| self.words.get(word) & mask != 0)
     }
 
-    /// The filter of every term of every indexed text and JSON field of `index`.
+    /// Whether filters hold this field's terms: indexed text and JSON fields.
+    /// Of any other field (a record's offset, partition, timestamp) a filter
+    /// knows nothing, so it cannot rule a term of it out.
+    pub fn covers(entry: &tantivy::schema::FieldEntry) -> bool {
+        match entry.field_type() {
+            FieldType::Str(opts) => opts.get_indexing_options().is_some(),
+            FieldType::JsonObject(opts) => opts.get_text_indexing_options().is_some(),
+            _ => false,
+        }
+    }
+
+    /// The filter of every term of every field it [covers](Self::covers) of `index`.
     pub fn build(index: &Index) -> Result<Self> {
         let schema = index.schema();
-        let fields: Vec<_> = schema
-            .fields()
-            .filter(|(_, entry)| match entry.field_type() {
-                FieldType::Str(opts) => opts.get_indexing_options().is_some(),
-                FieldType::JsonObject(opts) => opts.get_text_indexing_options().is_some(),
-                _ => false,
-            })
-            .map(|(field, _)| field)
-            .collect();
+        let fields: Vec<_> =
+            schema.fields().filter(|(_, entry)| Self::covers(entry)).map(|(field, _)| field).collect();
         let reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)

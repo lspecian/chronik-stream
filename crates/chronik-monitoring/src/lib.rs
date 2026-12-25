@@ -1,5 +1,6 @@
 //! Monitoring and observability for Chronik Stream.
 
+pub mod heap;
 pub mod unified_metrics;  // New unified lock-free atomic metrics
 pub mod tracing;
 pub mod server;

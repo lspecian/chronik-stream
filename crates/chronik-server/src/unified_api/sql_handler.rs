@@ -2842,7 +2842,7 @@ mod cold_json_column_tests {
             Field::new("_topic", DataType::Utf8, false),
             Field::new("_partition", DataType::Int32, false),
             Field::new("_offset", DataType::Int64, false),
-            Field::new("_value", DataType::Binary, false),
+            Field::new("_value", DataType::Binary, true),
             Field::new("sev", DataType::Utf8, true),
             Field::new("n", DataType::Int64, true),
             Field::new("ratio", DataType::Float64, true),

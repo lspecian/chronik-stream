@@ -2683,7 +2683,7 @@ impl ProtocolHandler {
                         match metadata_store.list_segments(&topic_req.topic, Some(*partition as u32)).await {
                             Ok(segments) => {
                                 let total_size: i64 = segments.iter()
-                                    .map(|s| (s.end_offset - s.start_offset + 1) * 1024) // Estimate 1KB per record
+                                    .map(|s| s.size.max(0)) // stored bytes of each raw segment the node holds
                                     .sum();
                                 (total_size, 0) // offset_lag is 0 (no replication lag)
                             }
@@ -2718,7 +2718,7 @@ impl ProtocolHandler {
                             for partition_idx in 0..topic_meta.config.partition_count {
                                 if let Ok(segments) = metadata_store.list_segments(&topic_meta.name, Some(partition_idx)).await {
                                     let total_size: i64 = segments.iter()
-                                        .map(|s| (s.end_offset - s.start_offset + 1) * 1024) // Estimate 1KB per record
+                                        .map(|s| s.size.max(0)) // stored bytes of each raw segment the node holds
                                         .sum();
 
                                     partitions_result.push(DescribeLogDirsPartitionResult {

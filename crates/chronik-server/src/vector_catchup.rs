@@ -66,6 +66,10 @@ pub struct Progress {
     /// (topic, partition) → every gap at or below this offset has been
     /// processed without a failure.
     pub done_through: HashMap<(String, i32), i64>,
+    /// Topic → its index's cut mark when the last pass began. A partition cut
+    /// back since then (a follower truncation; a topic deleted and created
+    /// again) holds other records from the cut on, and is done only below it.
+    pub marks: HashMap<String, u64>,
     /// Topics holding a vector index that the catalog did not list on the
     /// previous pass. Absent twice in a row, the index is deleted: once could
     /// be a catalog that has not caught up after a restart.
@@ -167,6 +171,15 @@ pub async fn run_pass(
         "vector catch-up pass"
     );
     for topic in topics.into_iter().filter(|t| t.config.is_vector_enabled()) {
+        // Taken before anything is read: vectors of records a cut made from
+        // here on removes are not added by this pass.
+        let mark = manager.cut_mark(&topic.name);
+        let last_mark = progress.marks.insert(topic.name.clone(), mark).unwrap_or(0);
+        for ((_, partition), done) in progress.done_through.iter_mut().filter(|((t, _), _)| *t == topic.name) {
+            if let Some(from) = manager.cut_since(&topic.name, *partition, last_mark) {
+                *done = (*done).min(from - 1);
+            }
+        }
         for (partition, archived) in archived_ranges(metadata_store, wal_indexer, &topic.name).await {
             let key = (topic.name.clone(), partition);
             let done = progress.done_through.get(&key).copied().unwrap_or(-1);
@@ -184,7 +197,7 @@ pub async fn run_pass(
                     open = true;
                     break;
                 }
-                match catch_up_range(wal_indexer, fetch, &topic.name, partition, lo, hi, budget - outcome.records).await {
+                match catch_up_range(wal_indexer, fetch, &topic.name, partition, lo, hi, budget - outcome.records, mark).await {
                     Ok(step) => {
                         outcome.records += step.records;
                         outcome.embedded += step.embedded;
@@ -339,6 +352,7 @@ async fn catch_up_range(
     lo: i64,
     hi: i64,
     budget: usize,
+    cut_mark: u64,
 ) -> chronik_common::Result<Step> {
     let mut next = lo;
     let mut step = Step { records: 0, embedded: 0, failed: 0, through: lo - 1 };
@@ -352,11 +366,13 @@ async fn catch_up_range(
             return Ok(step);
         }
         if !batches.is_empty() {
-            let embedded = wal_indexer.embed_records(topic, partition, batches).await?;
+            let embedded = wal_indexer.embed_records(topic, partition, batches, cut_mark).await?;
             step.records += count;
             step.embedded += embedded.embedded;
             step.failed += embedded.failed;
-            if embedded.failed > 0 {
+            // Failed, or the partition was cut back while these were being
+            // embedded: the range is not done, the next pass reads it again.
+            if embedded.failed > 0 || embedded.cut > 0 {
                 return Ok(step);
             }
         }

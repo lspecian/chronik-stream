@@ -48,6 +48,13 @@ pub trait StateMachine: Send + 'static {
 
     /// Called after a membership change is applied.
     fn on_conf_change(&mut self, _index: u64, _conf_state: &ConfState) {}
+
+    /// Called once at start, before any `apply`: entries up to `through` were
+    /// committed before this start, so the node applied them then (all but
+    /// those a crash cut off) and `apply` now delivers them again. A state
+    /// machine whose `apply` has effects outside its state uses this to tell a
+    /// repeat from news.
+    fn replaying(&mut self, _through: u64) {}
 }
 
 /// Delivers outgoing Raft messages. Must not block the driver thread.
@@ -316,6 +323,11 @@ impl RaftDriver {
                 .restore(snap_index, &data)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("restoring snapshot: {}", e)))?;
         }
+        let committed_before = raft::Storage::initial_state(&store)
+            .map_err(|e| io::Error::other(format!("raft state: {}", e)))?
+            .hard_state
+            .commit;
+        state_machine.replaying(committed_before);
 
         let raft_config = Config {
             id: config.id,
@@ -759,9 +771,13 @@ mod tests {
 
     /// `create:<name>` succeeds once per name; the state is shared so tests can read it.
     #[derive(Default, Clone)]
-    struct Names(Arc<Mutex<(BTreeSet<String>, Vec<String>)>>);
+    struct Names(Arc<Mutex<(BTreeSet<String>, Vec<String>)>>, Arc<Mutex<Option<u64>>>);
 
     impl Names {
+        /// What `replaying` was called with.
+        fn replaying_through(&self) -> Option<u64> {
+            *self.1.lock().unwrap()
+        }
         fn set(&self) -> BTreeSet<String> {
             self.0.lock().unwrap().0.clone()
         }
@@ -787,6 +803,9 @@ mod tests {
             st.0 = set;
             st.1.clear();
             Ok(())
+        }
+        fn replaying(&mut self, through: u64) {
+            *self.1.lock().unwrap() = Some(through);
         }
     }
 
@@ -1001,6 +1020,24 @@ mod tests {
         // The restarted node replays its log before serving.
         assert_eq!(create(&c.h(1), "a").await.unwrap().result, b"exists");
         assert_eq!(c.sms[&1].set(), BTreeSet::from(["a".to_string()]));
+    }
+
+    /// A state machine is told which entries a restart delivers a second
+    /// time: those committed before it, and on a first start none past the
+    /// founding snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_names_the_entries_it_replays() {
+        let mut c = Cluster::new(&[1], config);
+        c.leader().await;
+        assert_eq!(c.sms[&1].replaying_through(), Some(1), "a new log holds only its founding snapshot");
+        create(&c.h(1), "a").await.unwrap();
+        let last = create(&c.h(1), "b").await.unwrap();
+        c.stop(1);
+        c.start(1);
+        assert_eq!(c.sms[&1].replaying_through(), Some(last.index));
+        c.leader().await;
+        let next = create(&c.h(1), "c").await.unwrap();
+        assert!(next.index > last.index, "an entry of this run is past the replayed ones");
     }
 
     #[tokio::test(flavor = "multi_thread")]

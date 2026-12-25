@@ -123,8 +123,17 @@ pub struct MicroBatcherMetrics {
 /// path holds one, the worker holds the receiver.
 #[derive(Clone)]
 pub struct MicroBatcherHandle {
-    tx: mpsc::Sender<PendingEmbed>,
+    tx: mpsc::Sender<Queued>,
     metrics: Arc<MicroBatcherMetrics>,
+    index: Arc<HotVectorIndex>,
+}
+
+/// A record waiting to be embedded, with the index's cut mark when it was
+/// handed over: its vector is dropped if the partition was cut back to its
+/// offset meanwhile (a follower truncation), or its topic deleted.
+struct Queued {
+    item: PendingEmbed,
+    mark: u64,
 }
 
 impl MicroBatcherHandle {
@@ -132,7 +141,8 @@ impl MicroBatcherHandle {
     /// - `true` if the item was queued
     /// - `false` if the queue was full (item dropped; caller may log)
     pub fn enqueue(&self, item: PendingEmbed) -> bool {
-        match self.tx.try_send(item) {
+        let mark = self.index.cut_mark(&item.topic);
+        match self.tx.try_send(Queued { item, mark }) {
             Ok(()) => {
                 self.metrics.enqueued.fetch_add(1, Ordering::Relaxed);
                 chronik_monitoring::MetricsRecorder::record_hot_vector_enqueue(false);
@@ -174,24 +184,25 @@ pub fn start(
     embedder: Arc<dyn EmbeddingProvider>,
     index: Arc<HotVectorIndex>,
 ) -> (MicroBatcherHandle, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel::<PendingEmbed>(config.queue_size);
+    let (tx, rx) = mpsc::channel::<Queued>(config.queue_size);
     let metrics = Arc::new(MicroBatcherMetrics::default());
     let handle = MicroBatcherHandle {
         tx,
         metrics: Arc::clone(&metrics),
+        index: Arc::clone(&index),
     };
     let worker = tokio::spawn(run_worker(rx, config, embedder, index, metrics));
     (handle, worker)
 }
 
 async fn run_worker(
-    mut rx: mpsc::Receiver<PendingEmbed>,
+    mut rx: mpsc::Receiver<Queued>,
     config: MicroBatcherConfig,
     embedder: Arc<dyn EmbeddingProvider>,
     index: Arc<HotVectorIndex>,
     metrics: Arc<MicroBatcherMetrics>,
 ) {
-    let mut buf: Vec<PendingEmbed> = Vec::with_capacity(config.batch_size);
+    let mut buf: Vec<Queued> = Vec::with_capacity(config.batch_size);
     let mut ticker = interval(config.window);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -248,7 +259,7 @@ fn truncate_to_byte_budget(s: &str, max_bytes: usize) -> &str {
 }
 
 async fn flush(
-    buf: &mut Vec<PendingEmbed>,
+    buf: &mut Vec<Queued>,
     embedder: &dyn EmbeddingProvider,
     index: &HotVectorIndex,
     metrics: &Arc<MicroBatcherMetrics>,
@@ -264,7 +275,7 @@ async fn flush(
     let max_bytes = embedder.max_input_tokens().saturating_mul(2);
     let texts: Vec<&str> = batch
         .iter()
-        .map(|p| truncate_to_byte_budget(p.text.as_str(), max_bytes))
+        .map(|q| truncate_to_byte_budget(q.item.text.as_str(), max_bytes))
         .collect();
 
     let start = Instant::now();
@@ -330,24 +341,19 @@ async fn flush(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    for (pending, embedding) in batch.into_iter().zip(embeddings.embeddings) {
+    for (Queued { item: pending, mark }, embedding) in batch.into_iter().zip(embeddings.embeddings) {
         let produce_ts = pending.produce_timestamp_ms;
-        if let Err(e) = index
-            .add_vector(
-                &pending.topic,
-                pending.partition,
-                pending.offset,
-                embedding.vector,
-            )
-            .await
-        {
+        let added = index
+            .add_vector_since(&pending.topic, pending.partition, pending.offset, embedding.vector, mark)
+            .await;
+        if let Err(e) = &added {
             trace!(
                 topic = %pending.topic,
                 partition = pending.partition,
                 offset = pending.offset,
                 "hot vector add_vector failed: {}", e
             );
-        } else {
+        } else if let Ok(true) = added {
             metrics.vectors_added.fetch_add(1, Ordering::Relaxed);
             added_count += 1;
             // HP-3 Item 2: record visibility lag for this newly-added vector.
@@ -498,6 +504,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(idx.vector_count("t", 0).await, 2);
+    }
+
+    /// A record queued for embedding when its partition is cut back (a
+    /// follower truncation) is not added when its vector arrives.
+    #[tokio::test]
+    async fn a_record_queued_before_a_cut_is_not_added_after_it() {
+        let idx = index(4);
+        let embedder = Arc::new(FakeEmbedder { dims: 4, calls: AtomicUsize::new(0) });
+        let config = MicroBatcherConfig { batch_size: 1000, window: Duration::from_millis(200), queue_size: 100 };
+        let (h, _worker) = start(config, embedder, Arc::clone(&idx));
+        let pending = |offset: i64, text: &str| PendingEmbed {
+            topic: "t".into(),
+            partition: 0,
+            offset,
+            text: text.into(),
+            produce_timestamp_ms: 0,
+        };
+
+        assert!(h.enqueue(pending(0, "kept")));
+        assert!(h.enqueue(pending(1, "discarded")));
+        assert_eq!(idx.truncate("t", 0, 1).await, 0, "nothing embedded yet");
+        assert!(h.enqueue(pending(1, "the leader's")));
+
+        for _ in 0..100 {
+            if idx.vector_count("t", 0).await == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(idx.vector_count("t", 0).await, 2);
+        let held = idx.get_cached_vector("t", 0, 1).await.expect("offset 1");
+        assert_eq!(held[0], 't' as u32 as f32 / 1000.0, "the vector of the record written after the cut");
     }
 
     #[test]

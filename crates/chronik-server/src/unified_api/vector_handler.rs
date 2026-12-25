@@ -322,11 +322,12 @@ pub async fn search(
             // HP-2.5: merge hot vector hits if the hot path is wired + we have
             // a cached query embedding. The cache is populated by the cold path's
             // search_by_text call immediately above, so this piggybacks on it
-            // without a second embedding call.
-            if let (Some(hot_idx), Some(cache)) =
-                (&state.hot_vector_index, &state.embedding_cache)
+            // without a second embedding call. The hot index holds the default
+            // model's vectors, so only a search of that model reads it.
+            if let (Some(hot_idx), Some(cache), None) =
+                (&state.hot_vector_index, &state.embedding_cache, model_param)
             {
-                if let Some(qvec) = cache.get(&request.query).await {
+                if let Some(qvec) = cache.get(&chronik_columnar::QueryEmbeddingCache::key(&request.query)).await {
                     match hot_idx.search_topic(&topic, &qvec, search_k).await {
                         Ok(hot_hits) if !hot_hits.is_empty() => {
                             results = merge_hot_cold_results(
@@ -898,11 +899,12 @@ pub async fn hybrid_search(
     };
 
     // HP-2 follow-up C: merge hot vector hits into the hybrid vector side.
-    // Piggybacks on the query embedding cache populated by search_by_text above.
-    if let (Some(hot_idx), Some(cache)) =
-        (&state.hot_vector_index, &state.embedding_cache)
+    // Piggybacks on the query embedding cache populated by search_by_text above
+    // (default model only: those are the vectors the hot index holds).
+    if let (Some(hot_idx), Some(cache), None) =
+        (&state.hot_vector_index, &state.embedding_cache, request.model.as_ref())
     {
-        if let Some(qvec) = cache.get(&request.query).await {
+        if let Some(qvec) = cache.get(&chronik_columnar::QueryEmbeddingCache::key(&request.query)).await {
             if let Ok(hot_hits) = hot_idx.search_topic(&topic, &qvec, search_k).await {
                 if !hot_hits.is_empty() {
                     vector_results = merge_hot_cold_results(hot_hits, vector_results, search_k);

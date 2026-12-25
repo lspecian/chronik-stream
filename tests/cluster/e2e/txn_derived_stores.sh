@@ -133,6 +133,9 @@ stop() { kill "$1" $pid 2>/dev/null; wait $pid 2>/dev/null; }
 wal_files() { find "$D/wal/${1:-$T}" -name 'wal_*.log' -size +0 2>/dev/null | wc -l; }
 archives() { find "$D" -path "*$T*" \( -name '*.tar' -o -name '*.tar.gz' \) 2>/dev/null | wc -l; }
 parquet_files() { find "$D" -path "*$T*" -name '*.parquet' 2>/dev/null | wc -l; }
+# Highest offset the raw tier holds (raw segment names are <first>-<last>).
+raw_last() { find "$D" -path "*/segments/$T/0/*" -name '*.segment' 2>/dev/null | sed -E 's#.*/[0-9]+-([0-9]+)\.segment$#\1#' | sort -n | tail -1; }
+log_end() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic $T 2>/dev/null | awk -F: '{print $3}'; }
 # What a stop left in the WAL, and what the indexer said about it.
 wal_left() {
   [ "$(wal_files)" = 0 ] && return
@@ -238,9 +241,14 @@ sleep 45
 view "open across sealed segments" "c10 g2000 j2000 o10 p2 q2 r2 s2 t2"
 finish tx-i
 view "committed" "c10 g2000 i2000 j2000 k2000 o10 p2 q2 r2 s2 t2 u2"
-# The marker that ended tx-i may sit in a segment of its own (the indexer seals
-# an idle partition's segment): a segment without a record to show is
-# archived with the next one, so give it one.
+# The marker that ended tx-i sits last, in a segment of its own: one with no
+# record to show is archived with the next one, and its WAL file stays until
+# then. Its batches are in the raw tier meanwhile, also after a clean stop
+# (up to the first version of this change the WAL was their only copy).
+end=$(log_end)
+stop -TERM
+expect "after a clean stop the raw tier holds the log to its end (the marker)" "$(raw_last)" "$((end - 1))"
+start
 plain v 2
 stop -TERM
 expect "the stop archived the log (WAL files left)" "$(wal_files)" "0"; wal_left

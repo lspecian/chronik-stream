@@ -8,12 +8,18 @@
 //! end?" or "discard everything above X" must ask the archive too.
 //!
 //! The key is the index: listing the store answers for every partition this
-//! node holds. The metadata catalog is written only on the metadata leader, so
-//! on any other node it does not know the archive exists.
+//! node holds. Each raw segment also has a record in the node's metadata
+//! (`SegmentMetadata`, written by the indexer after the file), read where the
+//! store is not at hand (DescribeLogDirs, the vector catch-up, fetch when the
+//! store cannot be listed). Whatever removes a raw segment's file here removes
+//! its record with it ([`truncate_archive`], [`trim_archive_below`]); up to
+//! v2.23.10 nothing did, and a node's metadata listed every raw segment it had
+//! ever archived.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata};
 use tracing::{debug, info, warn};
 
 use crate::object_store::storage::ObjectStore;
@@ -57,30 +63,93 @@ fn internal(what: &str, e: impl std::fmt::Display) -> chronik_common::Error {
     chronik_common::Error::Internal(format!("{what}: {e}"))
 }
 
+/// Length of a v2 record batch's header, up to its records.
+const V2_BATCH_HEADER_BYTES: usize = 61;
+
+/// Whether `wire` is a v2 record batch with `batch`'s offsets, leader epoch
+/// and number of records: `batch` is still what decoding `wire` gives.
+fn wire_holds(batch: &crate::canonical_record::CanonicalRecord, wire: &[u8]) -> bool {
+    if wire.len() < V2_BATCH_HEADER_BYTES || wire[16] != 2 {
+        return false;
+    }
+    let i32_at = |at: usize| i32::from_be_bytes([wire[at], wire[at + 1], wire[at + 2], wire[at + 3]]);
+    let base_offset = i64::from_be_bytes(wire[..8].try_into().expect("8 bytes"));
+    let Some(last) = batch.records.last() else {
+        return false;
+    };
+    base_offset == batch.base_offset
+        && i64::from(i32_at(8)) + 12 == wire.len() as i64
+        && i32_at(12) == batch.partition_leader_epoch
+        && base_offset + i64::from(i32_at(23)) == last.offset
+        && i64::from(i32_at(57)) == batch.records.len() as i64
+}
+
+/// What a raw segment stores of `batch`. A batch decoded from a v2 wire batch
+/// holds its records three times: decoded, as the records section of the wire
+/// batch, and inside the whole wire batch a fetch returns. Records a producer
+/// compressed do not compress again, so they cost the segment their size a
+/// second time (#269). Only the wire batch is stored; [`whole`] decodes it
+/// again on read. A batch that is no longer what its wire bytes say (records
+/// trimmed off it), a v0/v1 message set and a batch built in memory are
+/// stored as they are.
+fn stored(batch: &crate::canonical_record::CanonicalRecord) -> std::borrow::Cow<'_, crate::canonical_record::CanonicalRecord> {
+    use crate::canonical_record::CanonicalRecord;
+    match batch.original_v2_wire_format.as_deref() {
+        Some(wire) if wire_holds(batch, wire) => std::borrow::Cow::Owned(CanonicalRecord {
+            base_offset: batch.base_offset,
+            partition_leader_epoch: batch.partition_leader_epoch,
+            producer_id: batch.producer_id,
+            producer_epoch: batch.producer_epoch,
+            base_sequence: batch.base_sequence,
+            is_transactional: batch.is_transactional,
+            is_control: batch.is_control,
+            compression: batch.compression,
+            timestamp_type: batch.timestamp_type,
+            base_timestamp: batch.base_timestamp,
+            max_timestamp: batch.max_timestamp,
+            records: Vec::new(),
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: Some(wire.to_vec()),
+        }),
+        _ => std::borrow::Cow::Borrowed(batch),
+    }
+}
+
+/// A batch as it was before [`stored`]: one that holds nothing but its v2
+/// wire batch is decoded from it.
+fn whole(batch: crate::canonical_record::CanonicalRecord) -> chronik_common::Result<crate::canonical_record::CanonicalRecord> {
+    match &batch.original_v2_wire_format {
+        Some(wire) if batch.records.is_empty() && batch.compressed_records_wire_bytes.is_none() => {
+            crate::canonical_record::CanonicalRecord::from_kafka_batch(wire)
+                .map_err(|e| internal("decode a raw segment's wire batch", e))
+        }
+        _ => Ok(batch),
+    }
+}
+
 /// A raw segment's bytes: the WAL's batches (bincode `Vec<CanonicalRecord>`,
-/// original wire bytes included) in compressed chunks of about
+/// each as [`stored`]) in compressed chunks of about
 /// [`RAW_SEGMENT_CHUNK_BYTES`] behind [`RAW_SEGMENT_CHUNKED_MAGIC`].
 pub fn encode_raw_segment(records: &[crate::canonical_record::CanonicalRecord]) -> chronik_common::Result<Vec<u8>> {
     let mut index = Vec::new();
     let mut body = Vec::new();
-    let mut start = 0;
-    let mut pending = 0u64;
-    for i in 0..records.len() {
-        pending += bincode::serialized_size(&records[i]).map_err(|e| internal("size raw segment batch", e))?;
+    let mut chunk = Vec::new();
+    let (mut pending, mut base_offset, mut last_offset) = (0u64, i64::MAX, i64::MIN);
+    for (i, batch) in records.iter().enumerate() {
+        let kept = stored(batch);
+        pending += bincode::serialized_size(kept.as_ref()).map_err(|e| internal("size raw segment batch", e))?;
+        base_offset = base_offset.min(batch.base_offset);
+        last_offset = last_offset.max(batch.last_offset());
+        chunk.push(kept);
         if pending >= RAW_SEGMENT_CHUNK_BYTES || i + 1 == records.len() {
-            let chunk = &records[start..=i];
-            let plain = bincode::serialize(chunk).map_err(|e| internal("serialize raw segment chunk", e))?;
+            let plain = bincode::serialize(&chunk).map_err(|e| internal("serialize raw segment chunk", e))?;
             let compressed = zstd::stream::encode_all(plain.as_slice(), RAW_SEGMENT_ZSTD_LEVEL)
                 .map_err(|e| internal("compress raw segment chunk", e))?;
-            index.push(RawChunk {
-                base_offset: chunk.iter().map(|c| c.base_offset).min().unwrap_or(0),
-                last_offset: chunk.iter().map(|c| c.last_offset()).max().unwrap_or(0),
-                offset: body.len() as u64,
-                len: compressed.len() as u64,
-            });
+            index.push(RawChunk { base_offset, last_offset, offset: body.len() as u64, len: compressed.len() as u64 });
             body.extend_from_slice(&compressed);
-            start = i + 1;
-            pending = 0;
+            chunk.clear();
+            (pending, base_offset, last_offset) = (0, i64::MAX, i64::MIN);
         }
     }
     let index = bincode::serialize(&index).map_err(|e| internal("serialize raw segment index", e))?;
@@ -119,7 +188,9 @@ fn parse_chunked_head(head: &[u8]) -> chronik_common::Result<Option<ChunkedHead>
 
 fn decode_chunk(compressed: &[u8]) -> chronik_common::Result<Vec<crate::canonical_record::CanonicalRecord>> {
     let plain = zstd::stream::decode_all(compressed).map_err(|e| internal("decompress raw segment chunk", e))?;
-    bincode::deserialize(&plain).map_err(|e| internal("deserialize raw segment chunk", e))
+    let batches: Vec<crate::canonical_record::CanonicalRecord> =
+        bincode::deserialize(&plain).map_err(|e| internal("deserialize raw segment chunk", e))?;
+    batches.into_iter().map(whole).collect()
 }
 
 /// Every batch of a raw segment.
@@ -368,14 +439,17 @@ pub async fn plan_archive_cut(
 /// straddling it is lowered here too, so the returned [`ArchiveCut::cut`] is
 /// authoritative. A follower that truncates a divergent log has to do this:
 /// otherwise its archive keeps the records it just discarded, the fetch tier
-/// serves them, and a restart reads its log end out of them.
+/// serves them, and a restart reads its log end out of them. The metadata
+/// records of the raw segments removed go with them.
 pub async fn truncate_archive(
     store: &dyn ObjectStore,
     segment_index: Option<&Arc<SegmentIndex>>,
+    metadata: &dyn MetadataStore,
     topic: &str,
     partition: i32,
     cut: i64,
 ) -> crate::object_store::errors::ObjectStoreResult<ArchiveCut> {
+    let recorded = recorded_segments(metadata, topic, partition).await;
     let ranges = archived_ranges(store, segment_index, topic, partition).await?;
     let cut = settle_cut(cut, &ranges);
     let mut removed = 0usize;
@@ -406,11 +480,9 @@ pub async fn truncate_archive(
     // must not be told about an abort this log no longer holds.
     crate::txn_state::cut(store, topic, partition, cut).await?;
 
-    let archived_end = list_archived_segments(store, topic, partition)
-        .await?
-        .iter()
-        .map(|s| s.last_offset + 1)
-        .max();
+    let left = list_archived_segments(store, topic, partition).await?;
+    forget_unheld(metadata, topic, partition, recorded, &left).await;
+    let archived_end = left.iter().map(|s| s.last_offset + 1).max();
 
     if removed > 0 {
         info!(
@@ -470,22 +542,37 @@ pub fn retention_start(
 
 /// Remove what the archive holds entirely below `start` (the partition's log
 /// start): raw segments, Tantivy and Parquet entries with their files and term
-/// filters. Anything that reaches `start` or beyond stays. Returns how many
-/// were removed.
+/// filters, and the metadata records of the raw segments. Anything that
+/// reaches `start` or beyond stays. Returns how many were removed.
 pub async fn trim_archive_below(
     store: &dyn ObjectStore,
     segment_index: Option<&Arc<SegmentIndex>>,
+    metadata: &dyn MetadataStore,
     topic: &str,
     partition: i32,
     start: i64,
 ) -> crate::object_store::errors::ObjectStoreResult<usize> {
     let mut removed = 0usize;
+    let recorded = recorded_segments(metadata, topic, partition).await;
+    let mut left = Vec::new();
+    let mut failed = None;
     for segment in list_archived_segments(store, topic, partition).await? {
-        if segment.last_offset >= start {
+        if segment.last_offset >= start || failed.is_some() {
+            left.push(segment);
             continue;
         }
-        store.delete(&segment.object_key).await?;
-        removed += 1;
+        match store.delete(&segment.object_key).await {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                failed = Some(e);
+                left.push(segment);
+            }
+        }
+    }
+    // The records of the files that went, whether or not all of them did.
+    forget_unheld(metadata, topic, partition, recorded, &left).await;
+    if let Some(e) = failed {
+        return Err(e);
     }
     // The whole copy is going (retention trims the transaction state itself,
     // and only for partitions that have one).
@@ -584,6 +671,59 @@ pub async fn archived_low_watermark(
     match (raw, indexed) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+/// The raw segments the node's metadata records for the partition.
+///
+/// Read it before listing the store. The indexer writes a segment's file, then
+/// its record, so a record read first whose file a later listing lacks is of
+/// a file that is gone, never of one just written.
+pub(crate) async fn recorded_segments(metadata: &dyn MetadataStore, topic: &str, partition: i32) -> Vec<SegmentMetadata> {
+    match metadata.list_segments(topic, Some(partition as u32)).await {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            debug!("archive: raw segment records of {}-{} unreadable: {}", topic, partition, e);
+            Vec::new()
+        }
+    }
+}
+
+/// Drop the records among `recorded` (see [`recorded_segments`]) of raw
+/// segments the store does not hold: `held` is the partition's listing, less
+/// what the caller removed. Returns how many went.
+///
+/// So the records follow the files wherever those are removed, and one a
+/// crash left behind (the file deleted, the process killed before its record
+/// was) goes with the partition's next removal or the next boot's file check.
+/// A failure is only logged: the files are what a removal is for, and the
+/// next one drops the record.
+pub(crate) async fn forget_unheld(
+    metadata: &dyn MetadataStore,
+    topic: &str,
+    partition: i32,
+    recorded: Vec<SegmentMetadata>,
+    held: &[ArchivedSegment],
+) -> usize {
+    let held: HashSet<(i64, i64)> = held.iter().map(|s| (s.base_offset, s.last_offset)).collect();
+    let gone: Vec<String> = recorded
+        .into_iter()
+        .filter(|r| !held.contains(&(r.start_offset, r.end_offset)))
+        .map(|r| r.segment_id)
+        .collect();
+    if gone.is_empty() {
+        return 0;
+    }
+    let n = gone.len();
+    match metadata.delete_segments(topic, partition as u32, gone).await {
+        Ok(()) => {
+            debug!("archive: {}-{}: {} raw segment record(s) dropped, their files are gone", topic, partition, n);
+            n
+        }
+        Err(e) => {
+            warn!("archive: {}-{}: {} raw segment record(s) not dropped: {}", topic, partition, n, e);
+            0
+        }
     }
 }
 
@@ -722,6 +862,98 @@ mod tests {
         Arc::from(ObjectStoreFactory::create(config).await.unwrap())
     }
 
+    /// `n` records of JSON as a producer sends them: one v2 wire batch,
+    /// decoded as the WAL's batches are.
+    fn produced(base: i64, n: i64, compression: CompressionType) -> CanonicalRecord {
+        let entries = (base..base + n)
+            .map(|o| CanonicalRecordEntry {
+                offset: o,
+                timestamp: 1_700_000_000_000 + o,
+                key: (o % 3 != 0).then(|| format!("key-{o}").into_bytes()),
+                value: (o % 7 != 0).then(|| {
+                    format!(r#"{{"n":{o},"level":"info","body":"request {o} answered in {} ms","trace":"{:032x}"}}"#, o % 900, o * 7919)
+                        .into_bytes()
+                }),
+                headers: vec![crate::canonical_record::RecordHeader { key: "h".into(), value: Some(vec![o as u8]) }],
+                attributes: 0,
+            })
+            .collect();
+        let mut built = CanonicalRecord::from_entries(entries, compression, TimestampType::CreateTime).unwrap();
+        built.partition_leader_epoch = 4;
+        let wire = built.to_kafka_batch().unwrap();
+        CanonicalRecord::from_kafka_batch(&wire).unwrap()
+    }
+
+    fn same(a: &[CanonicalRecord], b: &[CanonicalRecord]) -> bool {
+        bincode::serialize(a).unwrap() == bincode::serialize(b).unwrap()
+    }
+
+    /// Every batch reads back from a raw segment as it went in, whatever the
+    /// producer compressed it with: the records, the wire bytes a fetch
+    /// returns, the transaction fields.
+    #[test]
+    fn a_batch_reads_back_from_a_raw_segment_as_it_went_in() {
+        let codecs = [CompressionType::None, CompressionType::Gzip, CompressionType::Snappy, CompressionType::Lz4, CompressionType::Zstd];
+        let mut written: Vec<CanonicalRecord> =
+            codecs.iter().enumerate().map(|(i, c)| produced(i as i64 * 500, 500, *c)).collect();
+        // A transactional batch and its commit marker.
+        let mut entries = produced(2500, 20, CompressionType::Zstd);
+        entries.is_transactional = true;
+        entries.producer_id = 77;
+        entries.producer_epoch = 3;
+        entries.base_sequence = 40;
+        entries.original_v2_wire_format = None;
+        entries.compressed_records_wire_bytes = None;
+        written.push(CanonicalRecord::from_kafka_batch(&entries.to_kafka_batch().unwrap()).unwrap());
+        let mut marker = produced(2520, 1, CompressionType::None);
+        marker.is_transactional = true;
+        marker.is_control = true;
+        marker.producer_id = 77;
+        marker.producer_epoch = 3;
+        marker.original_v2_wire_format = None;
+        marker.compressed_records_wire_bytes = None;
+        written.push(CanonicalRecord::from_kafka_batch(&marker.to_kafka_batch().unwrap()).unwrap());
+        assert!(written[5].is_transactional && written[6].is_control && written[5].producer_id == 77);
+        // Batches that are not stored by their wire bytes alone: one built in
+        // memory, and one trimmed after it was decoded.
+        written.extend(batches(1).into_iter().map(|mut b| {
+            b.base_offset += 3000;
+            b.records.iter_mut().for_each(|r| r.offset += 3000);
+            b
+        }));
+        let mut trimmed = produced(4000, 50, CompressionType::Zstd);
+        trimmed.records.retain(|r| r.offset >= 4020);
+        written.push(trimmed);
+
+        let read = decode_raw_segment(&encode_raw_segment(&written).unwrap()).unwrap();
+        assert_eq!(read.len(), written.len());
+        for (r, w) in read.iter().zip(&written) {
+            assert!(same(std::slice::from_ref(r), std::slice::from_ref(w)), "batch at {} changed", w.base_offset);
+        }
+        assert_eq!(read[8].records.len(), 30, "a trimmed batch stays trimmed");
+        assert_eq!(read[4].to_kafka_batch().unwrap(), written[4].to_kafka_batch().unwrap());
+    }
+
+    /// Records a producer compressed are stored once (#269): the segment is
+    /// about the size of the wire batches, not twice that.
+    #[test]
+    fn a_compressed_batch_is_stored_once() {
+        for codec in [CompressionType::Zstd, CompressionType::Gzip, CompressionType::Snappy, CompressionType::Lz4] {
+            let written: Vec<CanonicalRecord> = (0..40).map(|b| produced(b * 500, 500, codec)).collect();
+            let wire: usize = written.iter().map(|b| b.original_v2_wire_format.as_ref().unwrap().len()).sum();
+            let segment = encode_raw_segment(&written).unwrap().len();
+            assert!(segment < wire + wire / 5, "{codec:?}: {segment} bytes for {wire} bytes of batches");
+            assert!(same(&decode_raw_segment(&encode_raw_segment(&written).unwrap()).unwrap(), &written));
+        }
+        // The chunk index still says which offsets each chunk holds.
+        let written: Vec<CanonicalRecord> = (0..40).map(|b| produced(b * 500, 500, CompressionType::None)).collect();
+        let segment = encode_raw_segment(&written).unwrap();
+        let (index, _) = parse_chunked_head(&segment).unwrap().unwrap().unwrap();
+        assert!(index.len() > 1, "several chunks");
+        assert_eq!((index[0].base_offset, index.last().unwrap().last_offset), (0, 19_999));
+        assert!(index.windows(2).all(|w| w[0].last_offset + 1 == w[1].base_offset));
+    }
+
     /// A fetch reads the WalIndexer's segment as its batches in offset order,
     /// whatever order they were written in.
     #[tokio::test]
@@ -738,6 +970,136 @@ mod tests {
         assert_eq!(read[1].records[5].value.as_deref(), written[1].records[5].value.as_deref());
     }
 
+    /// A partition's raw segments `ranges`, as the indexer leaves them: the
+    /// file, then its record in the metadata.
+    async fn archive_raw(store: &dyn ObjectStore, metadata: &dyn MetadataStore, topic: &str, partition: i32, ranges: &[(i64, i64)]) {
+        for &(lo, hi) in ranges {
+            let key = archived_segment_key(topic, partition, lo, hi);
+            store.put(&key, bytes::Bytes::from_static(b"raw")).await.unwrap();
+            metadata.persist_segment_metadata(record(topic, partition, lo, hi)).await.unwrap();
+        }
+    }
+
+    fn record(topic: &str, partition: i32, lo: i64, hi: i64) -> SegmentMetadata {
+        SegmentMetadata {
+            segment_id: format!("p{}-{}-{}", partition, lo, hi),
+            topic: topic.to_string(),
+            partition: partition as u32,
+            start_offset: lo,
+            end_offset: hi,
+            size: 3,
+            record_count: hi - lo + 1,
+            path: archived_segment_key(topic, partition, lo, hi),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    async fn recorded(metadata: &dyn MetadataStore, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        let mut ranges: Vec<(i64, i64)> = metadata
+            .list_segments(topic, Some(partition as u32))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.start_offset, s.end_offset))
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    async fn held(store: &dyn ObjectStore, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        list_archived_segments(store, topic, partition).await.unwrap().iter().map(|s| (s.base_offset, s.last_offset)).collect()
+    }
+
+    /// Retention and DeleteRecords: the records of the raw segments removed
+    /// go with the files, those of the segments kept and of another partition
+    /// stay. Up to v2.23.10 the files went and every record stayed.
+    #[tokio::test]
+    async fn a_trim_drops_the_records_of_the_segments_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9), (10, 19), (20, 29), (30, 39)]).await;
+        archive_raw(store.as_ref(), &metadata, "t", 1, &[(0, 9)]).await;
+
+        // 20 falls inside no segment; 25 inside 20-29, which stays whole.
+        for start in [20, 25] {
+            let removed = trim_archive_below(store.as_ref(), None, &metadata, "t", 0, start).await.unwrap();
+            assert_eq!(removed, if start == 20 { 2 } else { 0 });
+            assert_eq!(held(store.as_ref(), "t", 0).await, [(20, 29), (30, 39)]);
+            assert_eq!(recorded(&metadata, "t", 0).await, [(20, 29), (30, 39)]);
+        }
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9)], "another partition's records stay");
+
+        // A copy moved to other nodes: everything goes.
+        trim_archive_below(store.as_ref(), None, &metadata, "t", 0, i64::MAX).await.unwrap();
+        assert!(held(store.as_ref(), "t", 0).await.is_empty());
+        assert!(recorded(&metadata, "t", 0).await.is_empty());
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9)]);
+    }
+
+    /// A record whose file is already gone (left by a version that never
+    /// dropped one, or by a crash between the two) goes with the next trim of
+    /// its partition, whatever its id looks like and wherever its offsets lie.
+    #[tokio::test]
+    async fn a_trim_drops_records_left_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(20, 29), (30, 39)]).await;
+        for (lo, hi) in [(0, 9), (10, 19), (40, 49)] {
+            let mut left = record("t", 0, lo, hi);
+            left.segment_id = format!("{}-{}", lo, hi);
+            metadata.persist_segment_metadata(left).await.unwrap();
+        }
+        assert_eq!(recorded(&metadata, "t", 0).await.len(), 5);
+
+        assert_eq!(trim_archive_below(store.as_ref(), None, &metadata, "t", 0, 20).await.unwrap(), 0, "no file to remove");
+        assert_eq!(recorded(&metadata, "t", 0).await, [(20, 29), (30, 39)]);
+    }
+
+    /// A follower's truncation and a topic's deletion: the records at or
+    /// above the cut go with their files, a straddling segment's too.
+    #[tokio::test]
+    async fn a_cut_drops_the_records_of_the_segments_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9), (10, 19), (20, 29), (30, 39)]).await;
+        archive_raw(store.as_ref(), &metadata, "t", 1, &[(0, 9), (10, 19)]).await;
+
+        // 25 is inside 20-29: the cut settles at 20.
+        let cut = truncate_archive(store.as_ref(), None, &metadata, "t", 0, 25).await.unwrap();
+        assert_eq!((cut.cut, cut.archived_end, cut.removed), (20, Some(20), 2));
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+        assert_eq!(recorded(&metadata, "t", 1).await, [(0, 9), (10, 19)]);
+
+        // A deleted topic is cut at 0.
+        let cut = truncate_archive(store.as_ref(), None, &metadata, "t", 1, 0).await.unwrap();
+        assert_eq!((cut.archived_end, cut.removed), (None, 2));
+        assert!(recorded(&metadata, "t", 1).await.is_empty());
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+    }
+
+    /// The indexer writes a file, then its record. Records read before the
+    /// store was listed are judged against that listing, so the record of a
+    /// segment archived while a removal runs (not in what it read, or in the
+    /// listing if it is) is never taken for one whose file is gone.
+    #[tokio::test]
+    async fn only_records_read_before_the_listing_are_judged_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_store(dir.path()).await;
+        let metadata = chronik_common::metadata::InMemoryMetadataStore::new();
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(0, 9)]).await;
+        metadata.persist_segment_metadata(record("t", 0, 90, 99)).await.unwrap(); // no file
+
+        let before = recorded_segments(&metadata, "t", 0).await;
+        let listing = list_archived_segments(store.as_ref(), "t", 0).await.unwrap();
+        // Archived after the listing.
+        archive_raw(store.as_ref(), &metadata, "t", 0, &[(10, 19)]).await;
+
+        assert_eq!(forget_unheld(&metadata, "t", 0, before, &listing).await, 1);
+        assert_eq!(recorded(&metadata, "t", 0).await, [(0, 9), (10, 19)]);
+    }
 
     fn archived(base: i64, last: i64, size: u64, written_ms: u64) -> ArchivedSegment {
         ArchivedSegment {

@@ -44,9 +44,11 @@ pub mod udfs;
 pub mod topic_query;
 pub mod vector_index;
 pub mod vector_cache;
+mod vector_cuts;
 pub mod hot_buffer;
 pub mod live_parquet;
 mod derived;
+mod topk_keys_first;
 pub mod hot_cold_view;
 pub mod hot_vector_index;
 pub mod hot_vector_batcher;
@@ -57,7 +59,7 @@ pub mod partial_agg;
 
 // Re-exports
 pub use config::{ColumnarConfig, CompressionCodec, PartitioningStrategy};
-pub use schema::{kafka_message_schema, KafkaSchemaBuilder};
+pub use schema::{kafka_message_schema, with_nullable_value, KafkaSchemaBuilder};
 pub use writer::ParquetSegmentWriter;
 pub use reader::ParquetSegmentReader;
 pub use query_engine::{ColumnarQueryEngine, QueryEngineConfig, QueryResult};

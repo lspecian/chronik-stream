@@ -20,6 +20,8 @@ use dashmap::DashMap;
 use tokio::sync::RwLock;
 use tracing::{trace, warn};
 
+use crate::vector_cuts::CutLog;
+
 /// Distance metric for the hot vector index. Mirrors
 /// `vector_index::DistanceMetric` but is re-declared locally so the hot path
 /// crate has no cross-module dependency.
@@ -104,9 +106,20 @@ struct HotVectorPartition {
     offset_to_index: HashMap<i64, usize>,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
+    /// This partition's size, as reported to `chronik_memory_bytes`.
+    memory: chronik_monitoring::heap::Reported,
 }
 
 impl HotVectorPartition {
+    /// Report the bytes the vectors hold: each vector's floats, its slot in
+    /// `vectors` and its entry in `offset_to_index`.
+    fn report(&mut self) {
+        let per = self.config.dimensions * std::mem::size_of::<f32>()
+            + std::mem::size_of::<(i64, Vec<f32>)>()
+            + 2 * std::mem::size_of::<i64>();
+        self.memory.set(self.vectors.len() * per);
+    }
+
     fn new(topic: String, partition: i32, config: HotVectorConfig) -> Self {
         Self {
             topic,
@@ -115,6 +128,7 @@ impl HotVectorPartition {
             offset_to_index: HashMap::new(),
             min_offset: None,
             max_offset: None,
+            memory: chronik_monitoring::heap::Reported::new(chronik_monitoring::heap::Part::HotVector),
             config,
         }
     }
@@ -138,6 +152,7 @@ impl HotVectorPartition {
         self.offset_to_index.insert(offset, idx);
         self.min_offset = Some(self.min_offset.map_or(offset, |o| o.min(offset)));
         self.max_offset = Some(self.max_offset.map_or(offset, |o| o.max(offset)));
+        self.report();
         Ok(())
     }
 
@@ -187,6 +202,15 @@ impl HotVectorPartition {
     /// Drop all vectors with offset ≤ threshold. Rebuilds the linear vec in
     /// place — O(n) but bounded by `max_vectors_per_partition`.
     fn evict_up_to(&mut self, threshold: i64) -> usize {
+        self.keep(|offset| offset > threshold)
+    }
+
+    /// Drop all vectors with offset ≥ `end` (the log was cut back there).
+    fn drop_from(&mut self, end: i64) -> usize {
+        self.keep(|offset| offset < end)
+    }
+
+    fn keep(&mut self, keep: impl Fn(i64) -> bool) -> usize {
         let before = self.vectors.len();
         if before == 0 {
             return 0;
@@ -196,7 +220,7 @@ impl HotVectorPartition {
         let mut new_min: Option<i64> = None;
         let mut new_max: Option<i64> = None;
         for (offset, vec) in self.vectors.drain(..) {
-            if offset <= threshold {
+            if !keep(offset) {
                 continue;
             }
             new_map.insert(offset, new_vecs.len());
@@ -208,6 +232,7 @@ impl HotVectorPartition {
         self.offset_to_index = new_map;
         self.min_offset = new_min;
         self.max_offset = new_max;
+        self.report();
         before - self.vectors.len()
     }
 
@@ -233,6 +258,10 @@ impl HotVectorPartition {
 pub struct HotVectorIndex {
     partitions: DashMap<(String, i32), Arc<RwLock<HotVectorPartition>>>,
     config: HotVectorConfig,
+    /// What truncations and topic deletions removed, for embeds in flight
+    /// across them (see `vector_cuts`). A cut is recorded before it removes;
+    /// an add reads it under its partition's lock.
+    cuts: std::sync::Mutex<CutLog>,
 }
 
 impl HotVectorIndex {
@@ -240,6 +269,7 @@ impl HotVectorIndex {
         Self {
             partitions: DashMap::new(),
             config,
+            cuts: std::sync::Mutex::new(CutLog::default()),
         }
     }
 
@@ -273,6 +303,66 @@ impl HotVectorIndex {
         let mut guard = part.write().await;
         guard.add(offset, vector)?;
         Ok(())
+    }
+
+    /// The mark to take when a record is handed over for embedding, for
+    /// [`Self::add_vector_since`].
+    pub fn cut_mark(&self, topic: &str) -> u64 {
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).mark(topic)
+    }
+
+    /// Add the vector of a record handed over when the topic's mark was
+    /// `mark`. Returns false, adding nothing, when the partition was cut back
+    /// to its offset or below since then, or the topic deleted: the record it
+    /// was made from is gone.
+    pub async fn add_vector_since(
+        &self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        vector: Vec<f32>,
+        mark: u64,
+    ) -> Result<bool> {
+        let cut_away = || {
+            let cut = self.cuts.lock().unwrap_or_else(|e| e.into_inner()).cut_since(topic, partition, mark);
+            cut.is_some_and(|from| offset >= from)
+        };
+        // Before the partition is looked up, so a deleted topic gets no
+        // empty partition back; and again under its lock, which a cut takes
+        // to remove: either it sees this vector or this sees it.
+        if cut_away() {
+            return Ok(false);
+        }
+        let part = self.get_or_create(topic, partition);
+        let mut guard = part.write().await;
+        if cut_away() {
+            return Ok(false);
+        }
+        guard.add(offset, vector)?;
+        Ok(true)
+    }
+
+    /// The partition's log was cut back to `end` (a follower discarding a
+    /// divergent tail): drop the vectors at or above it, so they are neither
+    /// found nor taken over into the cold index for the records written
+    /// there next. Returns how many were dropped.
+    pub async fn truncate(&self, topic: &str, partition: i32, end: i64) -> usize {
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).record(topic, Some(partition), end);
+        let Some(part) = self.partitions.get(&(topic.to_string(), partition)).map(|e| e.clone()) else {
+            return 0;
+        };
+        let dropped = part.write().await.drop_from(end);
+        if dropped > 0 {
+            chronik_monitoring::MetricsRecorder::record_hot_vector_evict(dropped as u64);
+        }
+        dropped
+    }
+
+    /// The topic was deleted: drop its partitions. A topic created again
+    /// under the name starts empty.
+    pub fn forget_topic(&self, topic: &str) {
+        self.cuts.lock().unwrap_or_else(|e| e.into_inner()).record(topic, None, 0);
+        self.partitions.retain(|key, _| key.0 != topic);
     }
 
     pub async fn add_batch(
@@ -551,5 +641,59 @@ mod tests {
         assert!(hits.is_empty());
         assert_eq!(idx.evict_up_to("nope", 0, 10).await.unwrap(), 0);
         assert!(idx.get_cached_vector("nope", 0, 0).await.is_none());
+    }
+
+    /// A follower truncation: the vectors from the cut on go, and one still
+    /// being embedded for a discarded record is refused when it arrives.
+    #[tokio::test]
+    async fn a_cut_drops_the_vectors_from_its_offset_on_and_refuses_late_ones() {
+        let idx = HotVectorIndex::new(cfg(2));
+        for o in 0..10 {
+            idx.add_vector("t", 0, o, v(&[1.0, o as f32])).await.unwrap();
+            idx.add_vector("t", 1, o, v(&[1.0, o as f32])).await.unwrap();
+        }
+        let before = idx.cut_mark("t");
+
+        assert_eq!(idx.truncate("t", 0, 6).await, 4);
+        assert_eq!(idx.truncate("t", 0, 6).await, 0, "idempotent");
+        assert_eq!(idx.truncate("nope", 0, 6).await, 0);
+        assert_eq!(idx.vector_count("t", 0).await, 6);
+        assert_eq!(idx.vector_count("t", 1).await, 10, "other partitions untouched");
+        assert!(idx.get_cached_vector("t", 0, 5).await.is_some());
+        assert!(idx.get_cached_vector("t", 0, 6).await.is_none());
+        let hits = idx.search_partition("t", 0, &v(&[1.0, 9.0]), 10).await.unwrap();
+        assert!(hits.iter().all(|h| h.offset < 6), "{:?}", hits.iter().map(|h| h.offset).collect::<Vec<_>>());
+
+        // Handed over before the cut, embedded after it.
+        assert!(!idx.add_vector_since("t", 0, 7, v(&[0.0, 1.0]), before).await.unwrap());
+        assert!(idx.add_vector_since("t", 0, 5, v(&[0.0, 1.0]), before).await.unwrap(), "below the cut");
+        assert!(idx.add_vector_since("t", 1, 12, v(&[0.0, 1.0]), before).await.unwrap(), "another partition");
+        assert!(idx.get_cached_vector("t", 0, 7).await.is_none());
+        // Handed over after it: the leader's record at that offset.
+        assert!(idx.add_vector_since("t", 0, 7, v(&[0.0, 1.0]), idx.cut_mark("t")).await.unwrap());
+        assert_eq!(idx.get_cached_vector("t", 0, 7).await, Some(v(&[0.0, 1.0])));
+    }
+
+    /// A deleted topic's vectors were found by searches of a topic created
+    /// again under the name, and taken over by the indexer for its records.
+    #[tokio::test]
+    async fn a_deleted_topic_is_forgotten_and_nothing_embedded_for_it_comes_back() {
+        let idx = HotVectorIndex::new(cfg(2));
+        for p in 0..3 {
+            idx.add_vector("t", p, 0, v(&[1.0, 0.0])).await.unwrap();
+        }
+        idx.add_vector("t2", 0, 0, v(&[1.0, 0.0])).await.unwrap();
+        let before = idx.cut_mark("t");
+
+        idx.forget_topic("t");
+        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10).await.unwrap().is_empty());
+        assert!(idx.get_cached_vector("t", 1, 0).await.is_none());
+        assert_eq!(idx.vector_count("t2", 0).await, 1, "other topics untouched");
+
+        assert!(!idx.add_vector_since("t", 2, 1, v(&[1.0, 0.0]), before).await.unwrap());
+        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10).await.unwrap().is_empty());
+        // The topic created again starts empty and takes its own records.
+        assert!(idx.add_vector_since("t", 0, 0, v(&[0.0, 1.0]), idx.cut_mark("t")).await.unwrap());
+        assert_eq!(idx.get_cached_vector("t", 0, 0).await, Some(v(&[0.0, 1.0])));
     }
 }

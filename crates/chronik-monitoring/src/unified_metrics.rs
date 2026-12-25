@@ -207,6 +207,7 @@ pub struct UnifiedMetrics {
     pub search_remote_read_bytes_by_kind: std::sync::Mutex<Vec<(&'static str, u64)>>, // Those bytes by archive file kind
     pub search_range_cache_bytes: AtomicU64,    // Memory held by the block cache of ranged reads
     pub search_term_block_cache_bytes: AtomicU64, // Memory held by decoded term dictionary blocks
+    pub local_window_bytes: AtomicU64, // Bytes of archived files kept on local disk by the local window
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
     pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
@@ -428,6 +429,7 @@ impl UnifiedMetrics {
             search_remote_read_bytes_by_kind: std::sync::Mutex::new(Vec::new()),
             search_range_cache_bytes: AtomicU64::new(0),
             search_term_block_cache_bytes: AtomicU64::new(0),
+            local_window_bytes: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
             produce_memory_wait_ms: AtomicU64::new(0),
@@ -1035,6 +1037,10 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_search_term_block_cache_bytes Memory held by decoded term dictionary blocks\n");
         output.push_str("# TYPE chronik_search_term_block_cache_bytes gauge\n");
         output.push_str(&format!("chronik_search_term_block_cache_bytes {}\n", self.search_term_block_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_local_window_bytes Bytes of archived files this node keeps on local disk as well as in the object store (local.retention.*)\n");
+        output.push_str("# TYPE chronik_local_window_bytes gauge\n");
+        output.push_str(&format!("chronik_local_window_bytes {}\n", self.local_window_bytes.load(Ordering::Relaxed)));
+        self.render_memory(&mut output);
         output.push_str("# HELP chronik_produce_search_throttle_ms_total Produce time spent waiting for search headroom (searchable.throttle.enabled)\n");
         output.push_str("# TYPE chronik_produce_search_throttle_ms_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_ms_total {}\n", self.search_throttle_ms.load(Ordering::Relaxed)));
@@ -1628,6 +1634,9 @@ impl MetricsRecorder {
             *v = by_kind;
         }
     }
+    pub fn set_local_window_bytes(bytes: u64) {
+        global_metrics().local_window_bytes.store(bytes, Ordering::Relaxed);
+    }
     pub fn set_search_term_block_cache_bytes(bytes: u64) {
         global_metrics().search_term_block_cache_bytes.store(bytes, Ordering::Relaxed);
     }
@@ -1716,5 +1725,50 @@ impl MetricsRecorder {
         let m = global_metrics();
         m.hot_vector_visibility_lag_ms_sum.fetch_add(lag_ms, Ordering::Relaxed);
         m.hot_vector_visibility_lag_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl UnifiedMetrics {
+    /// `chronik_memory_bytes{part}`: what the heap holds and who holds it.
+    /// `heap` is every byte allocated and not freed; `allocator` what the
+    /// allocator holds from the system, and `freed_not_returned` the
+    /// difference (pages kept for reuse). Each other part is a holder's own
+    /// count; `other` is the heap no holder accounts for (requests and queries
+    /// running, decoded segments, connection buffers, everything else).
+    fn render_memory(&self, output: &mut String) {
+        use crate::heap;
+        let heap_bytes = heap::live_bytes();
+        if heap_bytes == 0 {
+            // Not counted in this process (no counting allocator installed).
+            return;
+        }
+        output.push_str("# HELP chronik_memory_bytes Heap memory of this process, by holder\n");
+        output.push_str("# TYPE chronik_memory_bytes gauge\n");
+        let mut line = |part: &str, bytes: u64| {
+            output.push_str(&format!("chronik_memory_bytes{{part=\"{}\"}} {}\n", part, bytes));
+        };
+        line("heap", heap_bytes);
+        if let Some(held) = heap::allocator_held_bytes() {
+            line("allocator", held);
+            line("freed_not_returned", held.saturating_sub(heap_bytes));
+        }
+        let mut known = 0u64;
+        for part in heap::Part::ALL {
+            let b = heap::part_bytes(part);
+            known += b;
+            line(part.name(), b);
+        }
+        for (name, b) in [
+            ("sql_hot_buffer", self.sql_hot_bytes.load(Ordering::Relaxed)),
+            ("sql_result_cache", self.sql_result_cache_bytes.load(Ordering::Relaxed)),
+            ("sql_remote_cache", self.sql_remote_cache_bytes.load(Ordering::Relaxed)),
+            ("search_result_cache", self.search_result_cache_bytes.load(Ordering::Relaxed)),
+            ("search_range_cache", self.search_range_cache_bytes.load(Ordering::Relaxed)),
+            ("search_term_block_cache", self.search_term_block_cache_bytes.load(Ordering::Relaxed)),
+        ] {
+            known += b;
+            line(name, b);
+        }
+        line("other", heap_bytes.saturating_sub(known));
     }
 }

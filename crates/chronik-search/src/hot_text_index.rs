@@ -98,7 +98,9 @@ pub struct HotHit {
     pub timestamp: i64,
     pub score: f32,
     pub key: Option<String>,
-    pub value: String,
+    /// `None` for a record without a value (a tombstone), as an archive hit
+    /// leaves it out; an empty value is `Some("")`.
+    pub value: Option<String>,
     /// Values of the request's sort keys (crate::sort), when it has any.
     pub sort: Option<Vec<serde_json::Value>>,
 }
@@ -367,7 +369,7 @@ impl HotSearchView {
                 .map_or(0, |t| t.into_timestamp_millis()),
             score,
             key: bytes(f.key),
-            value: bytes(f.value).unwrap_or_default(),
+            value: bytes(f.value),
             sort: None,
         })
     }
@@ -424,6 +426,8 @@ struct HotPartitionIndex {
     /// The index's directory, read raw (file footers included) by archive
     /// hand-offs ([`HotTextIndex::snapshot`]).
     raw: RamDirectory,
+    /// The directory's size, as reported to `chronik_memory_bytes`.
+    memory: chronik_monitoring::heap::Reported,
     doc_count: usize,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
@@ -488,6 +492,7 @@ impl HotPartitionIndex {
             last_add_produce_ts_ms: None,
             fields,
             raw,
+            memory: chronik_monitoring::heap::Reported::new(chronik_monitoring::heap::Part::HotText),
             doc_count: 0,
             min_offset: None,
             max_offset: None,
@@ -617,6 +622,9 @@ impl HotPartitionIndex {
     /// Returns whether there was pending work: a clean partition is a no-op, so
     /// the commit timer does not churn thousands of idle writers every tick.
     fn make_visible(&mut self) -> Result<bool> {
+        // Every tick, clean or not: merges and trims change the size between
+        // commits.
+        self.memory.set(self.raw.total_mem_usage());
         if !self.dirty {
             return Ok(false);
         }
@@ -1903,6 +1911,11 @@ mod tests {
     use super::*;
 
     fn make_doc(offset: i64, value: &str) -> HotDoc {
+        doc_of(offset, Some(value.as_bytes().to_vec()))
+    }
+
+    /// A record with this value, or without one (a tombstone).
+    fn doc_of(offset: i64, value: Option<Vec<u8>>) -> HotDoc {
         use chronik_storage::canonical_record::{CanonicalRecordEntry, CompressionType, TimestampType};
         let timestamp = 1_700_000_000_000 + offset;
         let batch = CanonicalRecord {
@@ -1921,7 +1934,7 @@ mod tests {
                 offset,
                 timestamp,
                 key: None,
-                value: Some(value.as_bytes().to_vec()),
+                value,
                 headers: vec![],
                 attributes: 0,
             }],
@@ -1930,6 +1943,23 @@ mod tests {
             original_v2_wire_format: None,
         };
         HotDoc::of_batch(batch).remove(0)
+    }
+
+    /// A hit of a record without a value has none, as its archive hit will;
+    /// an empty value is an empty string.
+    #[tokio::test]
+    async fn a_tombstone_hit_has_no_value() {
+        let idx = HotTextIndex::new(HotTextConfig::default());
+        let docs = vec![make_doc(0, "plain line"), doc_of(1, None), doc_of(2, Some(Vec::new()))];
+        idx.add_batch("t", 0, &docs).await.unwrap();
+        idx.commit("t", 0).await.unwrap();
+        let mut hits = idx
+            .search_topic_structured("t", |_, _| Ok(Box::new(tantivy::query::AllQuery)), 10)
+            .await
+            .unwrap();
+        hits.sort_by_key(|h| h.offset);
+        let values: Vec<Option<&str>> = hits.iter().map(|h| h.value.as_deref()).collect();
+        assert_eq!(values, vec![Some("plain line"), None, Some("")]);
     }
 
     #[tokio::test]
@@ -1993,7 +2023,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(by_field.len(), 1);
-        assert_eq!(by_field[0].value, r#"{"Body":"payment refused","n":1}"#);
+        assert_eq!(by_field[0].value.as_deref(), Some(r#"{"Body":"payment refused","n":1}"#));
     }
 
     /// Regression: a natural-language query carrying punctuation (parentheses,

@@ -116,10 +116,19 @@ impl ColumnarQueryEngine {
         // folds to a NULL literal (and answers `count(col)` from) before the
         // projection adapter can derive the column from `_value` (issue #73).
         // Row-group pruning from each file's own metadata is unaffected.
-        let session_config = SessionConfig::new()
+        let mut session_config = SessionConfig::new()
             .with_target_partitions(config.target_partitions)
             .with_batch_size(8192)
             .with_collect_statistics(false);
+        // Filters are applied while a Parquet file is decoded: the columns a
+        // filter reads first, the others only for the rows it keeps (#267).
+        // Without it every selected column of every row was decoded and then
+        // filtered, so a lookup of one ID cost as much as its `SELECT` list
+        // was wide, and `ORDER BY _timestamp DESC LIMIT n` (whose running
+        // top-n is such a filter) read every row's `_value`. A column a file
+        // lacks is computed from its `_value` inside the filter too
+        // (`ProjectingExprAdapter`).
+        session_config.options_mut().execution.parquet.pushdown_filters = true;
 
         let ctx = Self::context_with(session_config, Arc::default());
         if let Some(catalog) = ctx.catalog("datafusion") {
@@ -143,6 +152,7 @@ impl ColumnarQueryEngine {
                 .with_config(config)
                 .with_runtime_env(runtime)
                 .with_default_features()
+                .with_analyzer_rule(Arc::new(crate::topk_keys_first::TopKKeysFirst))
                 .with_physical_optimizer_rule(Arc::new(crate::derived::ShareMessageParsing))
                 .build(),
         )
@@ -337,7 +347,8 @@ impl ColumnarQueryEngine {
     /// `COUNT(*)` correct as the topic grows.
     ///
     /// `schema_sample_path` is read once to infer the table schema, so it must
-    /// point at an existing Parquet file for this topic.
+    /// point at an existing Parquet file for this topic. `_value` may be NULL
+    /// in the table whether or not the sample says so.
     ///
     /// `projected` are the topic's projected columns (issue #73). The table
     /// carries each one with its configured type whether or not the sample file
@@ -361,6 +372,10 @@ impl ColumnarQueryEngine {
             .infer_schema(&self.ctx.state(), &table_url)
             .await
             .map_err(|e| anyhow!("Failed to infer schema from '{}': {}", schema_sample_path, e))?;
+        // The sample may be a file from before a record without a value was
+        // stored as NULL: the table would say `_value` is never NULL, and
+        // `_value IS NULL` would be planned away as false for every file.
+        let schema = crate::schema::with_nullable_value(&schema);
         let schema = with_projected_columns(schema, projected);
 
         let provider = Arc::new(crate::live_parquet::LiveParquetTableProvider::new(
@@ -823,7 +838,7 @@ mod tests {
                 timestamp_ms: 1704067200000 + i as i64,
                 timestamp_type: 0,
                 key: Some(format!("key-{}", i).into_bytes()),
-                value: format!("value-{}", i).into_bytes(),
+                value: Some(format!("value-{}", i).into_bytes()),
                 headers: vec![],
                 embedding: None,
             })
@@ -1144,7 +1159,7 @@ mod tests {
                 timestamp_ms: 1704067200000 + start_offset + i as i64,
                 timestamp_type: 0,
                 key: Some(format!("key-{}", start_offset + i as i64).into_bytes()),
-                value: format!("value-{}", start_offset + i as i64).into_bytes(),
+                value: Some(format!("value-{}", start_offset + i as i64).into_bytes()),
                 headers: vec![],
                 embedding: None,
             })
