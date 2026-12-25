@@ -14,7 +14,8 @@ use std::sync::Arc;
 /// - `_timestamp`: Timestamp(Millisecond) (message timestamp)
 /// - `_timestamp_type`: Int8 (0=CreateTime, 1=LogAppendTime)
 /// - `_key`: Binary (nullable, message key)
-/// - `_value`: Binary (message value/payload)
+/// - `_value`: Binary (nullable, message value/payload; NULL for a record
+///   without one, a tombstone, which is not an empty value)
 /// - `_headers`: Map<String, Binary> (message headers)
 pub fn kafka_message_schema() -> Schema {
     Schema::new(vec![
@@ -28,7 +29,7 @@ pub fn kafka_message_schema() -> Schema {
         ),
         Field::new("_timestamp_type", DataType::Int8, false),
         Field::new("_key", DataType::Binary, true),
-        Field::new("_value", DataType::Binary, false),
+        Field::new("_value", DataType::Binary, true),
         // Every Parquet file written has these entry names; the converter sets them.
         Field::new(
             "_headers",
@@ -49,6 +50,23 @@ pub fn kafka_message_schema() -> Schema {
             true,
         ),
     ])
+}
+
+/// `schema` with `_value` able to hold NULL, as the writer declares it.
+///
+/// A Parquet file says for itself whether its `_value` may be NULL, and one
+/// written before a record without a value was stored as NULL says it may
+/// not. What reads several files as one table (a topic's SQL table, a merge)
+/// takes the wider of the two for all of them: a table that said "never NULL"
+/// would have `_value IS NULL` planned away as false.
+pub fn with_nullable_value(schema: &Arc<Schema>) -> Arc<Schema> {
+    let Some((at, field)) = schema.fields().find("_value") else { return schema.clone() };
+    if field.is_nullable() {
+        return schema.clone();
+    }
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    fields[at] = Arc::new(field.as_ref().clone().with_nullable(true));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Builder for creating extended schemas with additional columns.
@@ -209,10 +227,21 @@ mod tests {
     }
 
     #[test]
-    fn test_value_is_not_nullable() {
+    fn a_tombstone_has_no_value() {
         let schema = kafka_message_schema();
         let value_field = schema.field_with_name("_value").unwrap();
-        assert!(!value_field.is_nullable());
+        assert!(value_field.is_nullable());
+        let old = Arc::new(Schema::new(vec![
+            Field::new("_offset", DataType::Int64, false),
+            Field::new("_value", DataType::Binary, false),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let now = with_nullable_value(&old);
+        assert!(now.field_with_name("_value").unwrap().is_nullable());
+        assert!(!now.field_with_name("_offset").unwrap().is_nullable());
+        assert_eq!(now.fields().len(), 3);
+        // Already so: the same schema, not a copy.
+        assert!(Arc::ptr_eq(&with_nullable_value(&now), &now));
     }
 
     #[test]
