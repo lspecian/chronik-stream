@@ -7,7 +7,10 @@
 # (an AND search counted records holding any one word), `match_phrase`,
 # `prefix`, `wildcard` and `regexp` were refused, and a `term` on a JSON
 # string matched every value holding its words (`frontend` also found
-# `frontend-proxy`); `x.keyword` is now the exact value.
+# `frontend-proxy`); `x.keyword` is now the exact value. Up to v2.23.10 a
+# `term` on a record field (`offset`, `partition`) returned no hits once the
+# records were archived (the count was right): an archive's term filter holds
+# text terms only, and the term's absence from it skipped every archive.
 #
 # 1,200 log-shaped JSON records over 3 partitions, RF3: record i has body
 # template i%6 and service (i/6)%5. Each query's expected count is computed
@@ -36,6 +39,10 @@ count() { # query-json -> hits.total.value
   curl -s -m 60 -X POST "localhost:6092/$T/_search" -H 'Content-Type: application/json' \
     -d "{\"query\":$1,\"size\":0,\"track_total_hits\":true}" \
     | grep -o '"total":{"value":[0-9]*' | grep -o '[0-9]*$'
+}
+page() { # query-json -> hits a page of 10 returns
+  curl -s -m 60 -X POST "localhost:6092/$T/_search" -H 'Content-Type: application/json' \
+    -d "{\"query\":$1,\"size\":10}" | grep -o '"_id":' | wc -l
 }
 # want <body templates, e.g. "0 1 3"> [service] -> records with one of those bodies (and that service)
 want() { awk -v set=" $1 " -v svc="${2:-}" '
@@ -89,6 +96,11 @@ CASES=(
   'negation|{"bool":{"must":[{"match":{"Body":"failed"}}],"must_not":[{"match":{"Body":"cache"}}]}}|0 1 3|'
   'date range, ISO without zone|{"range":{"Timestamp":{"gte":"2025-09-23T00:05:00","lte":"2025-09-23T00:10:00"}}}|0 1 2 3 4 5|@300-600'
   'date range filter beside match|{"bool":{"must":[{"match":{"Body":"failed"}}],"filter":[{"range":{"Timestamp":{"gte":"2025-09-23T00:00:00Z","lt":"2025-09-23T00:10:00Z"}}}]}}|0 1 2 3|@0-599'
+  # Terms of record fields: one record per partition holds offset 7; offset 0 is
+  # records 0, 400 and 800, of which 0 and 800 say "failed".
+  'term on the offset|{"term":{"offset":7}}||=3'
+  'term on the partition|{"term":{"partition":1}}||=400'
+  'offset filter beside match|{"bool":{"must":[{"match":{"Body":"failed"}}],"filter":[{"term":{"offset":0}}]}}||=2'
 )
 
 round() { # label
@@ -96,7 +108,9 @@ round() { # label
   for c in "${CASES[@]}"; do
     IFS='|' read -r name query bodies svc <<<"$c"
     local expected
-    if [[ "$svc" == @* ]]; then
+    if [[ "$svc" == =* ]]; then
+      expected=${svc#=}
+    elif [[ "$svc" == @* ]]; then
       IFS=- read -r lo hi <<<"${svc#@}"
       expected=$(within "$bodies" "$lo" "$hi")
     elif [ "$svc" = frontend+proxy ]; then
@@ -105,6 +119,9 @@ round() { # label
       expected=$(want "$bodies" "$svc")
     fi
     expect "$name" "$(count "$query")" "$expected"
+    # The page of hits takes another way than the count: it asks each
+    # archive's term filter first.
+    [[ "$svc" == =* ]] && expect "$name, page of hits" "$(page "$query")" "$((expected < 10 ? expected : 10))"
   done
 }
 

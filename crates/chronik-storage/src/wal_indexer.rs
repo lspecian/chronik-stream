@@ -2839,7 +2839,7 @@ impl WalIndexer {
                         TimestampType::LogAppendTime => 1,
                     },
                     key: entry.key.clone(),
-                    value: entry.value.clone().unwrap_or_default(),
+                    value: entry.value.clone(),
                     headers: entry.headers.iter()
                         .map(|h| (h.key.clone(), h.value.clone()))
                         .collect(),
@@ -2912,7 +2912,7 @@ impl WalIndexer {
             // Every record of the flush: a sample decided a field's type by
             // which records it happened to hold, and the stored type is
             // permanent (#218). Inference reads only each value's top level.
-            let sample_values: Vec<&[u8]> = kafka_records.iter().map(|r| r.value.as_slice()).collect();
+            let sample_values: Vec<&[u8]> = kafka_records.iter().filter_map(|r| r.value.as_deref()).collect();
             if let Some(inferred) = InferredJsonSchema::infer(&sample_values, 64) {
                 topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, &inferred).await;
             }
@@ -4208,6 +4208,24 @@ mod tests {
                         headers: vec![],
                         attributes: 0,
                     },
+                    // A record without a value (a tombstone), and one with
+                    // an empty value.
+                    CanonicalRecordEntry {
+                        offset: 3,
+                        timestamp: now + 200,
+                        key: Some(b"k1".to_vec()),
+                        value: None,
+                        headers: vec![],
+                        attributes: 0,
+                    },
+                    CanonicalRecordEntry {
+                        offset: 4,
+                        timestamp: now + 200,
+                        key: Some(b"k2".to_vec()),
+                        value: Some(Vec::new()),
+                        headers: vec![],
+                        attributes: 0,
+                    },
                 ],
                 compressed_records_wire_bytes: None,
                 original_v1_wire_format: None,
@@ -4225,7 +4243,7 @@ mod tests {
         ).await.unwrap();
 
         assert!(bytes_written > 0);
-        assert_eq!(max_offset, 2);
+        assert_eq!(max_offset, 4);
 
         // Verify JSON schema was persisted to topic config
         let updated_topic = metadata_store.get_topic("json-test-topic").await.unwrap().unwrap();
@@ -4269,7 +4287,23 @@ mod tests {
         // Verify row count from Parquet metadata
         let metadata = reader.read_metadata(&parquet_path).unwrap();
         let total_rows: i64 = metadata.row_groups().iter().map(|rg| rg.num_rows()).sum();
-        assert_eq!(total_rows, 3, "Expected 3 rows in Parquet file");
+        assert_eq!(total_rows, 5, "Expected 5 rows in Parquet file");
+
+        // The tombstone is stored as NULL, the empty value as a value; neither
+        // has a projected column.
+        assert!(schema.field_with_name("_value").unwrap().is_nullable());
+        let nulls = |name: &str| -> u64 {
+            metadata
+                .row_groups()
+                .iter()
+                .flat_map(|rg| rg.columns())
+                .filter(|c| c.column_path().string() == name)
+                .map(|c| c.statistics().and_then(|s| s.null_count_opt()).expect("null counts are written"))
+                .sum()
+        };
+        assert_eq!(nulls("_value"), 1, "only the tombstone");
+        assert_eq!(nulls("user_id"), 2, "the tombstone and the empty value");
+        assert_eq!(nulls("_key"), 0);
     }
 
     /// #41: re-flushing a range already in cold must not write a second,

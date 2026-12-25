@@ -4,6 +4,8 @@
 # Usage: run_all.sh <binary> <label>
 # Needs: KAFKA_HOME (a Kafka distribution), kcat and a JDK, passwordless sudo
 # (wal_write_failure mounts a tmpfs).
+# OLD_BIN=<a v2.23.10 binary> lets sql_null_value also read Parquet written before
+# its fix; without it that part is left out.
 # Logs go to tests/cluster/data/e2e/<label>/.
 # Each check starts and stops the local 3-node cluster (tests/cluster/), so
 # nothing else may use it meanwhile.
@@ -112,6 +114,7 @@ run sql_view_race "$E2E/sql_view_race.sh" "$BIN" "$LABEL"
 run sql_offsets_in_order "$E2E/sql_offsets_in_order.sh" "$BIN" "$LABEL"
 run sql_query_isolated "$E2E/sql_query_isolated.sh" "$BIN" "$LABEL"
 run sql_row_cap_truncated "$E2E/sql_row_cap_truncated.sh" "$BIN" "$LABEL"
+run sql_null_value "$E2E/sql_null_value.sh" "$BIN" "$LABEL"
 run columnar_merge "$E2E/columnar_merge.sh" "$BIN" "$LABEL"
 run columnar_backfill "$E2E/columnar_backfill.sh" "$BIN" "$LABEL"
 run columnar_settings "$E2E/columnar_settings.sh" "$BIN" "$LABEL"
