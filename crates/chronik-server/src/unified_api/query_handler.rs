@@ -206,7 +206,7 @@ impl BackendAdapter for ServerBackendAdapter {
             .ok_or_else(|| BackendError::NotAvailable("Embedding provider not configured".into()))?;
 
         // Embed query text (with cache check)
-        let cache_key = query.trim().to_lowercase();
+        let cache_key = chronik_columnar::QueryEmbeddingCache::key(query);
         let query_vector = if let Some(ref cache) = self.state.embedding_cache {
             if let Some(cached) = cache.get(&cache_key).await {
                 chronik_monitoring::MetricsRecorder::record_embedding_cache_operation("hit");

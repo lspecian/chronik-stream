@@ -15,5 +15,5 @@ pub mod fetcher;
 pub mod protocol;
 
 pub use fetcher::{
-    LocalArchive, ReplicaFetcher, ReplicaFetcherConfig,
+    LocalArchive, LocalVectors, ReplicaFetcher, ReplicaFetcherConfig,
 };

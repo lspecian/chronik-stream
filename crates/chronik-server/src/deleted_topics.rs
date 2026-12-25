@@ -56,6 +56,11 @@ impl TopicPurge {
         // Its vector indexes too: left behind they were listed by
         // `/_vector/topics` forever, and a topic recreated under the same name
         // would have served the old one's vectors.
+        // The in-memory ones first: the indexer takes a record's vector from
+        // there when it has one.
+        if let Some(indexer) = &self.columnar {
+            indexer.forget_hot_topic(topic).await;
+        }
         if let Some(vectors) = &self.vectors {
             match vectors.clear_topic_with_snapshots(topic).await {
                 Ok(n) if n > 0 => info!("Deleted topic {}: removed its vector index ({} vectors)", topic, n),
@@ -137,8 +142,16 @@ impl TopicPurge {
                 0
             }
         };
+        // As a cut at 0: out of the snapshots at once, and a pass still
+        // embedding the copy's records adds nothing back.
         let vectors = match &self.vectors {
-            Some(v) => v.drop_below(topic, partition, i64::MAX).await,
+            Some(v) => match v.truncate(topic, partition, 0).await {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("{}-{}: vectors of a copy this node no longer holds: {}", topic, partition, e);
+                    0
+                }
+            },
             None => 0,
         };
         if let Some(indexer) = &self.columnar {

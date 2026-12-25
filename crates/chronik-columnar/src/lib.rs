@@ -44,6 +44,7 @@ pub mod udfs;
 pub mod topic_query;
 pub mod vector_index;
 pub mod vector_cache;
+mod vector_cuts;
 pub mod hot_buffer;
 pub mod live_parquet;
 mod derived;
