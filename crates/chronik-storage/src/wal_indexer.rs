@@ -678,7 +678,18 @@ impl WalIndexer {
             buffer.forget_partition(topic, partition);
         }
         if let Some(index) = self.hot_vector_index.read().await.as_ref() {
-            let _ = index.evict_up_to(topic, partition, i64::MAX).await;
+            index.truncate(topic, partition, 0).await;
+        }
+    }
+
+    /// Forget a deleted topic's vectors in the hot vector index. Left there
+    /// they were found by searches of a topic recreated under the name, kept
+    /// its records at those offsets out (an offset held is skipped), and were
+    /// taken over into its index by the indexer, which asks the hot index for
+    /// an offset's vector before it embeds.
+    pub async fn forget_hot_topic(&self, topic: &str) {
+        if let Some(index) = self.hot_vector_index.read().await.as_ref() {
+            index.forget_topic(topic);
         }
     }
 
@@ -2047,7 +2058,10 @@ impl WalIndexer {
         };
 
         // Collect vector embedding work for concurrent processing after the main loop
-        let mut vector_work_items: Vec<(TopicPartition, Vec<CanonicalRecord>)> = Vec::new();
+        // With the vector index's cut mark, taken under the archive lock the
+        // records were read under: embedding runs after it is released, and a
+        // truncation since then makes the index leave out what it cut.
+        let mut vector_work_items: Vec<(TopicPartition, Vec<CanonicalRecord>, u64)> = Vec::new();
 
         // RP-1.1: highest offset this segment carries per partition, so the
         // retention interlock below can ask whether followers have it yet.
@@ -2290,7 +2304,8 @@ impl WalIndexer {
             // STEP 2c: Collect vector embedding work for concurrent processing
             // v2.4.0: Defer embedding to run concurrently across partitions
             if let Some(records) = records_for_vector {
-                vector_work_items.push((tp.clone(), records));
+                let cut_mark = vector_index_manager.cut_mark(&tp.topic);
+                vector_work_items.push((tp.clone(), records, cut_mark));
             } else {
                 debug!(
                     topic = %tp.topic,
@@ -2316,7 +2331,7 @@ impl WalIndexer {
 
             if vector_work_items.len() == 1 || max_partition_concurrency <= 1 {
                 // Serial: single partition or concurrency disabled
-                for (tp, records) in vector_work_items {
+                for (tp, records, cut_mark) in vector_work_items {
                     match Self::process_vector_embeddings(
                         config,
                         metadata_store,
@@ -2324,6 +2339,7 @@ impl WalIndexer {
                         &tp,
                         records,
                         hot_vec_for_reuse.clone(),
+                        cut_mark,
                     ).await {
                         Ok(embeddings_generated) => {
                             info!(
@@ -2349,7 +2365,7 @@ impl WalIndexer {
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(max_partition_concurrency));
                 let mut join_set = tokio::task::JoinSet::new();
 
-                for (tp, records) in vector_work_items {
+                for (tp, records, cut_mark) in vector_work_items {
                     let permit = semaphore.clone().acquire_owned().await
                         .map_err(|e| Error::Internal(format!("Semaphore closed: {}", e)))?;
                     let config = config.clone();
@@ -2365,6 +2381,7 @@ impl WalIndexer {
                             &tp,
                             records,
                             hot_vec_for_task,
+                            cut_mark,
                         ).await;
                         drop(permit);
                         (tp, result)
@@ -3129,9 +3146,10 @@ impl WalIndexer {
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
         hot_vector_index: Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>,
+        cut_mark: u64,
     ) -> Result<usize> {
         Self::process_vector_embeddings_with_model(
-            config, metadata_store, vector_index_manager, tp, canonical_records, None, hot_vector_index,
+            config, metadata_store, vector_index_manager, tp, canonical_records, None, hot_vector_index, cut_mark,
         ).await
         .map(|o| o.embedded)
     }
@@ -3141,6 +3159,11 @@ impl WalIndexer {
     /// When `model_id` is Some, vectors are stored under that model's index
     /// (enabling multi-model A/B testing and re-embedding). When None, the
     /// default model is used.
+    ///
+    /// `cut_mark` is the vector index's mark (`VectorIndexManager::cut_mark`)
+    /// from before the records were read: vectors of offsets the partition
+    /// was cut back to since are left out (counted in `EmbedOutcome::cut`).
+    #[allow(clippy::too_many_arguments)]
     async fn process_vector_embeddings_with_model(
         _config: &WalIndexerConfig,
         metadata_store: &Arc<dyn MetadataStore>,
@@ -3149,6 +3172,7 @@ impl WalIndexer {
         canonical_records: Vec<CanonicalRecord>,
         model_id: Option<&str>,
         hot_vector_index: Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>,
+        cut_mark: u64,
     ) -> Result<EmbedOutcome> {
         if canonical_records.is_empty() {
             return Ok(EmbedOutcome::default());
@@ -3244,10 +3268,12 @@ impl WalIndexer {
             Arc::clone(vector_index_manager),
             vector_config.batch_size,
             vector_config.embedding_concurrency,
-        );
-        if let Some(hot) = hot_vector_index {
-            pipeline = pipeline.with_hot_vector_index(hot);
+        )
+        .since_cut(cut_mark);
+        if let Some(hot) = &hot_vector_index {
+            pipeline = pipeline.with_hot_vector_index(Arc::clone(hot));
         }
+        let last_offset = texts.iter().map(|(offset, _)| *offset).max();
 
         // Process messages through the pipeline (model-aware when specified)
         match pipeline.process_messages_for_model(&tp.topic, tp.partition, texts, model_id).await {
@@ -3271,7 +3297,30 @@ impl WalIndexer {
                         "records not embedded (provider error); the vector catch-up retries them from the log"
                     );
                 }
-                Ok(EmbedOutcome { texts: text_count, embedded: stats.embedded, failed: stats.failed })
+                if stats.cut_away > 0 {
+                    info!(
+                        topic = %tp.topic,
+                        partition = tp.partition,
+                        vectors = stats.cut_away,
+                        "vectors not added: their records were removed while they were embedded"
+                    );
+                }
+                // The index holds these records now (those the provider failed
+                // were not in the hot index either): the hot one lets go of
+                // them. It did so only when a search archive of the partition
+                // committed, so for a topic that is not searchable never, and
+                // each partition kept its newest vectors twice, up to the trim
+                // limit. Not after a cut: these offsets may be other records'.
+                if let (Some(hot), Some(last), None, 0) = (&hot_vector_index, last_offset, model_id, stats.cut_away) {
+                    match hot.evict_up_to(&tp.topic, tp.partition, last).await {
+                        Ok(evicted) if evicted > 0 => {
+                            debug!(topic = %tp.topic, partition = tp.partition, evicted, "hot vectors evicted: the index holds them")
+                        }
+                        Ok(_) => {}
+                        Err(e) => debug!(topic = %tp.topic, partition = tp.partition, "hot vector eviction failed: {}", e),
+                    }
+                }
+                Ok(EmbedOutcome { texts: text_count, embedded: stats.embedded, failed: stats.failed, cut: stats.cut_away })
             }
             Err(e) => {
                 error!(
@@ -3466,12 +3515,15 @@ impl WalIndexer {
     /// Embed `records` of a vector-enabled topic into its default-model index,
     /// skipping offsets the index already holds. Used by the vector catch-up
     /// (chronik-server `vector_catchup`), which re-reads from the log what the
-    /// seal-time pass failed to embed or never saw.
+    /// seal-time pass failed to embed or never saw. `cut_mark` is
+    /// `vector_index_manager().cut_mark(topic)` from before the records were
+    /// read from the log.
     pub async fn embed_records(
         &self,
         topic: &str,
         partition: i32,
         records: Vec<CanonicalRecord>,
+        cut_mark: u64,
     ) -> Result<EmbedOutcome> {
         let tp = TopicPartition::new(topic.to_string(), partition);
         let hot_vec = self.hot_vector_index.read().await.clone();
@@ -3483,6 +3535,7 @@ impl WalIndexer {
             records,
             None,
             hot_vec,
+            cut_mark,
         )
         .await
     }
@@ -3586,6 +3639,7 @@ impl WalIndexer {
             }
 
             // Read raw segment from object store
+            let cut_mark = self.vector_index_manager.cut_mark(topic);
             let data = match self.object_store.get(&segment.path).await {
                 Ok(d) => d,
                 Err(e) => {
@@ -3633,6 +3687,7 @@ impl WalIndexer {
                 canonical_records,
                 model_id,
                 hot_vec,
+                cut_mark,
             ).await {
                 Ok(outcome) => {
                     let embeddings_generated = outcome.embedded;
@@ -3683,6 +3738,9 @@ pub struct EmbedOutcome {
     pub embedded: usize,
     /// Texts not embedded: provider errors, or no provider at all.
     pub failed: usize,
+    /// Vectors made and not added: the partition was cut back to their
+    /// offsets (or the topic deleted) after the records were read.
+    pub cut: usize,
 }
 
 /// Statistics for a vector embedding backfill operation

@@ -476,6 +476,16 @@ pub struct ReplicaFetcher {
     /// This node's archive (raw segments, plus the Tantivy/Parquet index).
     /// A truncation cuts it with the WAL; see `truncate_partition`.
     archive: Option<LocalArchive>,
+    /// This node's vector indexes. A truncation cuts them with the log.
+    vectors: Option<LocalVectors>,
+}
+
+/// This node's embeddings of the log's records, by offset: the index the
+/// indexer writes and snapshots, and the in-memory one produce feeds.
+#[derive(Clone)]
+pub struct LocalVectors {
+    pub index: Arc<chronik_columnar::VectorIndexManager>,
+    pub hot: Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>,
 }
 
 /// Where this node keeps what the WAL indexer moved out of the WAL.
@@ -516,6 +526,7 @@ impl ReplicaFetcher {
             batches_applied: Arc::new(AtomicU64::new(0)),
             fetch_errors: Arc::new(AtomicU64::new(0)),
             archive: None,
+            vectors: None,
         })
     }
 
@@ -539,6 +550,19 @@ impl ReplicaFetcher {
             inner.archive = Some(archive);
         } else {
             warn!("ReplicaFetcher already shared; archive not attached");
+        }
+        self
+    }
+
+    /// Attach this node's vector indexes, so a truncation removes the
+    /// embeddings of the records it discards: left behind they were found by
+    /// `/_vector` searches and kept the leader's records at those offsets from
+    /// being embedded at all.
+    pub fn with_vectors(mut self: Arc<Self>, vectors: LocalVectors) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.vectors = Some(vectors);
+        } else {
+            warn!("ReplicaFetcher already shared; vector indexes not attached");
         }
         self
     }
@@ -1374,6 +1398,23 @@ impl ReplicaFetcher {
         let lock = self.wal_manager.archive_lock(topic, partition);
         let _archiving = lock.lock().await;
 
+        // Vectors first, and at the offset the logs part at: an embedding is
+        // found by its offset, and from here on the offsets get the leader's
+        // records. The cut is on disk before the log's, so no crash in between
+        // leaves vectors of records the log no longer holds. (The log itself
+        // may be cut lower, at a segment or batch boundary; the records
+        // between are the leader's too and their vectors stay.)
+        let diverged_at = target;
+        if let Err(e) = self.cut_vectors(topic, partition, diverged_at).await {
+                    error!(
+                        "{}-{}: could not cut the vector index at {}: {}. Replication of this \
+                         partition is stalled until it can.",
+                        topic, partition, target, e
+                    );
+                    self.fetch_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
         // An archived segment is removed whole, so one straddling the target
         // moves the cut down to its base; the WAL must be cut there too.
         let target = match &self.archive {
@@ -1471,6 +1512,16 @@ impl ReplicaFetcher {
             None => None,
         };
 
+        // Once more now that the log is cut: work that read the discarded
+        // records in between (an embedding pass does not hold this lock while
+        // the provider answers) took its mark after the first cut and would
+        // add their vectors. The first cut is the one a crash must not lose;
+        // this one only has to reach memory, a failed snapshot is written
+        // again by the next periodic one.
+        if let Err(e) = self.cut_vectors(topic, partition, diverged_at).await {
+            warn!("{}-{}: vector index snapshot after the cut at {}: {}", topic, partition, diverged_at, e);
+        }
+
         // The log may end below the target: a target inside a batch takes that
         // whole batch. Resume from where it actually ends — the end of the WAL,
         // or of the archive when the indexer has reclaimed the WAL below the
@@ -1521,6 +1572,24 @@ impl ReplicaFetcher {
             topic, partition, new_end, outcome.segments_deleted, outcome.bytes_discarded,
             archive_removed
         );
+    }
+
+    /// Remove the vectors of `(topic, partition)`'s records from `from` on,
+    /// from the hot index and from the indexer's (in memory and on disk).
+    async fn cut_vectors(&self, topic: &str, partition: i32, from: i64) -> anyhow::Result<()> {
+        let Some(vectors) = &self.vectors else { return Ok(()) };
+        let hot = match &vectors.hot {
+            Some(hot) => hot.truncate(topic, partition, from).await,
+            None => 0,
+        };
+        let removed = vectors.index.truncate(topic, partition, from).await?;
+        if removed + hot > 0 {
+            info!(
+                "{}-{}: removed the vectors of the records from offset {} on ({} indexed, {} hot)",
+                topic, partition, from, removed, hot
+            );
+        }
+        Ok(())
     }
 
     /// Build one Fetch covering every partition this leader owns.
@@ -2466,6 +2535,62 @@ mod tests {
             1,
             "epoch history must survive a cut that did not remove its only entry"
         );
+    }
+
+    /// The vectors embedded from the discarded records go with them, from the
+    /// indexer's index (its snapshot included) and from the hot one: found by
+    /// their offsets, they would answer for the leader's records written there
+    /// next, which are not embedded while the index holds the offset.
+    #[tokio::test]
+    async fn a_divergent_tail_takes_its_vectors_with_it() {
+        use chronik_columnar::hot_vector_index::{HotDistanceMetric, HotVectorConfig, HotVectorIndex};
+        use chronik_columnar::{HnswIndexConfig, VectorEntry, VectorIndexConfig, VectorIndexManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (topic, partition) = ("orders", 0);
+        let addr = spawn_epoch_leader(60).await;
+        let (fetcher, _state, wal) = follower_with_log(dir.path(), topic, partition, 100, 0, &addr).await;
+
+        let index = Arc::new(VectorIndexManager::new(VectorIndexConfig {
+            base_path: dir.path().join("vectors"),
+            ..Default::default()
+        }));
+        index.register_topic(topic, HnswIndexConfig { dimensions: 2, ..Default::default() }).await;
+        let hot = Arc::new(HotVectorIndex::new(HotVectorConfig {
+            max_vectors_per_partition: 1000,
+            dimensions: 2,
+            metric: HotDistanceMetric::Cosine,
+        }));
+        for p in [partition, 1] {
+            let entries = (0..100)
+                .map(|o| VectorEntry { offset: o, vector: vec![1.0, o as f32], text_preview: None })
+                .collect();
+            index.add_vectors(topic, p, entries).await.unwrap();
+            for o in 0..100 {
+                hot.add_vector(topic, p, o, vec![1.0, o as f32]).await.unwrap();
+            }
+        }
+        let fetcher = fetcher.with_vectors(LocalVectors { index: Arc::clone(&index), hot: Some(Arc::clone(&hot)) });
+
+        let mut connection = LeaderConnection::new(addr);
+        let followed = vec![FollowedPartition { topic: topic.to_string(), partition, leader: 1 }];
+        fetcher.reconcile_with_leader(&mut connection, &followed).await.expect("reconciliation should succeed");
+
+        assert_eq!(readable_offsets(&wal, topic, partition).await, (0..60).collect::<Vec<_>>());
+        assert_eq!(index.embedded_offsets(topic, partition).await, (0..60u64).collect::<Vec<_>>());
+        assert_eq!(hot.vector_count(topic, partition).await, 60);
+        assert!(hot.get_cached_vector(topic, partition, 59).await.is_some());
+        assert!(hot.get_cached_vector(topic, partition, 60).await.is_none());
+        assert_eq!(index.embedded_offsets(topic, 1).await.len(), 100, "another partition keeps its vectors");
+        assert_eq!(hot.vector_count(topic, 1).await, 100);
+
+        // On disk too: the node may stop before the next periodic snapshot.
+        let reloaded = VectorIndexManager::new(VectorIndexConfig {
+            base_path: dir.path().join("vectors"),
+            ..Default::default()
+        });
+        reloaded.load_all_indexes().await.unwrap();
+        assert_eq!(reloaded.embedded_offsets(topic, partition).await, (0..60u64).collect::<Vec<_>>());
     }
 
     /// The common case — caught up, or behind. Nothing may be touched.

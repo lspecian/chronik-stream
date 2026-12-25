@@ -36,6 +36,13 @@ pub struct QueryEmbeddingCache {
 }
 
 impl QueryEmbeddingCache {
+    /// The key a query's embedding by the default model is kept under. Every
+    /// reader must use it: the hot vector index was searched with the query
+    /// as typed, so a query with a capital letter found no hot vector.
+    pub fn key(query_text: &str) -> String {
+        query_text.trim().to_lowercase()
+    }
+
     /// Create a new cache with the given capacity and TTL.
     pub fn new(max_entries: usize, ttl: Duration) -> Self {
         Self {
