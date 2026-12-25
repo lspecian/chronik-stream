@@ -16,7 +16,7 @@ fn record(offset: i64, json: &str) -> KafkaRecord {
         timestamp_ms: 1_783_393_767_978,
         timestamp_type: 0,
         key: None,
-        value: json.as_bytes().to_vec(),
+        value: Some(json.as_bytes().to_vec()),
         headers: vec![],
         embedding: None,
     }

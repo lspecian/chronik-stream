@@ -203,7 +203,7 @@ GET /_sql/describe/orders
     {"name": "_timestamp", "data_type": "Timestamp(Millisecond, Some(\"UTC\"))", "nullable": false},
     {"name": "_timestamp_type", "data_type": "Int8", "nullable": false},
     {"name": "_key", "data_type": "Binary", "nullable": true},
-    {"name": "_value", "data_type": "Binary", "nullable": false},
+    {"name": "_value", "data_type": "Binary", "nullable": true},
     {"name": "order_id", "data_type": "Utf8", "nullable": true},
     {"name": "amount", "data_type": "Float64", "nullable": true}
   ]
@@ -224,12 +224,17 @@ Every row carries the Kafka envelope:
 | `_timestamp` | Timestamp(ms, UTC) | No | Record timestamp |
 | `_timestamp_type` | Int8 | No | 0 = CreateTime, 1 = LogAppendTime |
 | `_key` | Binary | Yes | Record key |
-| `_value` | Binary | No | Record value, exactly as produced |
+| `_value` | Binary | Yes | Record value, exactly as produced; NULL for a record without one (a tombstone), which is not an empty value |
 | `_headers` | Map<Utf8, Binary> | Yes | Headers (`{topic}_cold` only) |
 
 plus the topic's **projected columns**, described next. `{topic}` is the
 unified table (recent records from the hot buffer plus Parquet);
 `{topic}_hot` and `{topic}_cold` are its two halves.
+
+A tombstone's projected columns are NULL, as are those of an empty value or
+any other that is not JSON. `WHERE _value IS NULL` finds the
+tombstones; `COUNT(_value)` leaves them out. (Up to v2.23.10 a tombstone was
+stored as an empty value; one already in a Parquet file stays so.)
 
 ### Projected Columns
 

@@ -4,6 +4,8 @@
 # Usage: run_all.sh <binary> <label>
 # Needs: KAFKA_HOME (a Kafka distribution), kcat and a JDK, passwordless sudo
 # (wal_write_failure mounts a tmpfs).
+# OLD_BIN=<a v2.23.10 binary> lets sql_null_value also read Parquet written before
+# its fix; without it that part is left out.
 # Logs go to tests/cluster/data/e2e/<label>/.
 # Each check starts and stops the local 3-node cluster (tests/cluster/), so
 # nothing else may use it meanwhile.
@@ -52,6 +54,7 @@ run archive_merge "$E2E/archive_merge.sh" "$BIN" "$LABEL"
 run archive_merge_crash "$E2E/archive_merge_crash.sh" "$BIN" "$LABEL"
 run archive_merge_tiers "$E2E/archive_merge_tiers.sh" "$BIN" "$LABEL"
 run raw_segment_chunks "$E2E/raw_segment_chunks.sh" "$BIN" "$LABEL"
+run raw_segment_one_copy "$E2E/raw_segment_one_copy.sh" "$BIN" "$LABEL"
 run epoch_without_history "$E2E/epoch_without_history.sh" "$BIN" "$LABEL"
 run epoch_trim "$E2E/epoch_trim.sh" "$BIN" "$LABEL"
 run replica_missing_history "$E2E/replica_missing_history.sh" "$BIN" "$LABEL"
@@ -76,6 +79,9 @@ run search_throttle "$E2E/search_throttle.sh" "$BIN" "$LABEL"
 run retention "$E2E/retention.sh" "$BIN" "$LABEL"
 run retention_cluster "$E2E/retention_cluster.sh" "$BIN" "$LABEL"
 run retention_merged "$E2E/retention_merged.sh" "$BIN" "$LABEL"
+run segment_metadata_cleanup "$E2E/segment_metadata_cleanup.sh" "$BIN" "$LABEL"
+run segment_metadata_truncation "$E2E/segment_metadata_truncation.sh" "$BIN" "$LABEL"
+run recreated_topic_restart "$E2E/recreated_topic_restart.sh" "$BIN" "$LABEL"
 run storage_stats "$E2E/storage_stats.sh" "$BIN" "$LABEL"
 run projected_columns "$E2E/projected_columns.sh" "$BIN" "$LABEL"
 run sql_column_types "$E2E/sql_column_types.sh" "$BIN" "$LABEL"
@@ -113,6 +119,7 @@ run sql_view_race "$E2E/sql_view_race.sh" "$BIN" "$LABEL"
 run sql_offsets_in_order "$E2E/sql_offsets_in_order.sh" "$BIN" "$LABEL"
 run sql_query_isolated "$E2E/sql_query_isolated.sh" "$BIN" "$LABEL"
 run sql_row_cap_truncated "$E2E/sql_row_cap_truncated.sh" "$BIN" "$LABEL"
+run sql_null_value "$E2E/sql_null_value.sh" "$BIN" "$LABEL"
 run columnar_merge "$E2E/columnar_merge.sh" "$BIN" "$LABEL"
 run columnar_backfill "$E2E/columnar_backfill.sh" "$BIN" "$LABEL"
 run columnar_settings "$E2E/columnar_settings.sh" "$BIN" "$LABEL"

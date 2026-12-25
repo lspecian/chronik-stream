@@ -1469,6 +1469,7 @@ impl ReplicaFetcher {
             Some(archive) => match chronik_storage::archive::truncate_archive(
                 archive.store.as_ref(),
                 archive.index.as_ref(),
+                self.metadata_store.as_ref(),
                 topic,
                 partition,
                 target,

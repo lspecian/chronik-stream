@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use crate::config::ColumnarConfig;
 use crate::projection::ColumnSpec;
+use crate::schema::with_nullable_value;
 use crate::writer::ParquetSegmentWriter;
 
 /// Where a source file's bytes are: on local disk, or already fetched (from
@@ -78,9 +79,12 @@ pub fn parquet_schema_of_tail(tail: &Bytes, file_size: u64) -> Result<std::resul
 }
 
 /// Whether two files can be merged: the same columns, of the same types, in
-/// the same order (schema metadata aside).
+/// the same order (schema metadata aside). Whether `_value` may be NULL is
+/// not part of it: a file written before a record without a value was stored
+/// as NULL says it may not, the ones after it that it may, and the file
+/// merged from both says it may ([`layout`]).
 pub fn same_columns(a: &SchemaRef, b: &SchemaRef) -> bool {
-    a.fields() == b.fields()
+    with_nullable_value(a).fields() == with_nullable_value(b).fields()
 }
 
 /// Whether the messages of a file with these columns can be parsed: it has
@@ -111,11 +115,13 @@ pub fn lacks_columns(file: &Schema, columns: &[ColumnSpec]) -> bool {
 /// that projects `columns`: its own that are no projected column, in their
 /// order, then the projected ones as the writer lays them out. A file written
 /// with the topic's present config has this layout already. A file without
-/// messages to compute a column from keeps its own.
+/// messages to compute a column from keeps its own. `_value` may be NULL, as
+/// the writer declares it, whatever the file says.
 pub fn layout(file: &SchemaRef, columns: &[ColumnSpec]) -> SchemaRef {
     if !has_messages(file) {
         return file.clone();
     }
+    let file = &with_nullable_value(file);
     let mut fields: Vec<FieldRef> =
         file.fields().iter().filter(|f| !columns.iter().any(|c| c.name == *f.name())).cloned().collect();
     fields.extend(columns.iter().map(|c| Arc::new(c.arrow_field())));
@@ -173,7 +179,9 @@ pub fn merge_parquet(
     columns: &[ColumnSpec],
 ) -> Result<MergedParquet> {
     let first = sources.first().ok_or_else(|| anyhow!("nothing to merge"))?;
-    let schema = parquet_schema(first)?;
+    // What every source is read as: the first one's columns, `_value` able to
+    // hold NULL whichever of them says so.
+    let schema = with_nullable_value(&parquet_schema(first)?);
     let written = layout(&schema, columns);
     let offset_column = schema.index_of("_offset").ok();
     if log_start > 0 && offset_column.is_none() {
@@ -419,6 +427,67 @@ mod tests {
         let schema = parquet_schema(&MergeSource::File(no_messages)).unwrap();
         assert!(!lacks_columns(&schema, &specs()));
         assert!(same_columns(&schema, &layout(&schema, &specs())));
+    }
+
+    /// A file of `_offset` and `_value` from `from`, its `_value` declared
+    /// able to hold NULL or not.
+    fn values(dir: &Path, name: &str, from: i64, values: Vec<Option<&[u8]>>, nullable: bool) -> PathBuf {
+        let fields = vec![Field::new("_offset", DataType::Int64, false), Field::new("_value", DataType::Binary, nullable)];
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(from..from + values.len() as i64)),
+            Arc::new(BinaryArray::from(values)),
+        ];
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let path = dir.join(name);
+        ParquetSegmentWriter::new((*batch.schema()).clone(), ColumnarConfig::default()).write_to_file(&[batch], &path).unwrap();
+        path
+    }
+
+    /// Files written when `_value` could not be NULL merge with the ones
+    /// written since, in either order, and a tombstone stays NULL, an empty
+    /// value empty, and neither has a projected column.
+    #[test]
+    fn files_from_before_values_could_be_null_merge_with_the_ones_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = values(dir.path(), "before.parquet", 0, vec![Some(br#"{"n":1}"#), Some(b"")], false);
+        let after = values(dir.path(), "after.parquet", 2, vec![Some(br#"{"n":3}"#), None, Some(b"")], true);
+        let (sb, sa) = (
+            parquet_schema(&MergeSource::File(before.clone())).unwrap(),
+            parquet_schema(&MergeSource::File(after.clone())).unwrap(),
+        );
+        assert!(!sb.field_with_name("_value").unwrap().is_nullable() && sa.field_with_name("_value").unwrap().is_nullable());
+        assert!(same_columns(&sb, &sa) && same_columns(&sa, &sb));
+
+        let n = [ColumnSpec::new("n", ColumnType::Int64, &["/n"])];
+        for (name, sources, want, want_n) in [
+            (
+                "ba.parquet",
+                vec![before.clone(), after.clone()],
+                vec![Some(br#"{"n":1}"#.as_slice()), Some(b""), Some(br#"{"n":3}"#), None, Some(b"")],
+                vec![Some(1), None, Some(3), None, None],
+            ),
+            (
+                "ab.parquet",
+                vec![after.clone(), before.clone()],
+                vec![Some(br#"{"n":3}"#.as_slice()), None, Some(b""), Some(br#"{"n":1}"#), Some(b"")],
+                vec![Some(3), None, None, Some(1), None],
+            ),
+            ("b.parquet", vec![before.clone()], vec![Some(br#"{"n":1}"#.as_slice()), Some(b"")], vec![Some(1), None]),
+        ] {
+            let out = dir.path().join(name);
+            let sources: Vec<MergeSource> = sources.into_iter().map(MergeSource::File).collect();
+            let merged = merge_parquet(&sources, &out, &ColumnarConfig::default(), 0, &n).unwrap();
+            assert_eq!(merged.rows, want.len(), "{name}");
+            let batch = read(&out);
+            assert!(batch.schema_ref().field_with_name("_value").unwrap().is_nullable(), "{name}");
+            let got = batch.column(1).as_any().downcast_ref::<BinaryArray>().unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want, "{name}");
+            let got_n = batch.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(got_n.iter().collect::<Vec<_>>(), want_n, "{name}");
+            // Merged with either kind again.
+            let written = parquet_schema(&MergeSource::File(out)).unwrap();
+            assert!(same_columns(&written, &layout(&sb, &n)) && same_columns(&written, &layout(&sa, &n)));
+        }
     }
 
     #[test]

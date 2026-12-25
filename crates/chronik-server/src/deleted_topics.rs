@@ -5,7 +5,10 @@
 //! ([`purge_topic`], run from the catalog's deletion event). A node that
 //! installs a catalog snapshot taken after a delete never sees that event, so
 //! a sweep also looks for archives of topics the catalog does not know and
-//! removes them the same way ([`start_sweep`]).
+//! deletes them here the same way ([`start_sweep`]). The same goes for a
+//! deletion the node stopped before acting on: a restart applies the catalog
+//! log again without announcing its deletions a second time (the log may go on
+//! to create the topic again).
 //!
 //! The sweep is careful about what "deleted" means: it runs only while this
 //! node's catalog is caught up (a node behind would not know a topic created
@@ -43,8 +46,12 @@ pub struct TopicPurge {
     pub produce_handler: Arc<ProduceHandler>,
     pub vectors: Option<Arc<chronik_columnar::VectorIndexManager>>,
     /// Removes the topic's Parquet files (its catalogue entries are gone by
-    /// the time this runs).
+    /// the time this runs), and forgets which of its WAL segments it indexed.
     pub columnar: Option<Arc<chronik_storage::WalIndexer>>,
+    /// The node-local metadata: the records of the raw segments removed go
+    /// with their files. Applying a topic's deletion to it runs
+    /// [`TopicPurge::purge_topic`] (wired where this is built).
+    pub metadata: Arc<dyn MetadataStore>,
 }
 
 impl TopicPurge {
@@ -53,6 +60,9 @@ impl TopicPurge {
     pub async fn purge_topic(&self, topic: &str) -> usize {
         self.produce_handler.forget_topic(topic);
         self.wal_manager.cleanup_topic(topic).await;
+        if let Some(indexer) = &self.columnar {
+            indexer.forget_wal_segments(topic, None).await;
+        }
         // Its vector indexes too: left behind they were listed by
         // `/_vector/topics` forever, and a topic recreated under the same name
         // would have served the old one's vectors.
@@ -90,8 +100,15 @@ impl TopicPurge {
             // flight re-archives what this removes.
             let lock = self.wal_manager.archive_lock(topic, *partition);
             let _archiving = lock.lock().await;
-            match chronik_storage::archive::truncate_archive(self.store.as_ref(), self.index.as_ref(), topic, *partition, 0)
-                .await
+            match chronik_storage::archive::truncate_archive(
+                self.store.as_ref(),
+                self.index.as_ref(),
+                self.metadata.as_ref(),
+                topic,
+                *partition,
+                0,
+            )
+            .await
             {
                 Ok(cut) => removed += cut.removed,
                 Err(e) => warn!("Deleted topic {}: could not remove the archive of partition {}: {}", topic, partition, e),
@@ -104,6 +121,17 @@ impl TopicPurge {
             partitions.len()
         );
         removed
+    }
+
+    /// Handle a topic the catalog no longer has as the deletion this node
+    /// never acted on: the node-local records of the topic go as a deletion's
+    /// do (offsets, raw segment and Parquet records), and applying that runs
+    /// [`Self::purge_topic`] for its data.
+    pub async fn delete_unseen(&self, topic: &str) {
+        if let Err(e) = self.metadata.delete_topic(topic).await {
+            warn!("Deleted topic {}: could not drop its node-local records, removing its data alone: {}", topic, e);
+            self.purge_topic(topic).await;
+        }
     }
 
     /// Remove this node's copy of one partition it is no longer a replica of
@@ -130,6 +158,7 @@ impl TopicPurge {
         let removed = match chronik_storage::archive::trim_archive_below(
             self.store.as_ref(),
             self.index.as_ref(),
+            self.metadata.as_ref(),
             topic,
             partition,
             i64::MAX,
@@ -155,6 +184,7 @@ impl TopicPurge {
             None => 0,
         };
         if let Some(indexer) = &self.columnar {
+            indexer.forget_wal_segments(topic, Some(partition)).await;
             indexer.forget_hot_partition(topic, partition).await;
         }
         self.produce_handler.forget_partition(topic, partition).await;
@@ -287,7 +317,7 @@ pub fn start_sweep(
                     );
                 }
                 for topic in &doomed {
-                    purge.purge_topic(topic).await;
+                    purge.delete_unseen(topic).await;
                 }
                 // What was removed needs no second look; what is newly absent
                 // waits for the next pass.

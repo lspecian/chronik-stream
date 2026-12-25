@@ -1940,6 +1940,7 @@ impl IntegratedKafkaServerBuilder {
             produce_handler,
             vectors: self.wal_indexer.as_ref().map(|indexer| indexer.vector_index_manager().clone()),
             columnar: self.wal_indexer.clone(),
+            metadata: metadata.clone(),
         };
         let runtime = tokio::runtime::Handle::current();
 

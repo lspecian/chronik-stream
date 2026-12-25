@@ -8,7 +8,8 @@
 # from the old log end. Checks, on the 3-node local cluster with the sweep
 # every 5 s:
 #   - "dr" (1 partition) is written on node 2 until it has archived segments,
-#     then moved to node 3: node 2's WAL directory, raw segments and catalogue
+#     then moved to node 3: node 2's WAL directory, raw segments (their
+#     metadata records with them, which stayed up to v2.23.10) and catalogue
 #     entries for it go, node 3 serves every record;
 #   - the partition is moved back to node 2: it copies the whole log again
 #     from offset 0 (every record readable from node 2 as leader, the end
@@ -47,6 +48,10 @@ end_offset() { timeout 30 kcat -Q -b $B -t $T:0:-1 2>/dev/null | awk '{ print $N
 wal_dirs() { ls -d $N2/wal/$T/0 2>/dev/null | wc -l; }
 raw_segments() { find $N2/segments -path "*/segments/$T/0/*" -type f 2>/dev/null | wc -l; }
 catalogued() { grep -o "\"topic\": \"$T\"" $N2/segment_index.json 2>/dev/null | wc -l; }
+listed() { # bytes of the raw segments node 2's metadata lists for the partition (DescribeLogDirs)
+  timeout 30 "$KAFKA_HOME/bin/kafka-log-dirs.sh" --bootstrap-server localhost:9093 --describe --broker-list 2 --topic-list $T 2>/dev/null \
+    | grep '^{' | jq -r --arg p "$T-0" '[.brokers[].logDirs[].partitions[]? | select(.partition == $p) | .size] | add // 0'
+}
 cleanup() { ./tests/cluster/stop.sh >/dev/null 2>&1; rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -72,6 +77,7 @@ done
 expect "node 2 removed its WAL of $T" "$(wal_dirs)" "0"
 expect "node 2 removed its raw segments of $T" "$(raw_segments)" "0"
 expect "node 2 removed its catalogue entries of $T" "$(catalogued)" "0"
+expect "node 2's metadata lists no raw segment of $T" "$(listed)" "0"
 expect "node 2 logged the removal" \
   "$(grep -c "$T-0: this node is no longer a replica" tests/cluster/logs/node2.log 2>/dev/null)" "1"
 

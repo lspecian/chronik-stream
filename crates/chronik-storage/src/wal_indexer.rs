@@ -1311,10 +1311,7 @@ impl WalIndexer {
                     // Parquet write failed must be retried on the next run.
                     if stats.errors == errors_before {
                         if let Some(size) = segment_sizes.get(segment_id) {
-                            indexed_segments
-                                .write()
-                                .await
-                                .insert(segment_id.clone(), IndexedSegment { size: *size, awaiting_replicas });
+                            Self::remember_indexed(wal_manager, indexed_segments, segment_id, *size, awaiting_replicas).await;
                         }
                         // A clean pass clears the backoff. The next failure
                         // starts from one attempt again, so a segment that
@@ -1832,10 +1829,48 @@ impl WalIndexer {
                     }
                 }
             }
-            if let Some(done) = indexed_segments.write().await.get_mut(&segment_id) {
-                done.awaiting_replicas.clear();
-            }
+            // Its file is gone (or changed): see `remember_indexed`.
+            indexed_segments.write().await.remove(&segment_id);
         }
+    }
+
+    /// Remember a segment indexed without errors, so that later runs leave it
+    /// alone, for as long as its sealed file stays in the WAL (it waits for
+    /// followers, or deletion is off). One whose file this run deleted is
+    /// not remembered: it cannot be picked again, and its id comes back. A
+    /// topic deleted and created again numbers its segments from 0, and up to
+    /// v2.23.10 the entry of the old topic's segment made the indexer skip the
+    /// new topic's segment of the same number and size, until a restart: its
+    /// records were never archived (no raw segment, search archive or Parquet)
+    /// and its WAL never reclaimed.
+    async fn remember_indexed(
+        wal_manager: &Arc<WalManager>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
+        segment_id: &str,
+        size: u64,
+        awaiting_replicas: Vec<(TopicPartition, i64)>,
+    ) {
+        let kept = wal_manager.get_sealed_segments().iter().any(|id| id == segment_id);
+        let mut done = indexed_segments.write().await;
+        if kept {
+            done.insert(segment_id.to_string(), IndexedSegment { size, awaiting_replicas });
+        } else {
+            done.remove(segment_id);
+        }
+    }
+
+    /// The WAL of `topic` (one partition of it, or all) was removed from this
+    /// node: a deleted topic, a copy moved to other nodes. Forget which of its
+    /// segments were indexed and which failed; a WAL written there again
+    /// numbers its segments from 0.
+    pub async fn forget_wal_segments(&self, topic: &str, partition: Option<i32>) {
+        let of_it = |segment_id: &String| {
+            let mut parts = segment_id.split(':');
+            parts.next() == Some(topic)
+                && partition.is_none_or(|p| parts.next().and_then(|s| s.parse::<i32>().ok()) == Some(p))
+        };
+        self.indexed_segments.write().await.retain(|id, _| !of_it(id));
+        self.segment_failures.write().await.retain(|id, _| !of_it(id));
     }
 
     /// Attach a follower-progress source for the retention interlock (RP-1.1).
@@ -2856,7 +2891,7 @@ impl WalIndexer {
                         TimestampType::LogAppendTime => 1,
                     },
                     key: entry.key.clone(),
-                    value: entry.value.clone().unwrap_or_default(),
+                    value: entry.value.clone(),
                     headers: entry.headers.iter()
                         .map(|h| (h.key.clone(), h.value.clone()))
                         .collect(),
@@ -2929,7 +2964,7 @@ impl WalIndexer {
             // Every record of the flush: a sample decided a field's type by
             // which records it happened to hold, and the stored type is
             // permanent (#218). Inference reads only each value's top level.
-            let sample_values: Vec<&[u8]> = kafka_records.iter().map(|r| r.value.as_slice()).collect();
+            let sample_values: Vec<&[u8]> = kafka_records.iter().filter_map(|r| r.value.as_deref()).collect();
             if let Some(inferred) = InferredJsonSchema::infer(&sample_values, 64) {
                 topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, &inferred).await;
             }
@@ -4266,6 +4301,24 @@ mod tests {
                         headers: vec![],
                         attributes: 0,
                     },
+                    // A record without a value (a tombstone), and one with
+                    // an empty value.
+                    CanonicalRecordEntry {
+                        offset: 3,
+                        timestamp: now + 200,
+                        key: Some(b"k1".to_vec()),
+                        value: None,
+                        headers: vec![],
+                        attributes: 0,
+                    },
+                    CanonicalRecordEntry {
+                        offset: 4,
+                        timestamp: now + 200,
+                        key: Some(b"k2".to_vec()),
+                        value: Some(Vec::new()),
+                        headers: vec![],
+                        attributes: 0,
+                    },
                 ],
                 compressed_records_wire_bytes: None,
                 original_v1_wire_format: None,
@@ -4283,7 +4336,7 @@ mod tests {
         ).await.unwrap();
 
         assert!(bytes_written > 0);
-        assert_eq!(max_offset, 2);
+        assert_eq!(max_offset, 4);
 
         // Verify JSON schema was persisted to topic config
         let updated_topic = metadata_store.get_topic("json-test-topic").await.unwrap().unwrap();
@@ -4327,7 +4380,23 @@ mod tests {
         // Verify row count from Parquet metadata
         let metadata = reader.read_metadata(&parquet_path).unwrap();
         let total_rows: i64 = metadata.row_groups().iter().map(|rg| rg.num_rows()).sum();
-        assert_eq!(total_rows, 3, "Expected 3 rows in Parquet file");
+        assert_eq!(total_rows, 5, "Expected 5 rows in Parquet file");
+
+        // The tombstone is stored as NULL, the empty value as a value; neither
+        // has a projected column.
+        assert!(schema.field_with_name("_value").unwrap().is_nullable());
+        let nulls = |name: &str| -> u64 {
+            metadata
+                .row_groups()
+                .iter()
+                .flat_map(|rg| rg.columns())
+                .filter(|c| c.column_path().string() == name)
+                .map(|c| c.statistics().and_then(|s| s.null_count_opt()).expect("null counts are written"))
+                .sum()
+        };
+        assert_eq!(nulls("_value"), 1, "only the tombstone");
+        assert_eq!(nulls("user_id"), 2, "the tombstone and the empty value");
+        assert_eq!(nulls("_key"), 0);
     }
 
     /// #41: re-flushing a range already in cold must not write a second,
@@ -5005,6 +5074,56 @@ mod prepare_tests {
         w.run_once().await.unwrap();
         assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "no one needs it any more");
         assert_eq!(archived(&w).await, vec![(0, 99, 100)], "archived once");
+        assert!(w.indexed_segments.read().await.is_empty(), "and it is not remembered once its file is gone");
+    }
+
+    /// A segment is remembered as indexed only while its file stays in the
+    /// WAL. Up to v2.23.10 every segment was, for the life of the process: a
+    /// topic deleted and created again numbers its segments from 0, and its
+    /// segment of the old one's number and size was skipped until a restart.
+    #[tokio::test]
+    async fn a_segment_whose_wal_file_is_gone_is_not_remembered_as_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.run_once().await.unwrap();
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+        assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "archived, its WAL file deleted");
+        assert!(
+            !w.indexed_segments.read().await.contains_key(&segment),
+            "the id {segment} is free for a later segment of that number"
+        );
+
+        // One kept for a follower is remembered, so the next run leaves it alone.
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.set_replication_progress(Arc::new(Follower(std::sync::atomic::AtomicI64::new(50)))).await;
+        w.run_once().await.unwrap();
+        assert!(w.indexed_segments.read().await.contains_key(&segment));
+
+        // Until its topic's (or partition's) WAL is removed from the node.
+        let entry = |w: &WalIndexer, id: &str| {
+            let (indexed, id) = (w.indexed_segments.clone(), id.to_string());
+            async move {
+                indexed.write().await.insert(id, IndexedSegment { size: 1, awaiting_replicas: Vec::new() });
+            }
+        };
+        for id in ["prep:1:0", "prep.eu:0:0", "other:0:0"] {
+            entry(&w, id).await;
+        }
+        let keys = |w: &WalIndexer| {
+            let indexed = w.indexed_segments.clone();
+            async move {
+                let mut keys: Vec<String> = indexed.read().await.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        };
+        w.forget_wal_segments(TOPIC, Some(0)).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0", "prep:1:0"]);
+        w.forget_wal_segments(TOPIC, None).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0"]);
     }
 
     /// Prepared work is what gets published when nothing changed.
