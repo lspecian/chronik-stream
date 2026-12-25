@@ -24,6 +24,13 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
+    /// Whether this store keeps a local copy of `key` when it is written
+    /// (a remote store's local window, `local_window.rs`): a writer that
+    /// would keep a local copy of its own need not.
+    fn keeps_locally(&self, _key: &str) -> bool {
+        false
+    }
+
     /// Put an object into storage
     async fn put(&self, key: &str, data: Bytes) -> ObjectStoreResult<()> {
         self.put_with_options(key, data, PutOptions::default()).await
@@ -314,6 +321,10 @@ where
 {
     fn local_path(&self, key: &str) -> Option<std::path::PathBuf> {
         self.inner.local_path(key)
+    }
+
+    fn keeps_locally(&self, key: &str) -> bool {
+        self.inner.keeps_locally(key)
     }
 
     #[instrument(skip(self, data))]

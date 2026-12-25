@@ -3003,8 +3003,21 @@ impl WalIndexer {
         // - If columnar_use_object_store is false: write locally only
         // - If columnar_use_object_store is true and columnar_keep_local is true: write to both
         // - If columnar_use_object_store is true and columnar_keep_local is false: write to object store only
-        let write_local = !config.columnar_use_object_store || config.columnar_keep_local;
         let write_to_object_store = config.columnar_use_object_store && config.columnar_object_store.is_some();
+        let object_store_path = Self::generate_parquet_s3_path(
+            &config.columnar_s3_prefix,
+            &tp.topic,
+            tp.partition,
+            min_offset,
+            max_offset,
+            min_timestamp,
+            &columnar_config,
+        );
+        // A store whose local window keeps this file (`local.retention.*`)
+        // holds the local copy; a second one of our own would only double it.
+        let write_local = !config.columnar_use_object_store
+            || (config.columnar_keep_local
+                && !(write_to_object_store && object_store.keeps_locally(&object_store_path)));
 
         // Write to local filesystem if needed
         if write_local {
@@ -3025,16 +3038,6 @@ impl WalIndexer {
 
         // v2.2.23: Generate object store path and upload if configured
         let final_path = if write_to_object_store {
-            let object_store_path = Self::generate_parquet_s3_path(
-                &config.columnar_s3_prefix,
-                &tp.topic,
-                tp.partition,
-                min_offset,
-                max_offset,
-                min_timestamp,
-                &columnar_config,
-            );
-
             // Upload to object store (S3/GCS/Azure)
             // Note: object_store.put() is async and handles multipart uploads for large files
             if let Err(e) = object_store.put(&object_store_path, parquet_bytes.clone().into()).await {
