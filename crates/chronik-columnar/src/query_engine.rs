@@ -337,7 +337,8 @@ impl ColumnarQueryEngine {
     /// `COUNT(*)` correct as the topic grows.
     ///
     /// `schema_sample_path` is read once to infer the table schema, so it must
-    /// point at an existing Parquet file for this topic.
+    /// point at an existing Parquet file for this topic. `_value` may be NULL
+    /// in the table whether or not the sample says so.
     ///
     /// `projected` are the topic's projected columns (issue #73). The table
     /// carries each one with its configured type whether or not the sample file
@@ -361,6 +362,10 @@ impl ColumnarQueryEngine {
             .infer_schema(&self.ctx.state(), &table_url)
             .await
             .map_err(|e| anyhow!("Failed to infer schema from '{}': {}", schema_sample_path, e))?;
+        // The sample may be a file from before a record without a value was
+        // stored as NULL: the table would say `_value` is never NULL, and
+        // `_value IS NULL` would be planned away as false for every file.
+        let schema = crate::schema::with_nullable_value(&schema);
         let schema = with_projected_columns(schema, projected);
 
         let provider = Arc::new(crate::live_parquet::LiveParquetTableProvider::new(
@@ -823,7 +828,7 @@ mod tests {
                 timestamp_ms: 1704067200000 + i as i64,
                 timestamp_type: 0,
                 key: Some(format!("key-{}", i).into_bytes()),
-                value: format!("value-{}", i).into_bytes(),
+                value: Some(format!("value-{}", i).into_bytes()),
                 headers: vec![],
                 embedding: None,
             })
@@ -1144,7 +1149,7 @@ mod tests {
                 timestamp_ms: 1704067200000 + start_offset + i as i64,
                 timestamp_type: 0,
                 key: Some(format!("key-{}", start_offset + i as i64).into_bytes()),
-                value: format!("value-{}", start_offset + i as i64).into_bytes(),
+                value: Some(format!("value-{}", start_offset + i as i64).into_bytes()),
                 headers: vec![],
                 embedding: None,
             })

@@ -226,7 +226,7 @@ mod tests {
                 timestamp_ms: 1704067200000 + i as i64,
                 timestamp_type: 0,
                 key: Some(format!("key-{}", i).into_bytes()),
-                value: format!("value-{}", i).into_bytes(),
+                value: Some(format!("value-{}", i).into_bytes()),
                 headers: vec![],
                 embedding: None,
             })

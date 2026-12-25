@@ -67,7 +67,8 @@ pub struct WalRow<'a> {
     /// 0 = CreateTime, 1 = LogAppendTime.
     pub timestamp_type: i8,
     pub key: Option<&'a [u8]>,
-    pub value: &'a [u8],
+    /// `None`: the record has no value (a tombstone), which is not an empty one.
+    pub value: Option<&'a [u8]>,
 }
 
 /// Hands each record of a V2 WAL payload (`flags`, `canonical_data`) to the
@@ -716,7 +717,7 @@ impl HotDataBuffer {
             ),
             Field::new("_timestamp_type", DataType::Int8, false),
             Field::new("_key", DataType::Binary, true),
-            Field::new("_value", DataType::Binary, false),
+            Field::new("_value", DataType::Binary, true),
         ])
     }
 
@@ -975,7 +976,7 @@ impl HotDataBuffer {
                 timestamps.push(row.timestamp_ms);
                 timestamp_types.push(row.timestamp_type);
                 keys.append_option(row.key);
-                values.append_value(row.value);
+                values.append_option(row.value);
             })
             .map_err(|e| anyhow!("Failed to decode WAL batch: {}", e))?;
         }
@@ -1182,7 +1183,7 @@ mod tests {
                     timestamp_ms: e.timestamp,
                     timestamp_type: canonical.timestamp_type as i8,
                     key: e.key.as_deref(),
-                    value: e.value.as_deref().unwrap_or_default(),
+                    value: e.value.as_deref(),
                 });
             }
             Ok(())
@@ -1199,13 +1200,22 @@ mod tests {
 
     /// Build a V2 WAL record holding one batch of consecutive offsets.
     fn wal_batch(topic: &str, partition: i32, offsets: std::ops::RangeInclusive<i64>) -> WalRecord {
+        let values = offsets.clone().map(|offset| Some(format!("v{}", offset).into_bytes())).collect();
+        wal_batch_of(topic, partition, *offsets.start(), values)
+    }
+
+    /// Build a V2 WAL record holding one batch of these values (`None`: a
+    /// record without one), at consecutive offsets from `first`.
+    fn wal_batch_of(topic: &str, partition: i32, first: i64, values: Vec<Option<Vec<u8>>>) -> WalRecord {
+        let offsets = first..=first + values.len() as i64 - 1;
         let records: Vec<CanonicalRecordEntry> = offsets
             .clone()
-            .map(|offset| CanonicalRecordEntry {
+            .zip(values)
+            .map(|(offset, value)| CanonicalRecordEntry {
                 offset,
                 timestamp: 1_700_000_000_000 + offset,
                 key: None,
-                value: Some(format!("v{}", offset).into_bytes()),
+                value,
                 headers: Vec::new(),
                 attributes: 0,
             })
@@ -1242,6 +1252,36 @@ mod tests {
             last_offset: *offsets.end(),
             record_count: (offsets.end() - offsets.start() + 1) as i32,
         }
+    }
+
+    /// A record without a value (a tombstone) is NULL in the hot rows, one
+    /// with an empty value is not, and the table says `_value` may be NULL:
+    /// declared otherwise, `_value IS NULL` is planned away as false.
+    #[tokio::test]
+    async fn a_tombstone_is_null_in_the_hot_rows() {
+        let values = vec![Some(br#"{"n":7}"#.to_vec()), None, Some(Vec::new())];
+        let records = vec![Arc::new(wal_batch_of("t", 0, 0, values))];
+        let chunk = HotDataBuffer::chunk_of(&test_decoder(), &TopicPartition::new("t", 0), &records, -1).unwrap().unwrap();
+        let column = chunk.batch.column_by_name("_value").unwrap().as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(
+            (0..3).map(|i| column.is_valid(i).then(|| column.value(i))).collect::<Vec<_>>(),
+            [Some(br#"{"n":7}"#.as_slice()), None, Some(b"".as_slice())]
+        );
+
+        let schema = Arc::new(HotDataBuffer::hot_buffer_schema());
+        assert!(schema.field_with_name("_value").unwrap().is_nullable());
+        let table = PartitionedMemTable::new(schema, HashMap::from([(0, vec![chunk.batch])]));
+        let mut seen = HashMap::new();
+        assert_eq!(table.values_after(&mut seen, 10), [br#"{"n":7}"#.as_slice(), b"".as_slice()]);
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let sql = "SELECT COUNT(*), COUNT(_value), \
+                   COUNT(*) FILTER (WHERE _value IS NULL), \
+                   MIN(_offset) FILTER (WHERE _value IS NULL), \
+                   MIN(_offset) FILTER (WHERE _value IS NOT NULL AND octet_length(_value) = 0) FROM t";
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let cell = |i: usize| batches[0].column(i).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        assert_eq!((cell(0), cell(1), cell(2), cell(3), cell(4)), (3, 2, 1, 1, 2));
     }
 
     /// Issue #19: `read_from` filters at batch granularity, so the batch that
