@@ -47,6 +47,7 @@ pub mod vector_cache;
 pub mod hot_buffer;
 pub mod live_parquet;
 mod derived;
+mod topk_keys_first;
 pub mod hot_cold_view;
 pub mod hot_vector_index;
 pub mod hot_vector_batcher;
