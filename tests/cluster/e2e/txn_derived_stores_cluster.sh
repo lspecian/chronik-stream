@@ -27,6 +27,8 @@ export EXTRA_ENV="CHRONIK_WAL_ROTATION_SIZE=100KB"
 source "$(dirname "$0")/../catalog/lib.sh"
 VIEW_TOOL="$ROOT/tests/cluster/e2e/TxnViewTool.java"
 T=txnview-cluster
+# Its SQL table: `-` in a topic name is `_` (`SqlHandler::sanitize_table_name`).
+TS=txnview_cluster
 OUT="$DIR/data/txnview-cluster-$LABEL"
 fail=0
 expect() {
@@ -64,8 +66,8 @@ finish_txn() { touch "$GATES/$1"; wait "${HELD[$1]}"; rm -f "$GATES/$1" "$GATES/
 
 api() { echo $((6091 + $1)); }
 sql() { curl -s -m 60 -X POST "localhost:$(api "$1")/_sql" -H 'Content-Type: application/json' -d "$(jq -cn --arg q "$2" '{query:$q, limit:100000}')"; }
-sql_offsets() { sql "$1" "SELECT _offset FROM \"$T\" ORDER BY _offset" | jq -r '[.rows[]?._offset] | join(",")'; }
-sql_count() { sql "$1" "SELECT COUNT(*) AS c FROM \"$T\"" | jq -r '.rows[0].c // "err"'; }
+sql_offsets() { sql "$1" "SELECT _offset FROM $TS ORDER BY _offset" | jq -r '[.rows[]?._offset] | join(",")'; }
+sql_count() { sql "$1" "SELECT COUNT(*) AS c FROM $TS" | jq -r '.rows[0].c // "err"'; }
 search() { curl -s -m 60 -X POST "localhost:$(api "$1")/$T/_search" -H 'Content-Type: application/json' -d "$2"; }
 search_offsets() { search "$1" '{"query":{"match_all":{}},"size":10000,"sort":[{"offset":"asc"}]}' | jq -r '[.hits.hits[]?._source.offset] | join(",")'; }
 search_total() { search "$1" '{"query":{"match_all":{}},"size":0,"track_total_hits":true}' | jq -r '.hits.total.value // "err"'; }
