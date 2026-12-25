@@ -192,7 +192,7 @@ pub async fn run_pass(
             if log_start <= 0 {
                 continue;
             }
-            match archive::trim_archive_below(store.as_ref(), Some(index), &topic.name, partition, log_start).await {
+            match archive::trim_archive_below(store.as_ref(), Some(index), metadata_store, &topic.name, partition, log_start).await {
                 Ok(n) => outcome.segments_removed += n,
                 Err(e) => warn!(topic = %topic.name, partition, log_start, "retention: archive trim failed: {}", e),
             }

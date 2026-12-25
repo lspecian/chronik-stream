@@ -425,7 +425,7 @@ impl CanonicalRecord {
                     timestamp_ms: e.timestamp,
                     timestamp_type: batch.timestamp_type as i8,
                     key: e.key.as_deref(),
-                    value: e.value.as_deref().unwrap_or_default(),
+                    value: e.value.as_deref(),
                 });
             }
             return Ok(());
@@ -466,7 +466,7 @@ impl CanonicalRecord {
                 Ok(Some(taken))
             };
             let key = bytes()?;
-            let value = bytes()?.unwrap_or_default();
+            let value = bytes()?;
             row(chronik_columnar::WalRow {
                 offset: base_offset + i64::from(offset_delta),
                 timestamp_ms: base_timestamp + timestamp_delta,
@@ -1754,12 +1754,12 @@ mod wal_payload_tests {
     /// bincode payload.
     #[test]
     fn hot_buffer_decoder_agrees_with_the_full_one() {
-        type Row = (i64, i64, i8, Option<Vec<u8>>, Vec<u8>);
+        type Row = (i64, i64, i8, Option<Vec<u8>>, Option<Vec<u8>>);
         let decode = CanonicalRecord::hot_buffer_decoder();
         let rows = |flags: u8, data: &[u8]| -> anyhow::Result<Vec<Row>> {
             let mut out = Vec::new();
             decode(flags, data, &mut |r| {
-                out.push((r.offset, r.timestamp_ms, r.timestamp_type, r.key.map(<[u8]>::to_vec), r.value.to_vec()))
+                out.push((r.offset, r.timestamp_ms, r.timestamp_type, r.key.map(<[u8]>::to_vec), r.value.map(<[u8]>::to_vec)))
             })?;
             Ok(out)
         };
@@ -1775,9 +1775,11 @@ mod wal_payload_tests {
             let want: Vec<Row> = full
                 .records
                 .iter()
-                .map(|e| (e.offset, e.timestamp, full.timestamp_type as i8, e.key.clone(), e.value.clone().unwrap_or_default()))
+                .map(|e| (e.offset, e.timestamp, full.timestamp_type as i8, e.key.clone(), e.value.clone()))
                 .collect();
             assert_eq!(want.len(), 4);
+            // A record without a value is not one with an empty value.
+            assert_eq!((want[2].4.as_deref(), want[3].4.as_deref()), (None, Some(b"".as_slice())));
             let payload = full.to_wal_payload().unwrap();
             assert_eq!(rows(payload.flags, &payload.data).unwrap(), want, "{codec:?}");
             assert_eq!(rows(0, &bincode::serialize(&full).unwrap()).unwrap(), want, "bincode, {codec:?}");

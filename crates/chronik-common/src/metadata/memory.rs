@@ -150,11 +150,14 @@ impl MetadataStore for InMemoryMetadataStore {
         Ok(result)
     }
     
-    async fn delete_segment(&self, topic: &str, segment_id: &str) -> Result<()> {
+    async fn delete_segments(&self, topic: &str, partition: u32, segment_ids: Vec<String>) -> Result<()> {
         let mut segments = self.segments.write().await;
-        let key = (topic.to_string(), segment_id.to_string());
-        segments.remove(&key)
-            .ok_or_else(|| MetadataError::NotFound(format!("Segment {} not found", segment_id)))?;
+        for id in segment_ids {
+            let key = (topic.to_string(), id);
+            if segments.get(&key).is_some_and(|s| s.partition == partition) {
+                segments.remove(&key);
+            }
+        }
         Ok(())
     }
     

@@ -112,7 +112,9 @@ fn hot_hit_to_es_hit(hit: crate::hot_text_index::HotHit) -> Hit {
     if let Some(k) = hit.key {
         source.insert("key".to_string(), serde_json::Value::String(k));
     }
-    source.insert("value".to_string(), serde_json::Value::String(hit.value));
+    if let Some(v) = hit.value {
+        source.insert("value".to_string(), serde_json::Value::String(v));
+    }
 
     Hit {
         _index: hit.topic,
@@ -3640,7 +3642,7 @@ mod hot_merge_tests {
             timestamp: 1_700_000_000,
             score: 0.75,
             key: Some("k1".into()),
-            value: "payload text".into(),
+            value: Some("payload text".into()),
             sort: None,
         };
         let es = hot_hit_to_es_hit(hh);

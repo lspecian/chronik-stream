@@ -41,7 +41,7 @@ fn generate_kafka_records(count: usize) -> Vec<KafkaRecord> {
                 timestamp_ms: now + (i as i64 * 1000), // 1 second apart
                 timestamp_type: 0,
                 key: Some(format!("order-{:08}", i).into_bytes()),
-                value: value.into_bytes(),
+                value: Some(value.into_bytes()),
                 headers: vec![],
                 embedding: None,
             }
