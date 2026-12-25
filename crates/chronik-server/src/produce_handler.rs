@@ -3974,7 +3974,9 @@ impl ProduceHandler {
         match chronik_storage::txn_state::load_all(self.storage.as_ref()).await {
             Ok(states) => {
                 let n = states.len();
+                let mut producers = self.producer_info.write().await;
                 for (topic, partition, state) in states {
+                    Self::apply_archived_producers(&mut producers, &topic, partition, &state);
                     self.transaction_index.seed(&topic, partition, Some(state));
                 }
                 n
@@ -3987,6 +3989,28 @@ impl ProduceHandler {
                 );
                 0
             }
+        }
+    }
+
+    /// Where each producer stood in the archived part of a partition's log
+    /// (`TxnState::producers`): the WAL replay that follows adds what the WAL
+    /// still holds. Without it a broker whose WAL of a quiet partition had
+    /// been archived knew nothing of its producers after a restart (#289).
+    fn apply_archived_producers(
+        producers: &mut HashMap<i64, ProducerInfo>,
+        topic: &str,
+        partition: i32,
+        state: &chronik_storage::txn_state::TxnState,
+    ) {
+        for p in &state.producers {
+            let batch = LogProducerBatch {
+                producer_id: p.producer_id,
+                producer_epoch: p.epoch,
+                base_sequence: p.last_sequence,
+                record_count: 1,
+                is_control: false,
+            };
+            Self::apply_producer_batch(producers, topic, partition, batch);
         }
     }
 
@@ -4068,8 +4092,8 @@ impl ProduceHandler {
     }
 
     /// Rebuild a partition's producer sequences from what its log holds, after
-    /// the log changed under them (truncation). Reads the same tail of the WAL
-    /// the boot replay reads.
+    /// the log changed under them (truncation): the archived state, then the
+    /// same tail of the WAL the boot replay reads.
     pub async fn rebuild_producer_state(&self, topic: &str, partition: i32) {
         let key = (topic.to_string(), partition);
         let batches = match &self.wal_manager {
@@ -4089,9 +4113,20 @@ impl ProduceHandler {
             },
             None => Vec::new(),
         };
+        // What the archive holds of the log first (already cut with it).
+        let archived = match chronik_storage::txn_state::load(self.storage.as_ref(), topic, partition).await {
+            Ok(state) => state,
+            Err(e) => {
+                warn!("{}-{}: archived producer state unreadable, rebuilding from the WAL only: {}", topic, partition, e);
+                None
+            }
+        };
         let mut producers = self.producer_info.write().await;
         for info in producers.values_mut() {
             info.sequence_numbers.remove(&key);
+        }
+        if let Some(state) = &archived {
+            Self::apply_archived_producers(&mut producers, topic, partition, state);
         }
         for batch in batches {
             Self::apply_producer_batch(&mut producers, topic, partition, batch);
@@ -6526,7 +6561,7 @@ pub(crate) mod tests {
         handler.transaction_index().seed(
             "shown",
             0,
-            Some(chronik_storage::txn_state::TxnState { through: 6, open: vec![], aborted: vec![] }),
+            Some(chronik_storage::txn_state::TxnState { through: 6, ..Default::default() }),
         );
         handler.replay_transactions_before("shown", 0, 6).await;
         assert_eq!(handler.transaction_index().stable_end("shown", 0), i64::MAX);
