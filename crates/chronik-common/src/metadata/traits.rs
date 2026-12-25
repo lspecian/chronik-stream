@@ -681,11 +681,15 @@ pub trait MetadataStore: Send + Sync {
     }
     async fn delete_topic(&self, name: &str) -> Result<()>;
     
-    // Segment operations (Tantivy indexes)
+    // Raw segment records: one per archived raw segment this node holds. The
+    // indexer adds one when it has written the file; whatever removes files
+    // (`chronik_storage::archive`) removes their records with them.
     async fn persist_segment_metadata(&self, metadata: SegmentMetadata) -> Result<()>;
     async fn get_segment_metadata(&self, topic: &str, segment_id: &str) -> Result<Option<SegmentMetadata>>;
     async fn list_segments(&self, topic: &str, partition: Option<u32>) -> Result<Vec<SegmentMetadata>>;
-    async fn delete_segment(&self, topic: &str, segment_id: &str) -> Result<()>;
+    /// Forget the raw segments `segment_ids` of `topic`-`partition`, in one
+    /// step. An id that is not recorded (or is another partition's) is skipped.
+    async fn delete_segments(&self, topic: &str, partition: u32, segment_ids: Vec<String>) -> Result<()>;
 
     // Parquet segment operations (columnar storage for SQL queries)
     async fn persist_parquet_segment(&self, metadata: ParquetSegmentMetadata) -> Result<()>;

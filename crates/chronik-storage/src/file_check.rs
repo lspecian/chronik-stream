@@ -13,6 +13,10 @@
 //!   with its offsets, and counted in `chronik_log_segments_damaged`. It holds
 //!   the log itself, so there is nothing on this node to rebuild it from; a
 //!   fetch of its offsets is answered with an error rather than skipping them.
+//! - A raw segment the metadata records and the store does not hold (the file
+//!   deleted, the process killed before its record was; and every segment
+//!   removed up to v2.23.10, which never dropped a record) has its record
+//!   dropped. On a remote store too.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chronik_common::metadata::traits::MetadataStore;
 use tracing::{debug, error, info, warn};
 
-use crate::archive::{list_archived_segments, raw_segment_fault};
+use crate::archive::{forget_unheld, list_archived_segments, raw_segment_fault, recorded_segments};
 use crate::object_store::ObjectStore;
 
 /// Newest raw segments of a partition whose length is checked.
@@ -34,10 +38,11 @@ pub fn damaged_segments() -> u64 {
 }
 
 /// Check this node's files. Returns the raw segments found damaged and the
-/// Parquet files dropped to be written again. Nothing for a remote store,
-/// where an object is whole or absent; its Parquet files' local copies count.
+/// Parquet files dropped to be written again. No file of a remote store is
+/// read: an object there is whole or absent; its Parquet files' local copies
+/// count.
 pub async fn run(metadata: &dyn MetadataStore, store: &dyn ObjectStore) -> (usize, usize) {
-    let (mut damaged, mut dropped) = (0, 0);
+    let (mut damaged, mut dropped, mut forgotten) = (0, 0, 0);
     let topics = match metadata.list_topics().await {
         Ok(topics) => topics,
         Err(e) => {
@@ -48,11 +53,17 @@ pub async fn run(metadata: &dyn MetadataStore, store: &dyn ObjectStore) -> (usiz
     let local = store.local_path("segments").is_some();
     for topic in &topics {
         dropped += check_parquet(metadata, &topic.name).await;
-        if !local {
-            continue;
-        }
         for partition in 0..topic.config.partition_count as i32 {
+            // Before the listing: see `recorded_segments`.
+            let recorded = recorded_segments(metadata, &topic.name, partition).await;
+            if !local && recorded.is_empty() {
+                continue;
+            }
             let Ok(segments) = list_archived_segments(store, &topic.name, partition).await else { continue };
+            forgotten += forget_unheld(metadata, &topic.name, partition, recorded, &segments).await;
+            if !local {
+                continue;
+            }
             let newest = segments.len().saturating_sub(NEWEST);
             for (i, segment) in segments.iter().enumerate() {
                 let fault = match segment.size_bytes {
@@ -72,6 +83,9 @@ pub async fn run(metadata: &dyn MetadataStore, store: &dyn ObjectStore) -> (usiz
         }
     }
     DAMAGED.store(damaged as u64, Ordering::Relaxed);
+    if forgotten > 0 {
+        info!(records = forgotten, "File check: dropped the records of raw segments whose files are gone");
+    }
     if damaged > 0 || dropped > 0 {
         warn!(damaged, dropped, "File check: found damaged files");
     } else {

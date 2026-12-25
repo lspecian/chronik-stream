@@ -1300,10 +1300,7 @@ impl WalIndexer {
                     // Parquet write failed must be retried on the next run.
                     if stats.errors == errors_before {
                         if let Some(size) = segment_sizes.get(segment_id) {
-                            indexed_segments
-                                .write()
-                                .await
-                                .insert(segment_id.clone(), IndexedSegment { size: *size, awaiting_replicas });
+                            Self::remember_indexed(wal_manager, indexed_segments, segment_id, *size, awaiting_replicas).await;
                         }
                         // A clean pass clears the backoff. The next failure
                         // starts from one attempt again, so a segment that
@@ -1821,10 +1818,48 @@ impl WalIndexer {
                     }
                 }
             }
-            if let Some(done) = indexed_segments.write().await.get_mut(&segment_id) {
-                done.awaiting_replicas.clear();
-            }
+            // Its file is gone (or changed): see `remember_indexed`.
+            indexed_segments.write().await.remove(&segment_id);
         }
+    }
+
+    /// Remember a segment indexed without errors, so that later runs leave it
+    /// alone, for as long as its sealed file stays in the WAL (it waits for
+    /// followers, or deletion is off). One whose file this run deleted is
+    /// not remembered: it cannot be picked again, and its id comes back. A
+    /// topic deleted and created again numbers its segments from 0, and up to
+    /// v2.23.10 the entry of the old topic's segment made the indexer skip the
+    /// new topic's segment of the same number and size, until a restart: its
+    /// records were never archived (no raw segment, search archive or Parquet)
+    /// and its WAL never reclaimed.
+    async fn remember_indexed(
+        wal_manager: &Arc<WalManager>,
+        indexed_segments: &Arc<RwLock<HashMap<String, IndexedSegment>>>,
+        segment_id: &str,
+        size: u64,
+        awaiting_replicas: Vec<(TopicPartition, i64)>,
+    ) {
+        let kept = wal_manager.get_sealed_segments().iter().any(|id| id == segment_id);
+        let mut done = indexed_segments.write().await;
+        if kept {
+            done.insert(segment_id.to_string(), IndexedSegment { size, awaiting_replicas });
+        } else {
+            done.remove(segment_id);
+        }
+    }
+
+    /// The WAL of `topic` (one partition of it, or all) was removed from this
+    /// node: a deleted topic, a copy moved to other nodes. Forget which of its
+    /// segments were indexed and which failed; a WAL written there again
+    /// numbers its segments from 0.
+    pub async fn forget_wal_segments(&self, topic: &str, partition: Option<i32>) {
+        let of_it = |segment_id: &String| {
+            let mut parts = segment_id.split(':');
+            parts.next() == Some(topic)
+                && partition.is_none_or(|p| parts.next().and_then(|s| s.parse::<i32>().ok()) == Some(p))
+        };
+        self.indexed_segments.write().await.retain(|id, _| !of_it(id));
+        self.segment_failures.write().await.retain(|id, _| !of_it(id));
     }
 
     /// Attach a follower-progress source for the retention interlock (RP-1.1).
@@ -4947,6 +4982,56 @@ mod prepare_tests {
         w.run_once().await.unwrap();
         assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "no one needs it any more");
         assert_eq!(archived(&w).await, vec![(0, 99, 100)], "archived once");
+        assert!(w.indexed_segments.read().await.is_empty(), "and it is not remembered once its file is gone");
+    }
+
+    /// A segment is remembered as indexed only while its file stays in the
+    /// WAL. Up to v2.23.10 every segment was, for the life of the process: a
+    /// topic deleted and created again numbers its segments from 0, and its
+    /// segment of the old one's number and size was skipped until a restart.
+    #[tokio::test]
+    async fn a_segment_whose_wal_file_is_gone_is_not_remembered_as_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.run_once().await.unwrap();
+        assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
+        assert!(w.wal_manager.get_sealed_segments_with_size().is_empty(), "archived, its WAL file deleted");
+        assert!(
+            !w.indexed_segments.read().await.contains_key(&segment),
+            "the id {segment} is free for a later segment of that number"
+        );
+
+        // One kept for a follower is remembered, so the next run leaves it alone.
+        let dir = tempfile::tempdir().unwrap();
+        let w = indexer(dir.path()).await;
+        let segment = sealed(&w);
+        w.set_replication_progress(Arc::new(Follower(std::sync::atomic::AtomicI64::new(50)))).await;
+        w.run_once().await.unwrap();
+        assert!(w.indexed_segments.read().await.contains_key(&segment));
+
+        // Until its topic's (or partition's) WAL is removed from the node.
+        let entry = |w: &WalIndexer, id: &str| {
+            let (indexed, id) = (w.indexed_segments.clone(), id.to_string());
+            async move {
+                indexed.write().await.insert(id, IndexedSegment { size: 1, awaiting_replicas: Vec::new() });
+            }
+        };
+        for id in ["prep:1:0", "prep.eu:0:0", "other:0:0"] {
+            entry(&w, id).await;
+        }
+        let keys = |w: &WalIndexer| {
+            let indexed = w.indexed_segments.clone();
+            async move {
+                let mut keys: Vec<String> = indexed.read().await.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        };
+        w.forget_wal_segments(TOPIC, Some(0)).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0", "prep:1:0"]);
+        w.forget_wal_segments(TOPIC, None).await;
+        assert_eq!(keys(&w).await, ["other:0:0", "prep.eu:0:0"]);
     }
 
     /// Prepared work is what gets published when nothing changed.

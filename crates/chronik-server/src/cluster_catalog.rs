@@ -64,6 +64,9 @@ struct CatalogStateMachine {
     conf_state: Arc<RwLock<ConfState>>,
     /// Kept in step with node addresses recorded in the catalog.
     directory: PeerDirectory,
+    /// Entries up to here were applied by this node before it restarted and
+    /// are applied again to rebuild the state (see `StateMachine::replaying`).
+    replayed_through: u64,
 }
 
 impl StateMachine for CatalogStateMachine {
@@ -83,9 +86,21 @@ impl StateMachine for CatalogStateMachine {
             }
         }
         for c in changes {
+            // A deletion this node saw before it restarted is not announced a
+            // second time: the listeners remove what the node stores under
+            // the name, and the log may go on to create the topic again, as it
+            // stands now. One a crash cut off before the node acted on it is
+            // left to the deleted-topic sweep.
+            if index <= self.replayed_through && matches!(c, CatalogChange::TopicDeleted(_)) {
+                continue;
+            }
             let _ = self.changes.send(c);
         }
         result.encode()
+    }
+
+    fn replaying(&mut self, through: u64) {
+        self.replayed_through = through;
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -186,6 +201,7 @@ impl ClusterCatalog {
             changes: changes.clone(),
             conf_state: conf_state.clone(),
             directory: directory.clone(),
+            replayed_through: 0,
         };
         let runtime_for_watch = runtime.clone();
         let faults = NetFaults::from_env(&runtime, config.node_id);
