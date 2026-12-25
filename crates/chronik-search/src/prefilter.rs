@@ -80,13 +80,18 @@ impl Requirement {
             // A query archives cannot express: the search skips them too.
             return Requirement::Unknown;
         };
+        let schema = index.schema();
         let mut terms = Vec::new();
+        let mut covered = true;
         query.query_terms(&mut |term, _| {
+            covered &= TermFilter::covers(schema.get_field_entry(term.field()));
             terms.push((term.field().field_id(), term.serialized_value_bytes().to_vec()));
         });
         // No terms: an AllQuery (e.g. a stop-word-only match): any archive
-        // may match.
-        if terms.is_empty() {
+        // may match. So it may when a term is of a field the filters do not
+        // hold (`{"term": {"offset": 7}}`): absent from every filter, it
+        // would skip every archive, the one holding the record included.
+        if terms.is_empty() || !covered {
             return Requirement::Unknown;
         }
         terms.sort();
@@ -205,6 +210,11 @@ mod tests {
             (serde_json::json!({"bool":{"must_not":[{"match":{"marker":"ordinary"}}]}}), true),
             (serde_json::json!({"match_all":{}}), true),
             (serde_json::json!({"match":{"value":"the"}}), true),
+            // Record fields the filter holds no terms of.
+            (serde_json::json!({"term":{"offset":1}}), true),
+            (serde_json::json!({"term":{"partition":0}}), true),
+            (serde_json::json!({"bool":{"filter":[{"term":{"offset":0}},{"match":{"marker":"zephyrquandary"}}]}}), true),
+            (serde_json::json!({"bool":{"filter":[{"term":{"offset":0}},{"match":{"marker":"absentword"}}]}}), false),
         ];
         for (q, expect_possible) in cases {
             let dsl = query(q.clone());
@@ -221,6 +231,7 @@ mod tests {
         for q in [
             serde_json::json!({"match_all":{}}),
             serde_json::json!({"range":{"partition":{"gte":0}}}),
+            serde_json::json!({"term":{"offset":7}}),
             serde_json::json!({"bool":{"must_not":[{"match":{"value":"x"}}]}}),
             serde_json::json!({"bool":{"should":[{"match":{"value":"x"}},{"match_all":{}}]}}),
         ] {
