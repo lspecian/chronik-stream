@@ -169,7 +169,7 @@ See [tests/cluster/README.md](tests/cluster/README.md) for details.
 Chronik implements a 3-tier storage system for infinite retention:
 
 **Tier 1 (Hot - WAL)**: `<1ms` latency, local disk, GroupCommitWal with bincode
-**Tier 2 (Warm - Segments)**: `1-10ms` latency, S3/GCS/Azure/local, raw message data (the WAL batches in zstd chunks of ~1 MB behind an index, so a fetch reads only its chunk)
+**Tier 2 (Warm - Segments)**: `1-10ms` latency, S3/GCS/Azure/local, raw message data (the WAL batches in zstd chunks of ~1 MB behind an index, so a fetch reads only its chunk; a batch is stored once, as the v2 wire batch the producer sent, and decoded from it on read: `stored`/`whole` in `chronik-storage/src/archive.rs`, #269; test `tests/cluster/e2e/raw_segment_one_copy.sh`)
 **Tier 3 (Cold - Tantivy)**: `100-500ms` latency, S3/GCS/Azure/local, searchable indexes
 
 ### Object Store Configuration
