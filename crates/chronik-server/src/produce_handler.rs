@@ -20,7 +20,7 @@ use chronik_protocol::{
 use chronik_storage::kafka_records::{
     KafkaRecordBatch, TimestampType,
 };
-use chronik_search::hot_text_index::{HotTextIndex, HotDoc};
+use chronik_search::hot_text_index::HotTextIndex;
 use chronik_columnar::hot_vector_batcher::{MicroBatcherHandle, PendingEmbed};
 use chronik_storage::{
     SegmentWriter,
@@ -681,6 +681,9 @@ pub struct ProduceHandler {
     /// Fire-and-forget from the produce path; never blocks acks.
     /// See `docs/ROADMAP_HOT_PATH.md` (HP-1.2).
     hot_text_index: Option<Arc<HotTextIndex>>,
+    /// The way to the hot text and hot vector indexes: they are shown what
+    /// a `read_committed` consumer is given (`committed_gate`).
+    hot_shadows: Arc<crate::committed_gate::HotShadows>,
     /// Hot path NRT vector search — micro-batcher feeds the hot vector index.
     /// Fire-and-forget enqueue; embedder runs off the produce thread.
     /// See `docs/ROADMAP_HOT_PATH.md` (HP-2.3).
@@ -1161,6 +1164,11 @@ impl ProduceHandler {
         self.rebuild_producer_state(topic, partition).await;
         // And its transactions: an ABORT marker cut away is not an abort.
         self.rebuild_transaction_state(topic, partition).await;
+        // Batches that waited for a transaction to end, on their way to the
+        // hot indexes: those above the cut are gone, the rest are looked at
+        // again.
+        self.hot_shadows.truncate(topic, partition, new_log_end);
+        self.hot_shadows.release(topic, partition);
         let key = (topic.to_string(), partition);
         let Some(state) = self.partition_states.get(&key) else {
             // No state to walk back. Creating one at the truncated end keeps
@@ -1379,11 +1387,16 @@ impl ProduceHandler {
         // saturated the runtime under concurrent load (see watermark_flusher.rs).
         let watermark_flusher = crate::watermark_flusher::WatermarkFlusher::spawn(metadata_store.clone());
 
+        let transaction_index = Arc::new(crate::transaction_index::TransactionIndex::new());
+        let hot_shadows =
+            Arc::new(crate::committed_gate::HotShadows::new(transaction_index.clone(), metadata_store.clone()));
+
         Ok(Self {
             config,
             storage,
             metadata_store,
-            transaction_index: Arc::new(crate::transaction_index::TransactionIndex::new()),
+            transaction_index,
+            hot_shadows,
             partition_states: Arc::new(DashMap::new()),  // PERFORMANCE (v2.2.7 - P2): Lock-free concurrent hashmap
             archived_hwm_cache: Arc::new(DashMap::new()),
             held_start_cache: Arc::new(DashMap::new()),
@@ -2560,6 +2573,7 @@ impl ProduceHandler {
         // apply (wal_replication::write_to_wal). Idempotent for data (only the first
         // batch of a transaction sets the first offset).
         let batch_is_transactional = (kafka_batch.header.attributes & 0x10) != 0;
+        let batch_producer_id = kafka_batch.header.producer_id;
         let first_record_key = kafka_batch.records.first().and_then(|r| r.key.as_deref());
         self.transaction_index.apply_log_batch(
             topic,
@@ -2767,19 +2781,43 @@ impl ProduceHandler {
         // Index searchable topics (v2.2.16): fire-and-forget shadow into the
         // in-memory hot text index for NRT search. Cold search is served by the
         // WalIndexer's {data_dir}/tantivy_indexes.
-        if let Some(ticket) = hot_ticket {
+        // Both show what a `read_committed` consumer is given: a batch goes
+        // on at once, never (a transaction marker, an aborted transaction),
+        // or when the open transaction at or below it has ended
+        // (`committed_gate`).
+        let text = hot_ticket.and_then(|ticket| {
             let record = match hot_record.take() {
                 Some(r) => Some(r),
                 None => chronik_storage::canonical_record::CanonicalRecord::from_kafka_batch(&re_encoded_bytes).ok(),
             };
-            if let Some(record) = record {
-                self.send_to_hot_text_index(topic, partition, record, ticket);
-            }
-        }
-
+            // Without the batch the ticket is dropped, which lets later
+            // batches through.
+            record.map(|record| (record, ticket))
+        });
         // HP-2.3: fire-and-forget enqueue into the hot vector batcher
-        if self.is_topic_vector_enabled(topic).await {
-            self.send_to_hot_vector_batcher(topic, partition, &records);
+        let vectors = if self.is_topic_vector_enabled(topic).await {
+            Self::hot_vector_items(topic, partition, &records)
+        } else {
+            Vec::new()
+        };
+        if text.is_some() || !vectors.is_empty() {
+            self.hot_shadows.offer(
+                topic,
+                partition,
+                crate::committed_gate::Batch {
+                    producer_id: batch_producer_id,
+                    is_transactional: batch_is_transactional,
+                    is_control: is_control_batch,
+                    first_offset: base_offset as i64,
+                    last_offset,
+                    records: records.len(),
+                },
+                crate::committed_gate::Shadow { text, vectors },
+            );
+        }
+        // A marker decides what waited for its transaction.
+        if is_control_batch {
+            self.hot_shadows.release(topic, partition);
         }
 
         // Handle acknowledgment modes
@@ -3231,6 +3269,7 @@ impl ProduceHandler {
         self.held_start_cache.retain(|key, _| key.0 != topic);
         self.leader_epochs.forget_topic(topic);
         self.transaction_index.forget_topic(topic);
+        self.hot_shadows.forget_topic(topic);
         if let Some(reserve) = self.offset_reserve.get() {
             reserve.forget_topic(topic);
         }
@@ -3251,6 +3290,7 @@ impl ProduceHandler {
         self.held_start_cache.remove(&key);
         self.leader_epochs.forget_partition(topic, partition);
         self.transaction_index.forget_partition(topic, partition);
+        self.hot_shadows.forget_partition(topic, partition);
         if let Some(reserve) = self.offset_reserve.get() {
             reserve.forget_partition(topic, partition);
         }
@@ -3518,6 +3558,7 @@ impl ProduceHandler {
     /// HP-1.2. Called once at builder-init time.
     pub fn set_hot_text_index(&mut self, index: Arc<HotTextIndex>) {
         info!("Setting HotTextIndex for ProduceHandler — NRT search enabled");
+        self.hot_shadows.set_hot_text(index.clone());
         self.hot_text_index = Some(index);
     }
 
@@ -3528,6 +3569,7 @@ impl ProduceHandler {
         slot: Arc<std::sync::OnceLock<MicroBatcherHandle>>,
     ) {
         info!("Wired HotVectorBatcher slot for ProduceHandler");
+        self.hot_shadows.set_hot_vectors(slot.clone());
         self.hot_vector_batcher = Some(slot);
     }
 
@@ -3571,80 +3613,55 @@ impl ProduceHandler {
         }
     }
 
-    /// Fire-and-forget enqueue into the hot vector micro-batcher. Never
-    /// blocks the produce path. Silently drops under overflow (the cold
-    /// path still embeds these offsets from WAL).
-    fn send_to_hot_vector_batcher(
-        &self,
-        topic: &str,
-        partition: i32,
-        records: &[ProduceRecord],
-    ) {
-        let Some(slot) = &self.hot_vector_batcher else { return };
-        let Some(handle) = slot.get() else { return };
-        for r in records {
-            // For Phase 2 first pass the embedded text is the UTF-8 value.
-            // `vector.field` config support (key, JSON path) lands later.
-            let text = match std::str::from_utf8(&r.value) {
-                Ok(s) => s.to_string(),
-                Err(_) => continue, // skip binary payloads
-            };
-            handle.enqueue(PendingEmbed {
-                topic: topic.to_string(),
-                partition,
-                offset: r.offset,
-                text,
-                produce_timestamp_ms: r.timestamp,
-            });
-        }
-    }
-
-    /// Fire-and-forget shadow of this batch into the in-memory hot index.
-    /// Returns immediately — the actual add_document call runs on a spawned
-    /// task so the produce path never waits on the tantivy write lock.
-    ///
-    /// No disk I/O. No backpressure. If the hot index falls behind, cold path
-    /// still catches every record from WAL.
-    fn send_to_hot_text_index(
+    /// A batch read back from the WAL at boot whose transaction is still
+    /// open, or that lies behind one: it reaches the hot text index when
+    /// that ends, like a batch produced now. Call in offset order.
+    pub fn shadow_recovered_batch(
         &self,
         topic: &str,
         partition: i32,
         record: chronik_storage::canonical_record::CanonicalRecord,
-        ticket: chronik_search::hot_text_index::HotTicket,
     ) {
-        let Some(idx) = &self.hot_text_index else { return };
-        if record.records.is_empty() {
-            return;
-        }
-        let hot_idx = Arc::clone(idx);
-        let topic_owned = topic.to_string();
-        let metadata_store = Arc::clone(&self.metadata_store);
-        let docs = HotDoc::of_batch(record);
-        // Queued until added: throttled topics count these as pending.
-        hot_idx.note_queued(topic, partition, docs.len());
-        tokio::spawn(async move {
-            // HP-3 Item 1: per-topic hot opt-out. Already gated on
-            // is_topic_searchable at the call site; this is the extra check
-            // for `searchable.hot.enabled=false`. Doing the lookup in the
-            // spawned task keeps the produce path off the metadata read.
-            let hot_enabled = match metadata_store.get_topic(&topic_owned).await {
-                Ok(Some(meta)) => {
-                    hot_idx.set_value_text_indexed(&topic_owned, meta.config.is_value_text_indexed());
-                    meta.config.is_searchable_hot_enabled()
-                }
-                _ => true,
-            };
-            if hot_enabled {
-                // Added in its turn, and counted as added then.
-                ticket.add(docs).await;
-            } else {
-                drop(ticket);
-                hot_idx.note_added(&topic_owned, partition, docs.len());
-            }
-        });
+        let Some(hot) = &self.hot_text_index else { return };
+        let (Some(first), Some(last)) = (record.records.first(), record.records.last()) else { return };
+        let batch = crate::committed_gate::Batch {
+            producer_id: record.producer_id,
+            is_transactional: record.is_transactional,
+            is_control: record.is_control,
+            first_offset: first.offset,
+            last_offset: last.offset,
+            records: record.records.len(),
+        };
+        let ticket = hot.ticket(topic, partition);
+        self.hot_shadows.offer(
+            topic,
+            partition,
+            batch,
+            crate::committed_gate::Shadow { text: Some((record, ticket)), vectors: Vec::new() },
+        );
     }
 
-    
+    /// What the hot vector micro-batcher gets of a batch (the cold path
+    /// embeds from the WAL whatever never reaches it).
+    fn hot_vector_items(topic: &str, partition: i32, records: &[ProduceRecord]) -> Vec<PendingEmbed> {
+        records
+            .iter()
+            .filter_map(|r| {
+                // For Phase 2 first pass the embedded text is the UTF-8 value.
+                // `vector.field` config support (key, JSON path) lands later.
+                // Binary payloads are skipped.
+                let text = std::str::from_utf8(&r.value).ok()?.to_string();
+                Some(PendingEmbed {
+                    topic: topic.to_string(),
+                    partition,
+                    offset: r.offset,
+                    text,
+                    produce_timestamp_ms: r.timestamp,
+                })
+            })
+            .collect()
+    }
+
     /// Check and rotate segments if needed
     async fn check_and_rotate_segments(&self) -> Result<()> {
         for ((topic, partition), state) in self.partition_snapshot() {
@@ -3992,6 +4009,7 @@ impl ProduceHandler {
         }
         let window = log_state_rebuild_window();
         let start = (max + 1).saturating_sub(window as i64).max(0);
+        self.replay_transactions_before(topic, partition, start).await;
         match wal.read_from(topic, partition, start, window).await {
             Ok(records) => {
                 for record in &records {
@@ -3999,6 +4017,53 @@ impl ProduceHandler {
                 }
             }
             Err(e) => warn!("{}-{}: transaction state not rebuilt from the WAL: {}", topic, partition, e),
+        }
+    }
+
+    /// Apply to the transaction index what the partition's WAL holds below
+    /// `window_start`, the offset the bounded replay of its tail begins at.
+    ///
+    /// A topic with a store derived from the log (search, columnar, vector)
+    /// keeps a sealed segment in the WAL while a transaction with records in
+    /// it is open (`chronik_storage::wal_indexer`), so its WAL can reach back
+    /// further than that window, and the transaction that keeps it there
+    /// began before it. Forgotten, its records would count as committed, for
+    /// consumers and for the stores. So such a partition's WAL is read from
+    /// where the archived state ends (seeded before this is called); nothing
+    /// is read when the window already reaches that far, which is the rule.
+    pub async fn replay_transactions_before(&self, topic: &str, partition: i32, window_start: i64) {
+        const CHUNK_RECORDS: usize = 100_000;
+        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+        let mut next = self.transaction_index.accounted_through(topic, partition);
+        if next >= window_start {
+            return;
+        }
+        let Some(wal) = &self.wal_manager else { return };
+        let derived = match self.metadata_store.get_topic(topic).await {
+            Ok(Some(meta)) => {
+                meta.config.is_searchable() || meta.config.is_columnar_enabled() || meta.config.is_vector_enabled()
+            }
+            _ => false,
+        };
+        if !derived {
+            return;
+        }
+        while next < window_start {
+            let records = match wal.read_from_bounded(topic, partition, next, CHUNK_RECORDS, CHUNK_BYTES).await {
+                Ok(records) => records,
+                Err(e) => {
+                    warn!("{}-{}: transaction state not rebuilt from the WAL below {}: {}", topic, partition, window_start, e);
+                    return;
+                }
+            };
+            let Some(last) = records.iter().map(|r| r.get_last_offset()).max() else { return };
+            for record in records.iter().filter(|r| r.get_base_offset() < window_start) {
+                self.transaction_index.apply_wal_record(topic, partition, record);
+            }
+            if last < next {
+                return;
+            }
+            next = last + 1;
         }
     }
 
@@ -4059,6 +4124,7 @@ impl Clone for ProduceHandler {
             storage: Arc::clone(&self.storage),
             metadata_store: Arc::clone(&self.metadata_store),
             transaction_index: Arc::clone(&self.transaction_index),
+            hot_shadows: Arc::clone(&self.hot_shadows),
             partition_states: Arc::clone(&self.partition_states),
             archived_hwm_cache: Arc::clone(&self.archived_hwm_cache),
             held_start_cache: Arc::clone(&self.held_start_cache),
@@ -6388,6 +6454,82 @@ pub(crate) mod tests {
             ErrorCode::DuplicateSequenceNumber.code(),
             "and, once written, recognised"
         );
+    }
+
+    /// A batch of one record at `offset`, of producer 7's transaction when
+    /// `transactional`.
+    fn canonical_batch(offset: i64, transactional: bool) -> chronik_storage::canonical_record::CanonicalRecord {
+        use chronik_storage::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
+        CanonicalRecord {
+            base_offset: offset,
+            partition_leader_epoch: 0,
+            producer_id: if transactional { 7 } else { -1 },
+            producer_epoch: if transactional { 0 } else { -1 },
+            base_sequence: -1,
+            is_transactional: transactional,
+            is_control: false,
+            compression: CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: 0,
+            max_timestamp: 0,
+            records: vec![CanonicalRecordEntry {
+                offset,
+                timestamp: 0,
+                key: None,
+                value: Some(b"v".to_vec()),
+                headers: vec![],
+                attributes: 0,
+            }],
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        }
+    }
+
+    /// A transaction that began before the window the boot replay reads is
+    /// still found, on a topic whose WAL keeps the segments it has records in
+    /// (one with a store derived from the log); other topics read the window
+    /// only.
+    #[tokio::test]
+    async fn a_transaction_open_before_the_replay_window_is_not_forgotten() {
+        let store = Arc::new(InMemoryMetadataStore::new());
+        let topic = |searchable: bool| chronik_common::metadata::TopicConfig {
+            partition_count: 1,
+            replication_factor: 1,
+            retention_ms: None,
+            segment_bytes: 1024 * 1024 * 1024,
+            config: if searchable {
+                std::collections::HashMap::from([("searchable".to_string(), "true".to_string())])
+            } else {
+                std::collections::HashMap::new()
+            },
+        };
+        store.create_topic("shown", topic(true)).await.unwrap();
+        store.create_topic("plain", topic(false)).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = handler_with_wal(&tmp, store).await;
+        let wal = handler.wal_manager.clone().unwrap();
+        for t in ["shown", "plain"] {
+            // Offset 2 opens a transaction; the window begins at 6.
+            for offset in 0..10 {
+                let batch = canonical_batch(offset, offset == 2);
+                wal.append_canonical(t.to_string(), 0, bincode::serialize(&batch).unwrap(), offset, offset, 1)
+                    .await
+                    .unwrap();
+            }
+            handler.replay_transactions_before(t, 0, 6).await;
+        }
+        assert_eq!(handler.transaction_index().stable_end("shown", 0), 2);
+        assert_eq!(handler.transaction_index().stable_end("plain", 0), i64::MAX);
+
+        // What the archived state accounts for is not read again.
+        handler.transaction_index().seed(
+            "shown",
+            0,
+            Some(chronik_storage::txn_state::TxnState { through: 6, open: vec![], aborted: vec![] }),
+        );
+        handler.replay_transactions_before("shown", 0, 6).await;
+        assert_eq!(handler.transaction_index().stable_end("shown", 0), i64::MAX);
     }
 
     /// Moving the log start trims the leader-epoch history below it.

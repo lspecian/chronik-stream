@@ -11,6 +11,11 @@
 //! (`WalIndexer::write_parquet_records`, which skips anything a concurrent
 //! seal-time write covered first).
 //!
+//! Parquet holds what a `read_committed` consumer is given, and each file is
+//! listed with every offset read for it, so a file ends right before a record
+//! that has a row (or at the end of the gap): the transaction markers and
+//! aborted records after its last row belong to it, not to nothing.
+//!
 //! A range that yields no rows would look missing on every pass, so progress
 //! is kept per partition (per process) as the offset through which every gap
 //! has been written; after a restart each gap is read once more and only what
@@ -23,6 +28,7 @@ use crate::fetch_handler::FetchHandler;
 use crate::vector_catchup::{archived_ranges, read_log, LogRead};
 use chronik_common::metadata::traits::MetadataStore;
 use chronik_storage::canonical_record::CanonicalRecord;
+use chronik_storage::txn_state::CommittedView;
 use chronik_storage::WalIndexer;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -194,6 +200,37 @@ struct Step {
     through: i64,
 }
 
+/// The batches of `pending` that make the next file, taken out of it.
+///
+/// At the end of the gap (`last`): all of them. Before it: those before the
+/// last batch that has a row, which stays with what follows it to open the
+/// next file, so that no file to come is left with only batches that have no
+/// row. Empty when that leaves no row to write, unless `must_progress`: then
+/// whatever has one goes, so a pass always gets somewhere.
+fn take_file(
+    pending: &mut Vec<CanonicalRecord>,
+    view: &CommittedView,
+    last: bool,
+    must_progress: bool,
+) -> Vec<CanonicalRecord> {
+    if last {
+        return std::mem::take(pending);
+    }
+    let cut = pending.iter().rposition(|b| view.is_visible(b)).unwrap_or(0);
+    if view.any_visible(&pending[..cut]) {
+        let rest = pending.split_off(cut);
+        return std::mem::replace(pending, rest);
+    }
+    if must_progress {
+        return std::mem::take(pending);
+    }
+    Vec::new()
+}
+
+fn records_in(batches: &[CanonicalRecord]) -> usize {
+    batches.iter().map(|b| b.records.len()).sum()
+}
+
 /// Read `[lo, hi]` back from the log, at most `budget` records, and write it
 /// to Parquet in files of about `FILE_RECORDS`.
 async fn catch_up_range(
@@ -205,47 +242,50 @@ async fn catch_up_range(
     hi: i64,
     budget: usize,
 ) -> chronik_common::Result<Step> {
+    // Archived offsets are below every open transaction, so one view decides
+    // them all, for good.
+    let view = wal_indexer.committed_view(topic, partition);
     let mut step = Step { records: 0, files: 0, through: lo - 1 };
     let mut next = lo;
     let mut pending: Vec<CanonicalRecord> = Vec::new();
     let mut pending_count = 0usize;
-    let mut pending_through = lo - 1;
     loop {
-        let finished = next > hi || step.records + pending_count >= budget;
+        let last = next > hi;
+        let finished = last || step.records + pending_count >= budget;
         if pending_count > 0 && (finished || pending_count >= FILE_RECORDS) {
-            let (bytes, _) = wal_indexer
-                .write_parquet_records(topic, partition, std::mem::take(&mut pending))
-                .await
-                .map_err(|e| chronik_common::Error::Internal(format!("Parquet write failed: {}", e)))?;
-            step.records += pending_count;
-            if bytes > 0 {
-                step.files += 1;
+            let file = take_file(&mut pending, &view, last, finished && step.records == 0);
+            if let Some(file_through) = file.iter().map(|b| b.last_offset()).max() {
+                let file_count = records_in(&file);
+                let (bytes, _) = wal_indexer
+                    .write_parquet_records(topic, partition, file)
+                    .await
+                    .map_err(|e| chronik_common::Error::Internal(format!("Parquet write failed: {}", e)))?;
+                step.records += file_count;
+                if bytes > 0 {
+                    step.files += 1;
+                }
+                pending_count -= file_count;
+                step.through = file_through;
             }
-            pending_count = 0;
-            step.through = pending_through;
         }
         if finished {
-            if next > hi {
+            if last {
                 step.through = hi;
             }
             return Ok(step);
         }
-        let room = (budget - step.records - pending_count).min(FILE_RECORDS - pending_count);
+        // A file that is full and waits for a record with a row reads on in
+        // small steps.
+        let room = (budget - step.records - pending_count).min(FILE_RECORDS.saturating_sub(pending_count).max(1024));
         let LogRead { batches, count, through } = read_log(fetch, topic, partition, next, hi, room).await?;
         if through < next {
             // The log holds nothing at or after `next` (compacted, retained
             // away): nothing more to write in this gap.
             next = hi + 1;
-            if pending_count == 0 {
-                step.through = hi;
-                return Ok(step);
-            }
-            pending_through = hi;
             continue;
         }
         pending.extend(batches);
         pending_count += count;
-        pending_through = through;
         if pending_count == 0 {
             step.through = through;
         }
@@ -255,7 +295,83 @@ async fn catch_up_range(
 
 #[cfg(test)]
 mod tests {
-    use super::uncovered;
+    use super::{take_file, uncovered};
+    use chronik_storage::canonical_record::CanonicalRecord;
+    use chronik_storage::txn_state::{AbortedTxn, CommittedView};
+
+    /// One batch of one record at `offset`: a plain one, or one of the
+    /// aborted transaction of producer 7.
+    fn batch(offset: i64, aborted: bool) -> CanonicalRecord {
+        let mut b = CanonicalRecord {
+            base_offset: offset,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            is_transactional: false,
+            is_control: false,
+            compression: chronik_storage::canonical_record::CompressionType::None,
+            timestamp_type: chronik_storage::canonical_record::TimestampType::CreateTime,
+            base_timestamp: 0,
+            max_timestamp: 0,
+            records: vec![chronik_storage::canonical_record::CanonicalRecordEntry {
+                offset,
+                timestamp: 0,
+                key: None,
+                value: Some(b"v".to_vec()),
+                headers: vec![],
+                attributes: 0,
+            }],
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        };
+        if aborted {
+            b.producer_id = 7;
+            b.is_transactional = true;
+        }
+        b
+    }
+
+    fn view() -> CommittedView {
+        CommittedView {
+            stable_end: i64::MAX,
+            aborted: vec![AbortedTxn { producer_id: 7, first_offset: 0, last_offset: 1_000 }],
+        }
+    }
+
+    fn offsets(batches: &[CanonicalRecord]) -> Vec<i64> {
+        batches.iter().map(|b| b.base_offset).collect()
+    }
+
+    #[test]
+    fn a_file_ends_right_before_the_last_record_with_a_row() {
+        // 0 1 have rows, 2 has none, 3 has one, 4 has none: the file is 0..2
+        // and 3 4 open the next, which then stands for 4 too.
+        let mut pending = vec![batch(0, false), batch(1, false), batch(2, true), batch(3, false), batch(4, true)];
+        let file = take_file(&mut pending, &view(), false, false);
+        assert_eq!(offsets(&file), vec![0, 1, 2]);
+        assert_eq!(offsets(&pending), vec![3, 4]);
+    }
+
+    #[test]
+    fn the_end_of_a_gap_takes_everything() {
+        let mut pending = vec![batch(3, false), batch(4, true)];
+        let file = take_file(&mut pending, &view(), true, false);
+        assert_eq!(offsets(&file), vec![3, 4]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_file_without_a_row_waits_for_one() {
+        // Only the last batch has a row: nothing to write before it.
+        let mut pending = vec![batch(0, true), batch(1, true), batch(2, false)];
+        assert!(take_file(&mut pending, &view(), false, false).is_empty());
+        assert_eq!(pending.len(), 3);
+        // A pass that wrote nothing yet takes it all rather than read it again.
+        let file = take_file(&mut pending, &view(), false, true);
+        assert_eq!(offsets(&file), vec![0, 1, 2]);
+    }
 
     #[test]
     fn gaps_are_archived_offsets_parquet_does_not_cover() {

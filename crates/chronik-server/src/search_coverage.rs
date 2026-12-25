@@ -92,7 +92,9 @@ impl Coverage {
                 seen.insert(key.clone(), hwm);
                 let Some(&old) = previous.get(&key) else { continue };
                 let start = self.produce.get_log_start_offset(&topic.name, partition).await;
-                let end = old.min(hwm);
+                // Records at or above the last stable offset are searchable
+                // once the transaction before them ends.
+                let end = old.min(hwm).min(self.produce.transaction_index().stable_end(&topic.name, partition));
                 let mut ranges: Vec<(i64, i64)> = index
                     .get_segments_for_partition(&topic.name, partition)
                     .await
@@ -101,10 +103,17 @@ impl Coverage {
                     .map(|s| (s.min_offset, s.max_offset))
                     .collect();
                 if hot_on {
-                    if let Some(range) = self.hot.as_ref().unwrap().offset_range(&topic.name, partition).await {
+                    let hot = self.hot.as_ref().unwrap();
+                    if let Some(range) = hot.offset_range(&topic.name, partition).await {
                         ranges.push(range);
                     }
+                    // Transaction markers and aborted records: in no index,
+                    // and not missing from any.
+                    ranges.extend(hot.hidden_ranges(&topic.name, partition));
                 }
+                // Sealed segments that hold nothing else wait in the WAL for
+                // the segment after them.
+                ranges.extend(self.wal_indexer.held_hidden_ranges(&topic.name, partition).await);
                 let missing = uncovered(start, end, &mut ranges);
                 if missing > 0 {
                     offsets += missing as u64;

@@ -347,6 +347,25 @@ pub async fn apply_canonical_batch(
         .to_wal_payload()
         .map_err(|e| Error::Internal(format!("Failed to serialize replicated batch: {e}")))?;
 
+    // A follower must apply the same transaction-index updates as the leader,
+    // or read_committed served from this node computes a different LSO and
+    // aborted list than the leader would. Before the batch is in the log, as
+    // on the leader: what reads the log for search and SQL asks the index
+    // about every batch it finds, and one the index had not heard of would
+    // pass for a record outside any transaction.
+    if let Some(handler) = produce_handler {
+        let first_key = canonical.records.first().and_then(|r| r.key.as_deref());
+        handler.transaction_index().apply_log_batch(
+            topic,
+            partition,
+            canonical.producer_id,
+            canonical.is_transactional,
+            canonical.is_control,
+            first_key,
+            canonical.base_offset,
+        );
+    }
+
     wal_manager
         .append_canonical_with_acks(
             topic.to_string(),
@@ -364,9 +383,6 @@ pub async fn apply_canonical_batch(
             ))
         })?;
 
-    // A follower must apply the same transaction-index updates as the leader,
-    // or read_committed served from this node computes a different LSO and
-    // aborted list than the leader would.
     if let Some(handler) = produce_handler {
         // RP-3: record the epoch this batch was written under, exactly as the
         // leader did when it produced it.
@@ -391,17 +407,6 @@ pub async fn apply_canonical_batch(
             partition,
             canonical.partition_leader_epoch,
             base_offset,
-        );
-
-        let first_key = canonical.records.first().and_then(|r| r.key.as_deref());
-        handler.transaction_index().apply_log_batch(
-            topic,
-            partition,
-            canonical.producer_id,
-            canonical.is_transactional,
-            canonical.is_control,
-            first_key,
-            canonical.base_offset,
         );
 
         // Producer sequences, so this replica recognises a producer's resend

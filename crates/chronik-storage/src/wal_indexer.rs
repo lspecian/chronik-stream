@@ -19,6 +19,8 @@ use crate::{
     segment_index::{SegmentIndex, SegmentMetadata as SegmentIndexMetadata, ParquetSegmentMetadata},
 };
 use chronik_wal::{WalManager, WalRecord};
+use crate::txn_index::TxnIndex;
+use crate::txn_state::CommittedView;
 use chronik_common::{Result, Error};
 use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata as MetadataSegmentMetadata};
 use chronik_columnar::{
@@ -290,6 +292,18 @@ struct LocalArchive {
     record_count: usize,
 }
 
+impl LocalArchive {
+    /// The archive stands for every offset of `range`, also the ones whose
+    /// records it leaves out (transaction markers, aborted records): the
+    /// catalogue lists it with that range, so no offset of the log falls
+    /// between two archives.
+    fn covering(mut self, range: (i64, i64)) -> Self {
+        self.min_offset = self.min_offset.min(range.0);
+        self.max_offset = self.max_offset.max(range.1);
+        self
+    }
+}
+
 /// A hot index snapshot to merge an archive from, and the source to report the
 /// build to.
 type HotArchive = (Arc<dyn crate::hot_handoff::HotArchiveSource>, crate::hot_handoff::IndexSnapshot);
@@ -407,6 +421,93 @@ struct IndexedSegment {
     /// The offsets followers must reach before its WAL file goes; empty when
     /// the file is not waiting for them.
     awaiting_replicas: Vec<(TopicPartition, i64)>,
+}
+
+/// Why a sealed segment is left in the WAL for a later pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// It holds records at or above the last stable offset: a transaction
+    /// that began at or below them is still open, so nobody can say yet
+    /// which of its records a `read_committed` consumer is given.
+    Undecided,
+    /// A store would get none of its records (transaction markers, records
+    /// of aborted transactions). It is archived with the segment after it,
+    /// whose archive and Parquet file then stand for its offsets too: every
+    /// offset of the log stays inside some entry's range, as merges, the
+    /// coverage check and the SQL hot buffer's bound expect.
+    Hidden,
+}
+
+/// A sealed segment waiting (see [`Held`]).
+#[derive(Clone, Debug)]
+struct HeldSegment {
+    /// Its size then: a segment of another size is looked at again.
+    size: u64,
+    /// Its first and last offsets.
+    range: (i64, i64),
+    why: Held,
+}
+
+/// What a pass made of a sealed segment.
+enum Indexed {
+    /// Archived, together with the held segments in `with`. `awaiting_replicas`:
+    /// the offsets followers must reach before the WAL files go.
+    Done { awaiting_replicas: Vec<(TopicPartition, i64)>, with: Vec<String> },
+    /// Left where it is.
+    Held { range: (i64, i64), why: Held, stable_end: i64 },
+}
+
+/// The transactions of the log, as the indexer needs them: what a
+/// `read_committed` consumer is given of each partition, which is what the
+/// search archives, Parquet and the vector indexes may hold, and the sealed
+/// segments that wait for it.
+#[derive(Clone, Default)]
+pub(crate) struct Committed {
+    /// The server's transaction index. Unset (tests, tools): no partition
+    /// has a transaction, and only markers are left out.
+    index: Arc<std::sync::OnceLock<Arc<TxnIndex>>>,
+    held: Arc<RwLock<HashMap<String, HeldSegment>>>,
+}
+
+impl Committed {
+    pub(crate) fn view(&self, tp: &TopicPartition) -> CommittedView {
+        match self.index.get() {
+            Some(index) => index.view(&tp.topic, tp.partition),
+            None => CommittedView::all(),
+        }
+    }
+
+    fn stable_end(&self, topic: &str, partition: i32) -> i64 {
+        self.index.get().map_or(i64::MAX, |index| index.stable_end(topic, partition))
+    }
+
+    /// The held segments that go with `segment_id`: the ones right before it
+    /// in its partition's sealed segments, each held as [`Held::Hidden`] and
+    /// unchanged since, oldest first.
+    async fn hidden_before(&self, wal_manager: &WalManager, segment_id: &str) -> Vec<String> {
+        let held = self.held.read().await;
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let (topic, partition, seq, _) = segment_order_key(segment_id);
+        let mut earlier: Vec<(u64, String, u64)> = wal_manager
+            .get_sealed_segments_with_size()
+            .into_iter()
+            .filter_map(|(id, size)| {
+                let (t, p, s, _) = segment_order_key(&id);
+                (t == topic && p == partition && s < seq).then_some((s, id, size))
+            })
+            .collect();
+        earlier.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut with: Vec<String> = earlier
+            .into_iter()
+            .map_while(|(_, id, size)| {
+                held.get(&id).is_some_and(|h| h.why == Held::Hidden && h.size == size).then_some(id)
+            })
+            .collect();
+        with.reverse();
+        with
+    }
 }
 
 /// WAL Indexer - converts sealed WAL segments to Tantivy indexes
@@ -539,6 +640,10 @@ pub struct WalIndexer {
     /// from its snapshot when it holds exactly the segment's records
     /// (`hot_handoff`), and built from the WAL otherwise.
     hot_archive_source: HotSource,
+
+    /// What of the log the derived stores may hold, and the sealed segments
+    /// waiting for it (see [`Committed`]).
+    committed: Committed,
 }
 
 /// The indexer's handle on the hot text index (see `hot_archive_source`).
@@ -651,7 +756,39 @@ impl WalIndexer {
             cold_flush_listener: Arc::new(RwLock::new(Vec::new())),
             hot_vector_index: Arc::new(RwLock::new(None)),
             hot_archive_source: Arc::new(RwLock::new(None)),
+            committed: Committed::default(),
         }
+    }
+
+    /// The server's transaction index: from now on the search archives,
+    /// Parquet and vector indexes get what a `read_committed` consumer is
+    /// given, and a sealed segment is archived once every transaction with
+    /// records in it has ended. A second call is ignored.
+    pub fn set_transaction_index(&self, index: Arc<TxnIndex>) {
+        if self.committed.index.set(index).is_ok() {
+            info!("Transaction index wired to WalIndexer: derived stores hold committed records only");
+        }
+    }
+
+    /// What a `read_committed` consumer is given of the partition now.
+    pub fn committed_view(&self, topic: &str, partition: i32) -> CommittedView {
+        self.committed.view(&TopicPartition::new(topic.to_string(), partition))
+    }
+
+    /// The offsets of the partition's sealed segments that wait in the WAL
+    /// because no store would get a record of theirs (transaction markers,
+    /// aborted records): searchable nowhere, and nothing to search for.
+    pub async fn held_hidden_ranges(&self, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        self.committed
+            .held
+            .read()
+            .await
+            .iter()
+            .filter(|(id, h)| {
+                h.why == Held::Hidden && Self::segment_partition(id).is_some_and(|(t, p)| t == topic && p == partition)
+            })
+            .map(|(_, h)| h.range)
+            .collect()
     }
 
     /// Build sealed segments' archives from `source`'s snapshots where they
@@ -705,12 +842,17 @@ impl WalIndexer {
         // does. Seeding from the durable cold high-water mark restores the
         // invariant (hot serves only what cold does not) immediately.
         self.seed_hot_flushed_offsets(&buffer).await;
+        // The buffer serves what a `read_committed` consumer is given.
+        if let Some(index) = self.committed.index.get() {
+            buffer.attach_committed(index.clone());
+        }
         crate::early_parquet::EarlyParquet {
             config: self.config.clone(),
             object_store: self.object_store.clone(),
             metadata_store: self.metadata_store.clone(),
             wal_manager: self.wal_manager.clone(),
             buffer: buffer.clone(),
+            committed: self.committed.clone(),
         }
         .start();
         *self.hot_buffer.write().await = Some(buffer);
@@ -942,24 +1084,29 @@ impl WalIndexer {
             .is_some_and(|rest| rest.starts_with('/'))
     }
 
-    /// Archive `batches` of `topic`/`partition` as one Tantivy segment —
-    /// uploaded with its term filter and registered, exactly as the indexer
-    /// archives the WAL. For records the indexer missed (re-archived from the
-    /// log); the batches must hold only offsets no archive covers yet.
-    /// Returns (bytes written, highest offset archived).
-    /// Build `batches` into one archive and upload it, unregistered (see
-    /// `build_archive`): for a reindex, which swaps it in for the archive it
-    /// rebuilds.
+    /// Build `batches` into one Tantivy archive (a single segment) and upload
+    /// it with its term filter, unregistered: the catalogue entry, for a
+    /// reindex, which swaps it in for the archive it rebuilds. `key_suffix`
+    /// makes the file name distinct from that archive's. `covers`: the
+    /// offsets the archive stands for, which may be more than its records'
+    /// (see `LocalArchive::covering`).
     pub async fn build_unregistered_archive(
         &self,
         topic: &str,
         partition: i32,
         batches: Vec<CanonicalRecord>,
         key_suffix: &str,
+        covers: (i64, i64),
     ) -> Result<SegmentIndexMetadata> {
         let tp = TopicPartition::new(topic.to_string(), partition);
         let value_text = self.value_text_indexed(topic).await;
-        Self::build_archive(&self.config, &self.object_store, &tp, batches, Some(key_suffix), value_text, true).await
+        let local = {
+            let tp = tp.clone();
+            tokio::task::spawn_blocking(move || Self::build_archive_local(&tp, batches, value_text, true))
+                .await
+                .map_err(|e| Error::Internal(format!("Tantivy archive build task failed: {}", e)))??
+        };
+        Self::upload_archive(&self.config, &self.object_store, &tp, local.covering(covers), Some(key_suffix)).await
     }
 
     /// The topic's `searchable.value.index` (on when the topic is unknown).
@@ -1034,6 +1181,7 @@ impl WalIndexer {
         let cold_flush_listener = Arc::clone(&self.cold_flush_listener);
         let hot_vector_index = Arc::clone(&self.hot_vector_index);
         let hot_archive_source = Arc::clone(&self.hot_archive_source);
+        let committed = self.committed.clone();
         let snapshot_interval = self.config.snapshot_interval_secs();
 
         // CRITICAL v2.2.10: Spawn on dedicated runtime, NOT main runtime
@@ -1133,6 +1281,7 @@ impl WalIndexer {
                     &cold_flush_listener,
                     &hot_vector_index,
                     &hot_archive_source,
+                    &committed,
                 ).await {
                     Ok(stats) => {
                         if stats.segments_processed > 0 {
@@ -1196,11 +1345,12 @@ impl WalIndexer {
             &self.cold_flush_listener,
             &self.hot_vector_index,
             &self.hot_archive_source,
+            &self.committed,
         ).await
     }
 
     /// Index sealed segments (internal implementation)
-    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, indexing_in_progress, indexed_segments, segment_failures, vector_index_manager, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source))]
+    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, indexing_in_progress, indexed_segments, segment_failures, vector_index_manager, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source, committed))]
     #[allow(clippy::too_many_arguments)] // the indexer's state, passed to a free-standing pass
     async fn index_sealed_segments_internal(
         config: &WalIndexerConfig,
@@ -1219,6 +1369,7 @@ impl WalIndexer {
         cold_flush_listener: &Arc<RwLock<Vec<Arc<dyn ColdFlushListener>>>>,
         hot_vector_index: &Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
         hot_archive_source: &HotSource,
+        committed: &Committed,
     ) -> Result<IndexingStats> {
         let start_time = std::time::Instant::now();
         let mut stats = IndexingStats::default();
@@ -1228,7 +1379,7 @@ impl WalIndexer {
 
         let first = Self::pick_segments(
             config, wal_manager, metadata_store, indexing_in_progress, indexed_segments,
-            segment_failures, absent_topic_passes, &mut segment_sizes, config.max_segments_per_run, true,
+            segment_failures, absent_topic_passes, &mut segment_sizes, config.max_segments_per_run, true, committed,
         ).await;
         if first.is_empty() {
             return Ok(stats);
@@ -1261,6 +1412,7 @@ impl WalIndexer {
                         metadata_store.clone(),
                         segment.clone(),
                         hot_archive_source.clone(),
+                        committed.clone(),
                     ))
                 });
                 ahead.push_back((segment, prepare));
@@ -1269,7 +1421,7 @@ impl WalIndexer {
                 let more = Self::pick_segments(
                     config, wal_manager, metadata_store, indexing_in_progress, indexed_segments,
                     segment_failures, absent_topic_passes, &mut segment_sizes,
-                    config.max_segments_per_run - picked.len(), false,
+                    config.max_segments_per_run - picked.len(), false, committed,
                 ).await;
                 if !more.is_empty() {
                     picked.extend(more.iter().cloned());
@@ -1304,14 +1456,54 @@ impl WalIndexer {
                 hot_vector_index,
                 hot_archive_source,
                 prepared,
+                committed,
             ).await {
-                Ok(awaiting_replicas) => {
+                Ok(Indexed::Held { range, why, stable_end }) => {
+                    // Not a failure and not done: it stays sealed in the WAL
+                    // (served and replicated from there) and is looked at
+                    // again when the reason is gone (`pick_segments`).
+                    let size = segment_sizes.get(segment_id).copied().unwrap_or(0);
+                    let known = committed
+                        .held
+                        .write()
+                        .await
+                        .insert(segment_id.clone(), HeldSegment { size, range, why })
+                        .is_some_and(|h| h.why == why);
+                    if !known {
+                        match why {
+                            Held::Undecided => info!(
+                                segment = %segment_id, first_offset = range.0, last_offset = range.1,
+                                last_stable_offset = stable_end,
+                                "Segment left in the WAL: a transaction with records at or below it is still open"
+                            ),
+                            Held::Hidden => info!(
+                                segment = %segment_id, first_offset = range.0, last_offset = range.1,
+                                "Segment left in the WAL: only transaction markers and aborted records, archived with the next one"
+                            ),
+                        }
+                    }
+                }
+                Ok(Indexed::Done { awaiting_replicas, with }) => {
                     debug!(segment = %segment_id, "Successfully indexed segment");
                     // Record only fully clean passes: a segment whose upload or
                     // Parquet write failed must be retried on the next run.
                     if stats.errors == errors_before {
+                        // The held segments archived with it are done too.
+                        let mut finished: Vec<(String, u64)> = Vec::new();
+                        {
+                            let mut held = committed.held.write().await;
+                            for id in &with {
+                                if let Some(h) = held.remove(id) {
+                                    finished.push((id.clone(), h.size));
+                                }
+                            }
+                            held.remove(segment_id);
+                        }
                         if let Some(size) = segment_sizes.get(segment_id) {
-                            Self::remember_indexed(wal_manager, indexed_segments, segment_id, *size, awaiting_replicas).await;
+                            finished.push((segment_id.clone(), *size));
+                        }
+                        for (id, size) in finished {
+                            Self::remember_indexed(wal_manager, indexed_segments, &id, size, awaiting_replicas.clone()).await;
                         }
                         // A clean pass clears the backoff. The next failure
                         // starts from one attempt again, so a segment that
@@ -1361,6 +1553,7 @@ impl WalIndexer {
         segment_sizes: &mut HashMap<String, u64>,
         limit: usize,
         first_pick: bool,
+        committed: &Committed,
     ) -> Vec<String> {
         // v2.2.16: Force-seal stale segments before checking for sealed segments
         // This ensures low-volume topics get indexed even if they don't produce
@@ -1396,6 +1589,13 @@ impl WalIndexer {
         {
             let in_progress = indexing_in_progress.read().await;
             let done = indexed_segments.read().await;
+            let mut held = committed.held.write().await;
+            // A held segment that is gone (retention, a deleted topic) or was
+            // cut (a truncation) is no longer the one that was looked at.
+            if !held.is_empty() {
+                let sizes: HashMap<&str, u64> = sealed_segments.iter().map(|(id, size)| (id.as_str(), *size)).collect();
+                held.retain(|id, h| sizes.get(id.as_str()) == Some(&h.size));
+            }
             for (segment, size) in sealed_segments {
                 if in_progress.contains(&segment) {
                     continue;
@@ -1403,6 +1603,20 @@ impl WalIndexer {
                 if done.get(&segment).is_some_and(|d| d.size == size) {
                     already_done += 1;
                     continue;
+                }
+                match held.get(&segment).map(|h| (h.why, h.range.1)) {
+                    // Archived with the segment after it, when that one is.
+                    Some((Held::Hidden, _)) => continue,
+                    // Until the last stable offset has passed its records.
+                    Some((Held::Undecided, last)) => {
+                        let stable_end = Self::segment_partition(&segment)
+                            .map_or(i64::MAX, |(topic, partition)| committed.stable_end(&topic, partition));
+                        if stable_end <= last {
+                            continue;
+                        }
+                        held.remove(&segment);
+                    }
+                    None => {}
                 }
                 segment_sizes.insert(segment.clone(), size);
                 segments_to_index.push(segment);
@@ -1906,6 +2120,7 @@ impl WalIndexer {
         metadata_store: Arc<dyn MetadataStore>,
         segment_id: String,
         hot_source: HotSource,
+        committed: Committed,
     ) -> Option<PreparedSegment> {
         let (topic, partition) = Self::segment_partition(&segment_id)?;
         // Sampled under the archive lock: a truncation holds it from before it
@@ -1925,12 +2140,23 @@ impl WalIndexer {
         let (tp_records, records_indexed) = Self::decode_segment(records).ok()?;
         let decoded = started.elapsed();
         // Searchable partitions, each with whether JSON values are also
-        // indexed as one text under `value`.
+        // indexed as one text under `value`, and what of them a
+        // `read_committed` consumer is given: that is what is archived.
         let mut searchable = HashMap::new();
-        for tp in tp_records.keys() {
+        for (tp, records) in &tp_records {
             let config = metadata_store.get_topic(&tp.topic).await.ok().flatten().map(|t| t.config).unwrap_or_default();
+            if !has_derived_store(&config) {
+                continue;
+            }
+            // A segment that waits (a transaction still open, or held
+            // segments to archive with it) is not prepared: `index_segment`
+            // decides, under the archive lock.
+            let view = committed.view(tp);
+            if !view.decides(records) || !committed.hidden_before(&wal_manager, &segment_id).await.is_empty() {
+                return None;
+            }
             if config.is_searchable() {
-                searchable.insert(tp.clone(), config.is_value_text_indexed());
+                searchable.insert(tp.clone(), (config.is_value_text_indexed(), view));
             }
         }
         // Hot index snapshots, taken here: the merge from them runs below.
@@ -1949,10 +2175,12 @@ impl WalIndexer {
                 if let Ok(bytes) = crate::archive::encode_raw_segment(records) {
                     raw.insert(tp.clone(), bytes);
                 }
-                if let (Some(&value_text), false) = (searchable.get(tp), records.is_empty()) {
-                    match Self::build_segment_archive(tp, records.clone(), value_text, hot.remove(tp)) {
+                let Some((value_text, view)) = searchable.get(tp) else { continue };
+                let visible = view.visible(records);
+                if let (Some(covers), false) = (offset_range(records), visible.is_empty()) {
+                    match Self::build_segment_archive(tp, visible, *value_text, hot.remove(tp)) {
                         Ok(local) => {
-                            archives.insert(tp.clone(), local);
+                            archives.insert(tp.clone(), local.covering(covers));
                         }
                         Err(e) => debug!(topic = %tp.topic, partition = tp.partition, "archive not prepared: {}", e),
                     }
@@ -1972,7 +2200,7 @@ impl WalIndexer {
     }
 
     /// Index a single sealed WAL segment
-    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, vector_index_manager, stats, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source, prepared))]
+    #[instrument(skip(config, wal_manager, object_store, segment_index, metadata_store, vector_index_manager, stats, is_leader, hot_buffer, replication_progress, cold_flush_listener, hot_vector_index, hot_archive_source, prepared, committed))]
     #[allow(clippy::too_many_arguments)] // the indexer's state, passed to a free-standing pass
     async fn index_segment(
         config: &WalIndexerConfig,
@@ -1990,7 +2218,8 @@ impl WalIndexer {
         hot_vector_index: &Arc<RwLock<Option<Arc<chronik_columnar::hot_vector_index::HotVectorIndex>>>>,
         hot_archive_source: &HotSource,
         prepared: Option<PreparedSegment>,
-    ) -> Result<Vec<(TopicPartition, i64)>> {
+        committed: &Committed,
+    ) -> Result<Indexed> {
         info!(segment = %segment_id, "Indexing WAL segment");
 
         // Snapshot the error count so we can gate WAL-segment deletion on a
@@ -2017,7 +2246,7 @@ impl WalIndexer {
                 if metadata_store.get_topic(&topic).await.ok().flatten().is_none() {
                     debug!(segment = %segment_id, "Topic no longer in the catalog — not archiving");
                     stats.segments_processed += 1;
-                    return Ok(Vec::new());
+                    return Ok(Indexed::Done { awaiting_replicas: Vec::new(), with: Vec::new() });
                 }
                 Some(guard)
             }
@@ -2037,19 +2266,36 @@ impl WalIndexer {
             }
             valid
         });
+        // The sealed segments right before this one that wait for it (see
+        // `Held::Hidden`): they are archived with it as one, so work prepared
+        // for this segment alone is of no use.
+        let with = committed.hidden_before(wal_manager, segment_id).await;
+        let prepared = if with.is_empty() { prepared } else { None };
+        // Where each of them ends: the raw tier keeps one object per WAL
+        // segment, also when they are archived together, so the object a
+        // held segment got while it waited is the one written again here.
+        let with_ends: Vec<i64> = {
+            let held = committed.held.read().await;
+            with.iter().filter_map(|id| held.get(id).map(|h| h.range.1)).collect()
+        };
         let (tp_records, mut raw_prepared, mut archives_prepared) = match prepared {
             Some(p) => {
                 stats.records_indexed += p.records_indexed;
                 (p.tp_records, p.raw, p.archives)
             }
             None => {
-                // Read all records from the segment (v1.3.47+: direct call)
-                let records = wal_manager.read_segment(segment_id).await
-                    .map_err(|e| Error::Internal(format!("Failed to read segment {}: {}", segment_id, e)))?;
+                // Read all records, oldest segment first (v1.3.47+: direct call)
+                let mut records = Vec::new();
+                for id in with.iter().map(String::as_str).chain([segment_id]) {
+                    records.extend(
+                        wal_manager.read_segment(id).await
+                            .map_err(|e| Error::Internal(format!("Failed to read segment {}: {}", id, e)))?,
+                    );
+                }
                 if records.is_empty() {
                     info!(segment = %segment_id, "Segment is empty, skipping");
                     stats.segments_processed += 1;
-                    return Ok(Vec::new());
+                    return Ok(Indexed::Done { awaiting_replicas: Vec::new(), with });
                 }
                 let (tp_records, records_indexed) = Self::decode_segment(records)?;
                 stats.records_indexed += records_indexed;
@@ -2074,24 +2320,62 @@ impl WalIndexer {
             .collect();
         tp_max_offsets.retain(|(_, max)| *max >= 0);
 
+        // Which tiers each topic gets, and what of its records they may hold.
+        // v2.2.16: Only index searchable topics for Tantivy
+        // v2.2.21: Only create Parquet files for columnar-enabled topics
+        // v2.2.22: Only generate embeddings for vector-enabled topics
+        // The search archive, Parquet and the vectors hold what a
+        // `read_committed` consumer is given, so a segment of such a topic
+        // waits in the WAL until every transaction with records in it has
+        // ended (`Held::Undecided`), and one that would give a store nothing
+        // waits for the segment after it (`Held::Hidden`). Decided here,
+        // before anything is written. The raw tier holds every batch.
+        let mut plans = HashMap::new();
+        for (tp, records) in &tp_records {
+            // Look up topic config from metadata store. If topic not yet in metadata
+            // (e.g., follower node hasn't received TopicCreated event yet), fall back
+            // to a default TopicConfig which respects env var defaults like
+            // CHRONIK_DEFAULT_VECTOR_ENABLED, CHRONIK_DEFAULT_COLUMNAR, etc.
+            let config = metadata_store.get_topic(&tp.topic).await
+                .ok()
+                .flatten()
+                .map(|t| t.config)
+                .unwrap_or_default();
+            let view = match has_derived_store(&config) {
+                true => committed.view(tp),
+                false => CommittedView::all(),
+            };
+            if let Some(range) = offset_range(records) {
+                if !view.decides(records) {
+                    return Ok(Indexed::Held { range, why: Held::Undecided, stable_end: view.stable_end });
+                }
+                let nothing_to_search = config.is_searchable()
+                    && only_hidden_left(records, &Self::archived_ranges(segment_index, tp).await, &view);
+                let nothing_to_query = config.is_columnar_enabled()
+                    && only_hidden_left(records, &Self::cold_ranges(metadata_store, tp).await?, &view);
+                if nothing_to_search || nothing_to_query {
+                    // Its batches (a COMMIT or ABORT marker, aborted records)
+                    // go to the raw tier and the stored transaction state now,
+                    // not when the next segment comes: until then the WAL
+                    // would be their only copy, also across a clean stop. The
+                    // WAL file stays until the segment is archived; a failure
+                    // retries the segment, as a failed upload does.
+                    Self::upload_raw_segments(object_store, metadata_store, tp, records, &with_ends, is_leader, None).await?;
+                    crate::txn_state::record_segment(object_store.as_ref(), &tp.topic, tp.partition, records)
+                        .await
+                        .map_err(|e| Error::Internal(format!("Failed to store the transaction state of {}: {}", segment_id, e)))?;
+                    return Ok(Indexed::Held { range, why: Held::Hidden, stable_end: view.stable_end });
+                }
+            }
+            plans.insert(
+                tp.clone(),
+                (config.is_searchable(), config.is_columnar_enabled(), config.is_vector_enabled(), config.is_value_text_indexed(), view),
+            );
+        }
+
         // Process each topic-partition: upload raw segments + create Tantivy indexes
         for (tp, canonical_records) in tp_records {
-            // Which tiers this topic gets.
-            // v2.2.16: Only index searchable topics for Tantivy
-            // v2.2.21: Only create Parquet files for columnar-enabled topics
-            // v2.2.22: Only generate embeddings for vector-enabled topics
-            let (is_searchable, is_columnar, is_vector, value_text) = {
-                // Look up topic config from metadata store. If topic not yet in metadata
-                // (e.g., follower node hasn't received TopicCreated event yet), fall back
-                // to a default TopicConfig which respects env var defaults like
-                // CHRONIK_DEFAULT_VECTOR_ENABLED, CHRONIK_DEFAULT_COLUMNAR, etc.
-                let config = metadata_store.get_topic(&tp.topic).await
-                    .ok()
-                    .flatten()
-                    .map(|t| t.config)
-                    .unwrap_or_default();
-                (config.is_searchable(), config.is_columnar_enabled(), config.is_vector_enabled(), config.is_value_text_indexed())
-            };
+            let Some((is_searchable, is_columnar, is_vector, value_text, view)) = plans.remove(&tp) else { continue };
 
             // The Tantivy archive (searchable topics) is built on its own task
             // while this one writes the raw segment: they read the same records
@@ -2122,6 +2406,9 @@ impl WalIndexer {
                 }
                 None => (prebuilt, None),
             };
+            // The archive lists every offset of the segment no archive holds
+            // yet, also those of the batches it leaves out.
+            let covers = uncovered_range(&canonical_records, &archived);
             let segment_end = canonical_records.iter().map(|r| r.last_offset()).max().unwrap_or(-1);
             let tantivy = is_searchable.then(|| {
                 let (config, object_store, segment_index, tp) =
@@ -2129,8 +2416,8 @@ impl WalIndexer {
                 let hot_archive_source = hot_archive_source.clone();
                 let records = match (&prebuilt, unarchived) {
                     (Some(_), _) => Vec::new(),
-                    (None, Some(rest)) => rest,
-                    (None, None) => canonical_records.clone(),
+                    (None, Some(rest)) => view.visible(&rest),
+                    (None, None) => view.visible(&canonical_records),
                 };
                 tokio::spawn(async move {
                     if prebuilt.is_none() && records.is_empty() {
@@ -2140,17 +2427,18 @@ impl WalIndexer {
                         Some(_) => None,
                         None => Self::hot_snapshot(&hot_archive_source, &tp).await,
                     };
-                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt, value_text, hot).await
+                    Self::create_tantivy_index(&config, &object_store, &segment_index, &tp, records, prebuilt, value_text, hot, covers).await
                 })
             });
 
             // STEP 1: Upload raw segment data to S3 (Tier 2: warm storage)
             // This preserves the actual message data for consumption
-            match Self::upload_raw_segment(
+            match Self::upload_raw_segments(
                 object_store,
                 metadata_store,
                 &tp,
                 &canonical_records,
+                &with_ends,
                 is_leader,
                 raw_prepared.remove(&tp),
             ).await {
@@ -2199,7 +2487,7 @@ impl WalIndexer {
                 None
             };
             let records_for_vector = if is_vector {
-                Some(canonical_records)
+                Some(view.visible(&canonical_records))
             } else {
                 drop(canonical_records);
                 None
@@ -2264,6 +2552,7 @@ impl WalIndexer {
                     metadata_store,
                     &tp,
                     records,
+                    &view,
                 ).await {
                     Ok((bytes_written, max_offset)) => {
                         info!(
@@ -2440,17 +2729,19 @@ impl WalIndexer {
                 awaiting_replicas = tp_max_offsets;
             }
         } else if Self::may_delete_wal_segment(config.delete_after_index, errors_at_start, stats.errors) {
-            let removed = wal_manager.delete_segment(segment_id).await
-                .map_err(|e| Error::Internal(format!("Failed to delete segment {}: {}", segment_id, e)))?;
-            if removed {
-                info!(segment = %segment_id, "Deleted WAL segment after indexing");
-            } else if Self::topic_deleted(metadata_store, segment_id).await {
-                // The topic was deleted while this segment was being archived:
-                // its deletion removed the WAL directory (and purges what this
-                // pass wrote). Expected, not a lost file.
-                debug!(segment = %segment_id, "WAL segment already removed with its deleted topic");
-            } else {
-                warn!(segment = %segment_id, "WAL segment indexed but no file was deleted (not tracked or already gone)");
+            for segment_id in with.iter().map(String::as_str).chain([segment_id]) {
+                let removed = wal_manager.delete_segment(segment_id).await
+                    .map_err(|e| Error::Internal(format!("Failed to delete segment {}: {}", segment_id, e)))?;
+                if removed {
+                    info!(segment = %segment_id, "Deleted WAL segment after indexing");
+                } else if Self::topic_deleted(metadata_store, segment_id).await {
+                    // The topic was deleted while this segment was being archived:
+                    // its deletion removed the WAL directory (and purges what this
+                    // pass wrote). Expected, not a lost file.
+                    debug!(segment = %segment_id, "WAL segment already removed with its deleted topic");
+                } else {
+                    warn!(segment = %segment_id, "WAL segment indexed but no file was deleted (not tracked or already gone)");
+                }
             }
         } else if config.delete_after_index {
             warn!(
@@ -2461,7 +2752,7 @@ impl WalIndexer {
         }
 
         stats.segments_processed += 1;
-        Ok(awaiting_replicas)
+        Ok(Indexed::Done { awaiting_replicas, with })
     }
 
     /// Upload raw segment data to S3 for message consumption (Tier 2: warm storage)
@@ -2469,6 +2760,29 @@ impl WalIndexer {
     /// This stores the actual CanonicalRecords (bincode-serialized) so consumers can
     /// fetch messages from S3 when they're no longer in local WAL/segments.
     #[instrument(skip(object_store, metadata_store, canonical_records, is_leader, encoded))]
+    /// [`Self::upload_raw_segment`] once per WAL segment the records came
+    /// from: `ends` are the last offsets of all but the last of them, oldest
+    /// first (none: one segment, which may come encoded already). Returns the
+    /// bytes written.
+    async fn upload_raw_segments(
+        object_store: &Arc<dyn ObjectStore>,
+        metadata_store: &Arc<dyn MetadataStore>,
+        tp: &TopicPartition,
+        canonical_records: &[CanonicalRecord],
+        ends: &[i64],
+        is_leader: &Arc<AtomicBool>,
+        encoded: Option<Vec<u8>>,
+    ) -> Result<u64> {
+        if ends.is_empty() {
+            return Self::upload_raw_segment(object_store, metadata_store, tp, canonical_records, is_leader, encoded).await;
+        }
+        let mut bytes = 0;
+        for chunk in split_at_ends(canonical_records, ends) {
+            bytes += Self::upload_raw_segment(object_store, metadata_store, tp, &chunk, is_leader, None).await?;
+        }
+        Ok(bytes)
+    }
+
     async fn upload_raw_segment(
         object_store: &Arc<dyn ObjectStore>,
         metadata_store: &Arc<dyn MetadataStore>,
@@ -2583,6 +2897,7 @@ impl WalIndexer {
         prebuilt: Option<LocalArchive>,
         value_text_for_json: bool,
         hot: Option<HotArchive>,
+        covers: Option<(i64, i64)>,
     ) -> Result<(u64, i64)> {
         let segment_metadata = match prebuilt {
             Some(local) => Self::upload_archive(config, object_store, tp, local, None).await?,
@@ -2594,6 +2909,10 @@ impl WalIndexer {
                 })
                 .await
                 .map_err(|e| Error::Internal(format!("Tantivy archive build task failed: {}", e)))??;
+                let local = match covers {
+                    Some(range) => local.covering(range),
+                    None => local,
+                };
                 Self::upload_archive(config, object_store, tp, local, None).await?
             }
         };
@@ -2612,30 +2931,8 @@ impl WalIndexer {
         Ok((bytes_written, max_offset))
     }
 
-    /// Build `canonical_records` into one Tantivy archive and upload it with
-    /// its term filter, without registering it: the catalogue entry to add (or
-    /// to swap in for others, as a reindex does). `key_suffix` makes the file
-    /// name distinct from an archive of the same range it will replace.
-    async fn build_archive(
-        config: &WalIndexerConfig,
-        object_store: &Arc<dyn ObjectStore>,
-        tp: &TopicPartition,
-        canonical_records: Vec<CanonicalRecord>,
-        key_suffix: Option<&str>,
-        value_text_for_json: bool,
-        single_segment: bool,
-    ) -> Result<SegmentIndexMetadata> {
-        let local = {
-            let tp = tp.clone();
-            tokio::task::spawn_blocking(move || Self::build_archive_local(&tp, canonical_records, value_text_for_json, single_segment))
-                .await
-                .map_err(|e| Error::Internal(format!("Tantivy archive build task failed: {}", e)))??
-        };
-        Self::upload_archive(config, object_store, tp, local, key_suffix).await
-    }
-
-    /// The CPU half of [`Self::build_archive`]: index the records into a tar
-    /// (and its term filter) in a temporary directory. Blocking.
+    /// Index the records into one Tantivy archive: a tar (and its term
+    /// filter) in a temporary directory. Blocking.
     fn build_archive_local(
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
@@ -2763,7 +3060,7 @@ impl WalIndexer {
         }))
     }
 
-    /// The I/O half of [`Self::build_archive`]: upload a built archive and its
+    /// Upload a built archive ([`Self::build_archive_local`]) and its
     /// term filter; returns the catalogue entry (not registered).
     async fn upload_archive(
         config: &WalIndexerConfig,
@@ -2839,18 +3136,26 @@ impl WalIndexer {
     /// saw a range uncovered would both write it — two files for one range,
     /// every row counted twice (#41).
     ///
+    /// `canonical_records` are every batch of a stretch of the log; the file
+    /// holds the rows of those `view` gives a `read_committed` consumer, and
+    /// is registered with the range of all of them, so the offsets of the
+    /// batches left out (transaction markers, aborted records) are not a gap
+    /// between two files. Nothing is written when no row is left: the caller
+    /// passes those batches again with later ones.
+    ///
     /// Returns (bytes_written, end of the contiguous run cold now holds).
-    #[instrument(skip(config, object_store, metadata_store, canonical_records))]
+    #[instrument(skip(config, object_store, metadata_store, canonical_records, view))]
     pub(crate) async fn create_parquet_segment(
         config: &WalIndexerConfig,
         object_store: &Arc<dyn ObjectStore>,
         metadata_store: &Arc<dyn MetadataStore>,
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
+        view: &CommittedView,
     ) -> Result<(u64, i64)> {
         let lock = parquet_flush_lock(tp);
         let _held = lock.lock().await;
-        Self::create_parquet_segment_locked(config, object_store, metadata_store, tp, canonical_records)
+        Self::create_parquet_segment_locked(config, object_store, metadata_store, tp, canonical_records, view)
             .await
     }
 
@@ -2860,10 +3165,13 @@ impl WalIndexer {
         metadata_store: &Arc<dyn MetadataStore>,
         tp: &TopicPartition,
         canonical_records: Vec<CanonicalRecord>,
+        view: &CommittedView,
     ) -> Result<(u64, i64)> {
         if canonical_records.is_empty() {
             return Ok((0, -1));
         }
+        let scanned = canonical_records;
+        let canonical_records = view.visible(&scanned);
 
         // Get topic config to read columnar settings
         let topic_config = metadata_store.get_topic(&tp.topic).await
@@ -2900,15 +3208,6 @@ impl WalIndexer {
             })
             .collect();
 
-        if kafka_records.is_empty() {
-            debug!(
-                topic = %tp.topic,
-                partition = tp.partition,
-                "No records to write to Parquet"
-            );
-            return Ok((0, -1));
-        }
-
         // Idempotent flush (#41): never re-write offsets that are already in a
         // cold segment. The in-memory "already indexed" guard is empty after a
         // restart, so the indexer re-reads sealed WAL segments it has already
@@ -2937,14 +3236,16 @@ impl WalIndexer {
                 "Skipping offsets already present in cold Parquet (idempotent flush)"
             );
         }
-        if kafka_records.is_empty() {
-            // Everything here is already in cold. Nothing to write.
+        // The offsets the file stands for: all that were read and cold does
+        // not cover, with or without a row.
+        let (Some((min_offset, max_offset)), false) = (uncovered_range(&scanned, &cold), kafka_records.is_empty()) else {
+            // Everything here is already in cold, or is nothing a query is
+            // given. Nothing to write.
             return Ok((0, cold_prefix_end(&cold)));
-        }
+        };
+        drop(scanned);
 
-        // Calculate offset and timestamp ranges for naming
-        let min_offset = kafka_records.iter().map(|r| r.offset).min().unwrap_or(0);
-        let max_offset = kafka_records.iter().map(|r| r.offset).max().unwrap_or(0);
+        // Calculate timestamp ranges for naming
         let min_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
         let max_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
 
@@ -3529,6 +3830,8 @@ impl WalIndexer {
         cut_mark: u64,
     ) -> Result<EmbedOutcome> {
         let tp = TopicPartition::new(topic.to_string(), partition);
+        // Only what a `read_committed` consumer is given has a vector.
+        let records = self.committed.view(&tp).visible(&records);
         let hot_vec = self.hot_vector_index.read().await.clone();
         Self::process_vector_embeddings_with_model(
             &self.config,
@@ -3560,6 +3863,7 @@ impl WalIndexer {
             &self.metadata_store,
             &tp,
             records,
+            &self.committed.view(&tp),
         )
         .await?;
         if flushed >= 0 {
@@ -3674,6 +3978,11 @@ impl WalIndexer {
                 }
             };
 
+            // Only what a `read_committed` consumer is given has a vector.
+            let canonical_records = self
+                .committed
+                .view(&TopicPartition::new(topic.to_string(), segment.partition as i32))
+                .visible(&canonical_records);
             if canonical_records.is_empty() {
                 continue;
             }
@@ -4196,6 +4505,7 @@ mod tests {
             &metadata_store,
             &tp,
             records,
+            &CommittedView::all(),
         ).await.unwrap();
 
         // 8. Verify bytes were written (create_parquet_segment returns (bytes, max_offset))
@@ -4336,6 +4646,7 @@ mod tests {
             &metadata_store,
             &tp,
             records,
+            &CommittedView::all(),
         ).await.unwrap();
 
         assert!(bytes_written > 0);
@@ -4484,7 +4795,7 @@ mod tests {
 
         // First flush of [0,3): writes and registers one segment.
         let (b1, m1) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3), &CommittedView::all(),
         ).await.unwrap();
         assert!(b1 > 0, "first flush should write bytes");
         assert_eq!(m1, 2, "highest offset is 2");
@@ -4493,7 +4804,7 @@ mod tests {
         // Re-flush of the SAME [0,3) (restart re-index): no new segment, but it
         // still reports the high offset so the hot buffer can evict.
         let (b2, m2) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(0, 3), &CommittedView::all(),
         ).await.unwrap();
         assert_eq!(b2, 0, "re-flush must write nothing");
         assert_eq!(m2, 2, "re-flush still reports the high offset for eviction");
@@ -4502,7 +4813,7 @@ mod tests {
         // A batch that overlaps the tail AND extends past it: only the new
         // offsets [3,5) are written, as one non-overlapping segment.
         let (b3, m3) = WalIndexer::create_parquet_segment(
-            &indexer_config, &object_store, &metadata_store, &tp, batch(2, 3),
+            &indexer_config, &object_store, &metadata_store, &tp, batch(2, 3), &CommittedView::all(),
         ).await.unwrap();
         assert!(b3 > 0, "the new tail should be written");
         assert_eq!(m3, 4, "highest offset is now 4");
@@ -4838,6 +5149,57 @@ fn without_covered(batches: &[CanonicalRecord], covered: &[(i64, i64)]) -> Optio
     )
 }
 
+/// Whether the topic has a store derived from its log (search archives,
+/// Parquet, vectors): those hold what a `read_committed` consumer is given,
+/// so its segments wait for their transactions to end. A topic with none is
+/// archived as it is written.
+fn has_derived_store(config: &chronik_common::metadata::traits::TopicConfig) -> bool {
+    config.is_searchable() || config.is_columnar_enabled() || config.is_vector_enabled()
+}
+
+/// The lowest and highest offsets of the batches' records.
+fn offset_range(batches: &[CanonicalRecord]) -> Option<(i64, i64)> {
+    let offsets = || batches.iter().flat_map(|b| &b.records).map(|r| r.offset);
+    offsets().min().zip(offsets().max())
+}
+
+/// [`offset_range`] of the records the merged ranges do not cover.
+fn uncovered_range(batches: &[CanonicalRecord], covered: &[(i64, i64)]) -> Option<(i64, i64)> {
+    let offsets = || batches.iter().flat_map(|b| &b.records).map(|r| r.offset).filter(|o| !range_covers(covered, *o));
+    offsets().min().zip(offsets().max())
+}
+
+/// Whether a store that already covers `covered` would get nothing of a
+/// segment although the segment has offsets it does not cover: every such
+/// record is one a `read_committed` consumer is never given. Writing nothing
+/// would leave those offsets outside every entry's range (see
+/// [`Held::Hidden`]).
+fn only_hidden_left(batches: &[CanonicalRecord], covered: &[(i64, i64)], view: &CommittedView) -> bool {
+    let mut left = false;
+    for batch in batches {
+        if batch.records.iter().any(|r| !range_covers(covered, r.offset)) {
+            if view.is_visible(batch) {
+                return false;
+            }
+            left = true;
+        }
+    }
+    left
+}
+
+/// The batches cut where each of `ends` (last offsets, ascending) ends: one
+/// part per end and one for the rest, empty parts left out. Batches come in
+/// offset order, oldest segment first.
+fn split_at_ends(batches: &[CanonicalRecord], ends: &[i64]) -> Vec<Vec<CanonicalRecord>> {
+    let mut parts: Vec<Vec<CanonicalRecord>> = vec![Vec::new(); ends.len() + 1];
+    for batch in batches {
+        let part = ends.iter().position(|end| batch.last_offset() <= *end).unwrap_or(ends.len());
+        parts[part].push(batch.clone());
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
 /// End of the contiguous run the merged ranges hold from their lowest offset,
 /// or -1 if there are none.
 fn cold_prefix_end(merged: &[(i64, i64)]) -> i64 {
@@ -5024,6 +5386,7 @@ mod prepare_tests {
             &w.hot_vector_index,
             &w.hot_archive_source,
             prepared,
+            &w.committed,
         )
         .await
         .unwrap();
@@ -5135,7 +5498,7 @@ mod prepare_tests {
         let dir = tempfile::tempdir().unwrap();
         let w = indexer(dir.path()).await;
         let segment = sealed(&w);
-        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone())
+        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone(), w.committed.clone())
             .await
             .expect("a sealed segment of a searchable topic is prepared");
         assert_eq!(prepared.records_indexed, 100);
@@ -5154,7 +5517,7 @@ mod prepare_tests {
         let dir = tempfile::tempdir().unwrap();
         let w = indexer(dir.path()).await;
         let segment = sealed(&w);
-        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone())
+        let prepared = WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone(), w.committed.clone())
             .await
             .unwrap();
         assert_eq!(prepared.archives.len(), 1);
@@ -5265,7 +5628,7 @@ mod prepare_tests {
                     .await
                     .unwrap();
                 let prepared = if prepare {
-                    WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await
+                    WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone(), w.committed.clone()).await
                 } else {
                     None
                 };
@@ -5287,7 +5650,7 @@ mod prepare_tests {
             let hot = TestHot::of(&w, &segment, &[]).await;
             w.set_hot_archive_source(hot.clone()).await;
             let prepared = if prepare {
-                WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await
+                WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone(), w.committed.clone()).await
             } else {
                 None
             };
@@ -5310,10 +5673,286 @@ mod prepare_tests {
         let hot = TestHot::of(&w, &segment, &[42]).await;
         w.set_hot_archive_source(hot.clone()).await;
         let prepared =
-            WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone()).await;
+            WalIndexer::prepare_segment(w.wal_manager.clone(), w.metadata_store.clone(), segment.clone(), w.hot_archive_source.clone(), w.committed.clone()).await;
         finish(&w, &segment, prepared).await;
         assert_eq!(hot.built(), vec![false], "built from the WAL");
         assert_eq!(archived(&w).await, vec![(0, 99, 100)]);
         assert_eq!(archived_records(&w).await.len(), 100);
+    }
+}
+
+#[cfg(test)]
+mod committed_tests {
+    //! The search archive and Parquet hold what a `read_committed` consumer
+    //! is given, and their entries still list every offset of the log.
+    use super::*;
+    use crate::object_store::{LocalBackend, ObjectStoreConfig, StorageBackend};
+    use chronik_common::metadata::{InMemoryMetadataStore, TopicConfig};
+
+    const TOPIC: &str = "txn";
+    const COMMIT: i16 = 1;
+    const ABORT: i16 = 0;
+
+    /// `n` records from `base`, of producer `producer_id`'s transaction when
+    /// it is not -1.
+    fn data(base: i64, n: i64, producer_id: i64) -> CanonicalRecord {
+        CanonicalRecord {
+            base_offset: base,
+            partition_leader_epoch: 0,
+            producer_id,
+            producer_epoch: if producer_id < 0 { -1 } else { 0 },
+            base_sequence: -1,
+            is_transactional: producer_id >= 0,
+            is_control: false,
+            compression: crate::canonical_record::CompressionType::None,
+            timestamp_type: TimestampType::CreateTime,
+            base_timestamp: 1_700_000_000_000 + base,
+            max_timestamp: 1_700_000_000_000 + base + n - 1,
+            records: (base..base + n)
+                .map(|o| CanonicalRecordEntry {
+                    offset: o,
+                    timestamp: 1_700_000_000_000 + o,
+                    key: None,
+                    value: Some(format!("{{\"n\":{o}}}").into_bytes()),
+                    headers: vec![],
+                    attributes: 0,
+                })
+                .collect(),
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        }
+    }
+
+    /// The marker ending `producer_id`'s transaction, at `offset`.
+    fn marker(offset: i64, producer_id: i64, kind: i16) -> CanonicalRecord {
+        let mut batch = data(offset, 1, producer_id);
+        batch.is_control = true;
+        batch.records[0].key = Some([0i16.to_be_bytes(), kind.to_be_bytes()].concat());
+        batch.records[0].value = Some(vec![0; 6]);
+        batch
+    }
+
+    struct Log {
+        dir: tempfile::TempDir,
+        wal: Arc<WalManager>,
+        txn: Arc<TxnIndex>,
+        indexer: WalIndexer,
+    }
+
+    impl Log {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let wal_config = chronik_wal::config::WalConfig { data_dir: dir.path().join("wal"), ..Default::default() };
+            let wal = Arc::new(WalManager::new(wal_config).await.unwrap());
+            let store_dir = dir.path().join("store");
+            std::fs::create_dir_all(&store_dir).unwrap();
+            let object_store: Arc<dyn ObjectStore> = Arc::new(
+                LocalBackend::new(ObjectStoreConfig {
+                    backend: StorageBackend::Local { path: store_dir.to_string_lossy().to_string() },
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            );
+            let metadata: Arc<dyn MetadataStore> = Arc::new(InMemoryMetadataStore::new());
+            let mut config = HashMap::new();
+            config.insert("searchable".to_string(), "true".to_string());
+            config.insert("columnar.enabled".to_string(), "true".to_string());
+            metadata
+                .create_topic(
+                    TOPIC,
+                    TopicConfig { partition_count: 1, replication_factor: 1, retention_ms: None, segment_bytes: 1 << 30, config },
+                )
+                .await
+                .unwrap();
+            let config = WalIndexerConfig {
+                segment_index_path: None,
+                vector_base_path: dir.path().join("vectors").to_string_lossy().to_string(),
+                columnar_base_path: dir.path().join("columnar").to_string_lossy().to_string(),
+                ..Default::default()
+            };
+            let indexer = WalIndexer::new(config, wal.clone(), object_store, metadata, None);
+            let txn = Arc::new(TxnIndex::new());
+            indexer.set_transaction_index(txn.clone());
+            Self { dir, wal, txn, indexer }
+        }
+
+        /// Write the batches as produce does: the transaction index hears
+        /// of each, then the WAL holds it.
+        async fn write(&self, batches: &[CanonicalRecord]) {
+            for batch in batches {
+                let key = batch.records.first().and_then(|r| r.key.as_deref());
+                self.txn.apply_log_batch(TOPIC, 0, batch.producer_id, batch.is_transactional, batch.is_control, key, batch.base_offset);
+                let n = batch.records.len() as i64;
+                self.wal
+                    .append_canonical(TOPIC.to_string(), 0, bincode::serialize(batch).unwrap(), batch.base_offset, batch.base_offset + n - 1, n as i32)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        /// Seal the segment written to.
+        async fn seal(&self) {
+            assert_eq!(self.wal.seal_stale_segments(0).await, 1);
+        }
+
+        async fn run(&self) {
+            let stats = self.indexer.run_once().await.unwrap();
+            assert_eq!(stats.errors, 0);
+        }
+
+        /// The search archives: (first offset, last offset, documents).
+        async fn archives(&self) -> Vec<(i64, i64, usize)> {
+            let mut v: Vec<_> = self
+                .indexer
+                .segment_index
+                .get_segments_for_partition(TOPIC, 0)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|s| (s.min_offset, s.max_offset, s.record_count))
+                .collect();
+            v.sort();
+            v
+        }
+
+        /// The Parquet files: (first offset, last offset, rows).
+        async fn parquet(&self) -> Vec<(i64, i64, usize)> {
+            let mut v: Vec<_> = self
+                .indexer
+                .metadata_store
+                .list_parquet_segments(TOPIC, Some(0))
+                .await
+                .unwrap()
+                .iter()
+                .map(|s| (s.min_offset, s.max_offset, s.record_count))
+                .collect();
+            v.sort();
+            v
+        }
+
+        /// The raw segments: (first offset, last offset).
+        async fn raw(&self) -> Vec<(i64, i64)> {
+            let mut v: Vec<_> = self
+                .indexer
+                .metadata_store
+                .list_segments(TOPIC, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|s| (s.start_offset, s.end_offset))
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn sealed(&self) -> usize {
+            let _ = &self.dir;
+            self.wal.get_sealed_segments_with_size().len()
+        }
+    }
+
+    #[tokio::test]
+    async fn markers_and_aborted_records_are_left_out_and_their_offsets_listed() {
+        let log = Log::new().await;
+        // 0..10 plain, 10..20 aborted, 20 its marker, 21..25 committed, 25
+        // its marker, 26..30 plain.
+        log.write(&[
+            data(0, 10, -1),
+            data(10, 10, 7),
+            marker(20, 7, ABORT),
+            data(21, 4, 8),
+            marker(25, 8, COMMIT),
+            data(26, 4, -1),
+        ])
+        .await;
+        log.seal().await;
+        log.run().await;
+        assert_eq!(log.archives().await, vec![(0, 29, 18)], "18 records a consumer is given, 30 offsets");
+        assert_eq!(log.parquet().await, vec![(0, 29, 18)]);
+        assert_eq!(log.raw().await, vec![(0, 29)], "the raw tier holds every batch");
+        assert_eq!(log.sealed(), 0, "the WAL segment is gone");
+    }
+
+    #[tokio::test]
+    async fn a_segment_waits_for_the_transactions_in_it_to_end() {
+        let log = Log::new().await;
+        log.write(&[data(0, 10, -1), data(10, 10, 7), data(20, 5, -1)]).await;
+        log.seal().await;
+        log.run().await;
+        assert!(log.archives().await.is_empty(), "nobody knows yet what a consumer is given of it");
+        assert!(log.parquet().await.is_empty());
+        assert!(log.raw().await.is_empty());
+        assert_eq!(log.sealed(), 1, "it waits in the WAL");
+        log.run().await;
+        assert_eq!(log.sealed(), 1, "and still does");
+
+        log.write(&[marker(25, 7, COMMIT), data(26, 4, -1)]).await;
+        log.seal().await;
+        log.run().await;
+        assert_eq!(log.archives().await, vec![(0, 24, 25), (25, 29, 4)]);
+        assert_eq!(log.parquet().await, vec![(0, 24, 25), (25, 29, 4)]);
+        assert_eq!(log.sealed(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_segment_with_nothing_to_show_is_archived_with_the_next() {
+        let log = Log::new().await;
+        log.write(&[data(0, 10, -1)]).await;
+        log.seal().await;
+        // Nothing but an aborted transaction and its marker.
+        log.write(&[data(10, 10, 7), marker(20, 7, ABORT)]).await;
+        log.seal().await;
+        log.run().await;
+        assert_eq!(log.archives().await, vec![(0, 9, 10)]);
+        assert_eq!(log.parquet().await, vec![(0, 9, 10)]);
+        assert_eq!(log.sealed(), 1, "an archive of no document would leave 10..=20 in no entry's range");
+        assert_eq!(log.indexer.held_hidden_ranges(TOPIC, 0).await, vec![(10, 20)]);
+        // While it waits, the bucket holds its batches: the marker is not
+        // left with the WAL as its only copy (a clean stop now, then a lost
+        // disk, would have lost it).
+        assert_eq!(log.raw().await, vec![(0, 9), (10, 20)], "the waiting segment is in the raw tier");
+        let state = crate::txn_state::load(log.indexer.object_store.as_ref(), TOPIC, 0).await.unwrap().unwrap();
+        assert_eq!(state.through, 21, "and its transaction state is stored");
+        assert_eq!(state.aborted.len(), 1);
+        log.run().await;
+        assert_eq!(log.raw().await, vec![(0, 9), (10, 20)], "a later pass writes nothing again");
+
+        log.write(&[data(21, 9, -1)]).await;
+        log.seal().await;
+        log.run().await;
+        assert_eq!(log.archives().await, vec![(0, 9, 10), (10, 29, 9)], "one archive stands for both segments");
+        assert_eq!(log.parquet().await, vec![(0, 9, 10), (10, 29, 9)]);
+        assert_eq!(log.raw().await, vec![(0, 9), (10, 20), (21, 29)], "one raw object per WAL segment, none overlapping");
+        assert_eq!(log.sealed(), 0, "both WAL segments are gone");
+        assert!(log.indexer.held_hidden_ranges(TOPIC, 0).await.is_empty());
+    }
+
+    #[test]
+    fn batches_are_cut_where_their_segments_end() {
+        let batches = [data(0, 10, -1), data(10, 10, 7), marker(20, 7, ABORT), data(21, 9, -1)];
+        let firsts = |parts: Vec<Vec<CanonicalRecord>>| -> Vec<Vec<i64>> {
+            parts.iter().map(|p| p.iter().map(|b| b.base_offset).collect()).collect()
+        };
+        assert_eq!(firsts(split_at_ends(&batches, &[])), vec![vec![0, 10, 20, 21]]);
+        assert_eq!(firsts(split_at_ends(&batches, &[9, 20])), vec![vec![0], vec![10, 20], vec![21]]);
+        assert_eq!(firsts(split_at_ends(&batches, &[20])), vec![vec![0, 10, 20], vec![21]]);
+        assert_eq!(firsts(split_at_ends(&batches[..3], &[20])), vec![vec![0, 10, 20]], "no empty part");
+    }
+
+    #[test]
+    fn what_is_left_of_a_segment_for_a_store() {
+        let view = CommittedView {
+            stable_end: i64::MAX,
+            aborted: vec![crate::txn_state::AbortedTxn { producer_id: 7, first_offset: 10, last_offset: 20 }],
+        };
+        let batches = [data(0, 10, -1), data(10, 10, 7), marker(20, 7, ABORT)];
+        assert!(!only_hidden_left(&batches, &[], &view), "the first batch is for the store");
+        assert!(only_hidden_left(&batches, &[(0, 9)], &view), "what is not covered is not for it");
+        assert!(!only_hidden_left(&batches, &[(0, 20)], &view), "nothing is left at all");
+        assert_eq!(uncovered_range(&batches, &[(0, 9)]), Some((10, 20)));
+        assert_eq!(uncovered_range(&batches, &[(0, 20)]), None);
+        assert_eq!(offset_range(&batches), Some((0, 20)));
     }
 }

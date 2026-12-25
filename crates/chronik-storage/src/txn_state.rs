@@ -11,6 +11,7 @@
 use crate::canonical_record::CanonicalRecord;
 use crate::object_store::errors::{ObjectStoreError, ObjectStoreResult};
 use crate::object_store::ObjectStore;
+use chronik_common::txn::Fate;
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "txn-index/";
@@ -134,6 +135,149 @@ impl TxnState {
     }
 }
 
+/// What a `read_committed` consumer is given of a partition, as its log says
+/// at one moment: nothing at or above the last stable offset, no transaction
+/// marker, no record of an aborted transaction. The stores search and SQL
+/// answer from hold exactly that.
+///
+/// A fate once [`Fate::Visible`] or [`Fate::Hidden`] never changes (short of
+/// a truncation of the log), so a view taken earlier only ever decides less.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedView {
+    /// The last stable offset: the first offset of the oldest open
+    /// transaction, `i64::MAX` without one.
+    pub stable_end: i64,
+    pub aborted: Vec<AbortedTxn>,
+}
+
+impl Default for CommittedView {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// See [`CommittedView`]; `offset` is any offset of the batch.
+fn fate_at(
+    stable_end: i64,
+    aborted: &[AbortedTxn],
+    producer_id: i64,
+    is_transactional: bool,
+    is_control: bool,
+    offset: i64,
+) -> Fate {
+    if offset >= stable_end {
+        return Fate::Undecided;
+    }
+    if is_control {
+        return Fate::Hidden;
+    }
+    let in_aborted = is_transactional
+        && aborted
+            .iter()
+            .any(|t| t.producer_id == producer_id && t.first_offset <= offset && offset <= t.last_offset);
+    if in_aborted {
+        Fate::Hidden
+    } else {
+        Fate::Visible
+    }
+}
+
+impl CommittedView {
+    /// A partition without transactions: everything but markers is visible.
+    pub fn all() -> Self {
+        Self { stable_end: i64::MAX, aborted: Vec::new() }
+    }
+
+    /// The fate of a batch with these header fields; `offset` is any of its
+    /// offsets.
+    pub fn fate_at(&self, producer_id: i64, is_transactional: bool, is_control: bool, offset: i64) -> Fate {
+        fate_at(self.stable_end, &self.aborted, producer_id, is_transactional, is_control, offset)
+    }
+
+    pub fn fate(&self, batch: &CanonicalRecord) -> Fate {
+        let offset = batch.records.first().map_or(batch.base_offset, |r| r.offset);
+        self.fate_at(batch.producer_id, batch.is_transactional, batch.is_control, offset)
+    }
+
+    /// Whether every batch is decided (none at or above the last stable
+    /// offset).
+    pub fn decides(&self, batches: &[CanonicalRecord]) -> bool {
+        batches.iter().all(|b| self.fate(b) != Fate::Undecided)
+    }
+
+    pub fn is_visible(&self, batch: &CanonicalRecord) -> bool {
+        self.fate(batch) == Fate::Visible
+    }
+
+    /// The batches a consumer is given, in their order.
+    pub fn visible(&self, batches: &[CanonicalRecord]) -> Vec<CanonicalRecord> {
+        batches.iter().filter(|b| self.is_visible(b)).cloned().collect()
+    }
+
+    /// [`Self::visible`] in place.
+    pub fn retain_visible(&self, batches: &mut Vec<CanonicalRecord>) {
+        batches.retain(|b| self.is_visible(b));
+    }
+
+    /// Whether a consumer is given any of them.
+    pub fn any_visible(&self, batches: &[CanonicalRecord]) -> bool {
+        batches.iter().any(|b| self.is_visible(b))
+    }
+}
+
+/// The transaction fields of a WAL payload's batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchHeader {
+    pub producer_id: i64,
+    pub is_transactional: bool,
+    pub is_control: bool,
+    pub base_offset: i64,
+}
+
+impl BatchHeader {
+    /// Read from a V2 WAL payload (`flags`, `canonical_data`). A Kafka v2
+    /// batch says it in its header, so nothing is decoded; `None` for a
+    /// payload that cannot be read.
+    pub fn of_wal_payload(flags: u8, data: &[u8]) -> Option<Self> {
+        const HEADER: usize = 61;
+        let v2 = flags & chronik_wal::WAL_FLAG_KAFKA_BATCH != 0 && data.len() >= HEADER && data[16] == 2;
+        if v2 {
+            let field = |at: usize| i64::from_be_bytes(data[at..at + 8].try_into().unwrap_or_default());
+            let attributes = u16::from_be_bytes([data[21], data[22]]);
+            return Some(Self {
+                producer_id: field(43),
+                is_transactional: attributes & 0x10 != 0,
+                is_control: attributes & 0x20 != 0,
+                base_offset: field(0),
+            });
+        }
+        let batch = CanonicalRecord::from_wal_payload(flags, data).ok()?;
+        Some(Self {
+            producer_id: batch.producer_id,
+            is_transactional: batch.is_transactional,
+            is_control: batch.is_control,
+            base_offset: batch.base_offset,
+        })
+    }
+}
+
+impl TxnState {
+    /// The partition as a `read_committed` consumer sees it now.
+    pub fn view(&self) -> CommittedView {
+        CommittedView { stable_end: self.stable_end(), aborted: self.aborted.clone() }
+    }
+
+    /// The last stable offset, `i64::MAX` when no transaction is open.
+    pub fn stable_end(&self) -> i64 {
+        self.open.iter().map(|t| t.first_offset).min().unwrap_or(i64::MAX)
+    }
+
+    /// [`CommittedView::fate_at`] without copying the state.
+    pub fn fate_at(&self, producer_id: i64, is_transactional: bool, is_control: bool, offset: i64) -> Fate {
+        fate_at(self.stable_end(), &self.aborted, producer_id, is_transactional, is_control, offset)
+    }
+}
+
 fn key(topic: &str, partition: i32) -> String {
     format!("{PREFIX}{topic}/{partition}.json")
 }
@@ -254,6 +398,64 @@ mod tests {
 
     fn aborted(producer_id: i64, first_offset: i64, last_offset: i64) -> AbortedTxn {
         AbortedTxn { producer_id, first_offset, last_offset }
+    }
+
+    #[test]
+    fn a_view_gives_what_a_read_committed_consumer_reads() {
+        let state = TxnState {
+            through: 0,
+            open: vec![OpenTxn { producer_id: 9, first_offset: 50 }, OpenTxn { producer_id: 5, first_offset: 70 }],
+            aborted: vec![aborted(7, 10, 20)],
+        };
+        let view = state.view();
+        assert_eq!(view.stable_end, 50, "the first offset of the oldest open transaction");
+        assert_eq!(view.fate_at(-1, false, false, 5), Fate::Visible, "a record of no transaction");
+        assert_eq!(view.fate_at(7, true, false, 15), Fate::Hidden, "a record of the aborted transaction");
+        assert_eq!(view.fate_at(8, true, false, 15), Fate::Visible, "another producer's, among them: committed");
+        assert_eq!(view.fate_at(7, false, false, 15), Fate::Visible, "the producer's records outside a transaction");
+        assert_eq!(view.fate_at(7, true, false, 30), Fate::Visible, "its next transaction, committed");
+        assert_eq!(view.fate_at(7, true, true, 20), Fate::Hidden, "a marker");
+        assert_eq!(view.fate_at(8, true, true, 31), Fate::Hidden, "a COMMIT marker too");
+        assert_eq!(view.fate_at(-1, false, false, 50), Fate::Undecided, "at the last stable offset");
+        assert_eq!(view.fate_at(-1, false, false, 60), Fate::Undecided, "a plain record behind an open transaction");
+        assert_eq!(view.fate_at(8, true, true, 60), Fate::Undecided, "a marker behind it");
+        // The state answers as its view does.
+        assert_eq!(state.fate_at(7, true, false, 15), Fate::Hidden);
+        assert_eq!(state.fate_at(-1, false, false, 60), Fate::Undecided);
+    }
+
+    #[test]
+    fn without_an_open_transaction_everything_is_decided() {
+        let state = TxnState { through: 0, open: vec![], aborted: vec![aborted(7, 10, 20)] };
+        assert_eq!(state.stable_end(), i64::MAX);
+        assert_eq!(state.fate_at(-1, false, false, i64::MAX - 1), Fate::Visible);
+        assert_eq!(CommittedView::all().fate_at(7, true, false, 15), Fate::Visible);
+        assert_eq!(CommittedView::all().fate_at(7, true, true, 15), Fate::Hidden, "markers are never shown");
+    }
+
+    #[test]
+    fn a_batch_says_its_transaction_in_its_wal_payload() {
+        use crate::kafka_records::{CompressionType, KafkaRecordBatch};
+        // A Kafka batch, as produce writes it: read from its header bytes.
+        let mut wire = KafkaRecordBatch::new(40, 1_700_000_000_000, 7, 0, 0, CompressionType::None, true);
+        wire.add_record(None, Some(bytes::Bytes::from_static(b"v")), vec![], 1_700_000_000_000);
+        let payload = CanonicalRecord::from_kafka_batch(&wire.encode().unwrap()).unwrap().to_wal_payload().unwrap();
+        assert_ne!(payload.flags & chronik_wal::WAL_FLAG_KAFKA_BATCH, 0);
+        assert_eq!(
+            BatchHeader::of_wal_payload(payload.flags, &payload.data),
+            Some(BatchHeader { producer_id: 7, is_transactional: true, is_control: false, base_offset: 40 })
+        );
+        // The same batch as a decoded record (no wire bytes kept).
+        let mut decoded = CanonicalRecord::from_kafka_batch(&wire.encode().unwrap()).unwrap();
+        decoded.original_v2_wire_format = None;
+        decoded.is_control = true;
+        let payload = decoded.to_wal_payload().unwrap();
+        assert_eq!(payload.flags & chronik_wal::WAL_FLAG_KAFKA_BATCH, 0);
+        assert_eq!(
+            BatchHeader::of_wal_payload(payload.flags, &payload.data),
+            Some(BatchHeader { producer_id: 7, is_transactional: true, is_control: true, base_offset: 40 })
+        );
+        assert_eq!(BatchHeader::of_wal_payload(0, b"junk"), None);
     }
 
     #[test]

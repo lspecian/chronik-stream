@@ -902,6 +902,10 @@ pub struct HotTextIndex {
     reserved: DashMap<(String, i32), usize>,
     /// The order each partition's batches are added in (see [`HotTicket`]).
     orders: DashMap<(String, i32), Arc<std::sync::Mutex<AddOrder>>>,
+    /// Offsets of each partition that are not for search (transaction
+    /// markers, records of aborted transactions) and that no archive stands
+    /// for yet, as merged ranges in offset order (see [`Self::note_hidden`]).
+    hidden: DashMap<(String, i32), Vec<(i64, i64)>>,
 }
 
 /// The order one partition's batches are added in.
@@ -1038,6 +1042,7 @@ impl HotTextIndex {
             queued: DashMap::new(),
             reserved: DashMap::new(),
             orders: DashMap::new(),
+            hidden: DashMap::new(),
         }
     }
 
@@ -1079,10 +1084,72 @@ impl HotTextIndex {
     /// Record that an archive covers the partition up to `max_offset`
     /// (inclusive). Never lowers what is known.
     pub fn note_archived(&self, topic: &str, partition: i32, max_offset: i64) {
+        let key = (topic.to_string(), partition);
+        self.hidden.remove_if_mut(&key, |_, ranges| {
+            ranges.retain(|(_, hi)| *hi > max_offset);
+            ranges.is_empty()
+        });
         self.archived
-            .entry((topic.to_string(), partition))
+            .entry(key)
             .and_modify(|v| *v = (*v).max(max_offset))
             .or_insert(max_offset);
+    }
+
+    /// The partition's offsets `first..=last` are not for search: a
+    /// transaction marker, or records of an aborted transaction, which a
+    /// `read_committed` consumer is never given. The index holds no document
+    /// for them; the ranges say that nothing is missing there
+    /// ([`Self::hidden_ranges`], for the coverage check). Forgotten once an
+    /// archive stands for them.
+    pub fn note_hidden(&self, topic: &str, partition: i32, first: i64, last: i64) {
+        /// Ranges kept per partition: more than a partition has between two
+        /// archives, short of a log of nothing but aborted transactions.
+        const MOST: usize = 4096;
+        let mut ranges = self.hidden.entry((topic.to_string(), partition)).or_default();
+        match ranges.last().copied() {
+            // The usual cases: right after the last range, or further on.
+            Some((lo, hi)) if first == hi + 1 => {
+                ranges.pop();
+                ranges.push((lo, last));
+            }
+            Some((_, hi)) if first > hi + 1 => ranges.push((first, last)),
+            None => ranges.push((first, last)),
+            // Out of order (boot warm-up while produce goes on): merge anew.
+            Some(_) => {
+                ranges.push((first, last));
+                ranges.sort_unstable();
+                let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+                for &(lo, hi) in ranges.iter() {
+                    match merged.last_mut() {
+                        Some((_, end)) if lo <= *end + 1 => *end = (*end).max(hi),
+                        _ => merged.push((lo, hi)),
+                    }
+                }
+                *ranges = merged;
+            }
+        }
+        if ranges.len() > MOST {
+            let extra = ranges.len() - MOST;
+            ranges.drain(..extra);
+        }
+    }
+
+    /// See [`Self::note_hidden`].
+    pub fn hidden_ranges(&self, topic: &str, partition: i32) -> Vec<(i64, i64)> {
+        self.hidden.get(&(topic.to_string(), partition)).map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// Records of the partition up to `last` were not handed to the index
+    /// (more of them waited for a transaction to end than it may hold): like
+    /// records an add leaves out at the hard cap, they are searchable once
+    /// archived, and the partition asks for that until then.
+    pub async fn note_skipped(&self, topic: &str, partition: i32, records: u64, last: i64) -> Result<()> {
+        chronik_monitoring::MetricsRecorder::record_hot_text_skipped_full(records);
+        let part = self.get_or_create(topic, partition)?;
+        let mut guard = part.write().await;
+        guard.skipped_through = guard.skipped_through.max(Some(last));
+        chronik_storage::wal_indexer::request_indexing(topic, partition);
+        Ok(())
     }
 
     /// Highest offset an archive is known to cover for the partition.
@@ -1148,6 +1215,7 @@ impl HotTextIndex {
         self.queued.remove(&key);
         self.reserved.remove(&key);
         self.orders.remove(&key);
+        self.hidden.remove(&key);
     }
 
     /// The topic was deleted: drop everything held for it, its archived
@@ -1169,6 +1237,7 @@ impl HotTextIndex {
         self.queued.retain(|(t, _), _| t != topic);
         self.reserved.retain(|(t, _), _| t != topic);
         self.orders.retain(|(t, _), _| t != topic);
+        self.hidden.retain(|(t, _), _| t != topic);
     }
 
     /// The partition's log was cut at `new_end` (a follower discarding a
@@ -1178,6 +1247,12 @@ impl HotTextIndex {
         let key = (topic.to_string(), partition);
         if let Some(mut archived) = self.archived.get_mut(&key) {
             *archived = (*archived).min(new_end - 1);
+        }
+        if let Some(mut hidden) = self.hidden.get_mut(&key) {
+            hidden.retain_mut(|(lo, hi)| {
+                *hi = (*hi).min(new_end - 1);
+                *lo <= *hi
+            });
         }
         let Some(part) = self.partitions.get(&key).map(|e| e.clone()) else {
             return Ok(0);
@@ -2112,6 +2187,29 @@ mod tests {
     /// What a throttled topic's produce compares with its limit: records on
     /// their way to the hot index count before they arrive, and once added
     /// they count as held, never neither in between.
+    #[tokio::test]
+    async fn offsets_not_for_search_are_remembered_until_archived() {
+        let idx = HotTextIndex::new(HotTextConfig::default());
+        idx.note_hidden("t", 0, 10, 20);
+        idx.note_hidden("t", 0, 21, 21);
+        idx.note_hidden("t", 0, 40, 49);
+        assert_eq!(idx.hidden_ranges("t", 0), vec![(10, 21), (40, 49)], "neighbours are one range");
+        // Out of order (a boot warm-up while produce goes on).
+        idx.note_hidden("t", 0, 30, 39);
+        assert_eq!(idx.hidden_ranges("t", 0), vec![(10, 21), (30, 49)]);
+        assert!(idx.hidden_ranges("t", 1).is_empty());
+
+        idx.note_archived("t", 0, 25);
+        assert_eq!(idx.hidden_ranges("t", 0), vec![(30, 49)], "an archive stands for the first");
+        idx.truncate("t", 0, 35).await.unwrap();
+        assert_eq!(idx.hidden_ranges("t", 0), vec![(30, 34)], "the log was cut at 35");
+        idx.note_archived("t", 0, 60);
+        assert!(idx.hidden_ranges("t", 0).is_empty());
+        idx.note_hidden("t", 0, 70, 70);
+        idx.forget_partition("t", 0);
+        assert!(idx.hidden_ranges("t", 0).is_empty());
+    }
+
     #[tokio::test]
     async fn pending_docs_counts_queued_and_held_records() {
         let idx = HotTextIndex::new(HotTextConfig::default());

@@ -81,6 +81,14 @@ pub struct WalRow<'a> {
 pub type WalBatchDecoder =
     Arc<dyn Fn(u8, &[u8], &mut dyn FnMut(WalRow<'_>)) -> Result<()> + Send + Sync>;
 
+/// Says of each batch of the log whether a `read_committed` consumer is given
+/// it (`chronik_common::txn::Fate`): the hot buffer serves those batches and
+/// no other, as Parquet holds them. The server passes its transaction index.
+pub trait CommittedBatches: Send + Sync {
+    /// The fate of the batch in a V2 WAL payload (`flags`, `canonical_data`).
+    fn fate(&self, topic: &str, partition: i32, flags: u8, payload: &[u8]) -> chronik_common::txn::Fate;
+}
+
 /// Hot rows' memory when nothing says otherwise; the server passes a share of
 /// the memory it may use.
 pub const DEFAULT_MAX_BYTES: usize = 512 << 20;
@@ -165,6 +173,9 @@ struct HotPartition {
     bound: Option<i64>,
     /// The WAL's truncation epoch the rows were read in.
     epoch: u64,
+    /// The highest offset read from the log so far, whether it gave a row or
+    /// not (transaction markers and aborted records give none).
+    scanned: Option<i64>,
     refreshed_ms: u64,
     /// When a query last read it.
     used_ms: u64,
@@ -174,6 +185,12 @@ struct HotPartition {
 impl HotPartition {
     fn last(&self) -> Option<i64> {
         self.chunks.last().map(|c| c.last)
+    }
+
+    /// Forget the rows, and how far the log was read.
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.scanned = None;
     }
 
     fn rows(&self) -> usize {
@@ -253,6 +270,16 @@ pub trait EarlyFlush: Send + Sync {
 /// A partition's hot rows worth writing early: fewer would leave Parquet with
 /// many small files (Kudu's KUDU-2318).
 const EARLY_FLUSH_BYTES: usize = 64 << 20;
+
+/// What one read of the log gave the hot buffer.
+struct Decoded {
+    /// Its rows, when it has any.
+    chunk: Option<HotChunk>,
+    /// The highest offset of the batches looked at, `None` when none was.
+    through: Option<i64>,
+    /// It stopped at a batch behind an open transaction.
+    undecided: bool,
+}
 
 /// What the hot buffer serves for one topic at one moment, and where Parquet
 /// takes over: for each partition with a bound, the hot table holds its
@@ -657,6 +684,9 @@ pub struct HotDataBuffer {
     decoder: WalBatchDecoder,
     /// Each partition's log start (see [`Self::attach_log_starts`]).
     log_starts: std::sync::OnceLock<Arc<dyn crate::LogStartSource>>,
+    /// Which batches a `read_committed` consumer is given (see
+    /// [`Self::attach_committed`]).
+    committed: std::sync::OnceLock<Arc<dyn CommittedBatches>>,
 }
 
 impl HotDataBuffer {
@@ -672,7 +702,16 @@ impl HotDataBuffer {
             flushed_offsets: DashMap::new(),
             flush_generations: DashMap::new(),
             log_starts: std::sync::OnceLock::new(),
+            committed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Where the buffer learns which batches a `read_committed` consumer is
+    /// given: it serves no other (no transaction marker, no record of an
+    /// aborted transaction, nothing behind an open one). A second call is
+    /// ignored.
+    pub fn attach_committed(&self, committed: Arc<dyn CommittedBatches>) {
+        let _ = self.committed.set(committed);
     }
 
     /// Where the buffer learns each partition's log start: it serves no
@@ -832,7 +871,7 @@ impl HotDataBuffer {
                 // and Parquet no longer holds all it did. Up to v2.23.9 the
                 // flushed offset stayed above the cut, hiding the records that
                 // replaced the removed ones until they were flushed.
-                p.chunks.clear();
+                p.clear();
                 // The cut holds this lock from before the epoch moves until
                 // the Parquet above it is gone too.
                 let lock = self.wal_manager.archive_lock(&tp.topic, tp.partition);
@@ -860,12 +899,12 @@ impl HotDataBuffer {
             };
             let bound = if log_start > 0 { Some(flushed.unwrap_or(-1).max(log_start - 1)) } else { flushed };
             if bound < p.bound {
-                p.chunks.clear();
+                p.clear();
             }
             p.bound = bound;
             p.trim_to(bound.unwrap_or(-1));
             if max == 0 {
-                p.chunks.clear();
+                p.clear();
                 return Ok(());
             }
             self.read_on(tp, p, (!to_parquet).then_some(max)).await?;
@@ -885,7 +924,9 @@ impl HotDataBuffer {
     /// newest rows used to be kept and the ones before them were nowhere
     /// (#247: up to 759,000 of a partition's records at 15,000 a second).
     async fn read_on(&self, tp: &TopicPartition, p: &mut HotPartition, newest: Option<usize>) -> Result<()> {
-        let mut from = p.last().or(p.bound).map_or(0, |o| o + 1);
+        // After the last record read, row or not: a transaction marker or an
+        // aborted batch at the end of the log is not read again every time.
+        let mut from = p.last().max(p.scanned).or(p.bound).map_or(0, |o| o + 1).max(p.bound.map_or(0, |b| b + 1));
         let durable_end = self.wal_manager.durable_end_offset(&tp.topic, tp.partition);
         if let (Some(max), Some(end)) = (newest, durable_end) {
             from = from.max(end.saturating_sub(max as i64));
@@ -913,10 +954,11 @@ impl HotDataBuffer {
                 .map_err(|e| anyhow!("{}", e))?;
             let next = read.iter().map(|r| r.get_last_offset() + 1).max();
             let (decoder, task_tp, last) = (self.decoder.clone(), tp.clone(), p.last().unwrap_or(-1));
-            let decode = move || Self::chunk_of(&decoder, &task_tp, &read, last.max(from - 1));
+            let committed = self.committed.get().cloned();
+            let decode = move || Self::chunk_of(&decoder, committed.as_deref(), &task_tp, &read, last.max(from - 1));
             // Decoding a full read takes milliseconds of CPU: off the threads
             // that serve requests, and partitions beside each other.
-            let chunk = if next.is_some_and(|n| n - from > 512) {
+            let Decoded { chunk, through, undecided } = if next.is_some_and(|n| n - from > 512) {
                 tokio::task::spawn_blocking(decode).await.map_err(|e| anyhow!("decode WAL records: {e}"))??
             } else {
                 decode()?
@@ -927,7 +969,13 @@ impl HotDataBuffer {
                     p.trim_rows(max);
                 }
             }
-            match next {
+            p.scanned = p.scanned.max(through);
+            // An open transaction: a `read_committed` consumer is held back
+            // here, and so are the rows (the next refresh reads on).
+            if undecided {
+                break;
+            }
+            match through.map(|t| t + 1) {
                 // Until a read returns nothing new: a short one does not prove
                 // the end (a read can stop at a segment boundary).
                 Some(next) if next > from => from = next,
@@ -946,17 +994,38 @@ impl HotDataBuffer {
     /// none. Each once: `WalManager::read_from` filters by batch, so a batch
     /// straddling the Parquet boundary comes back whole, and its earlier
     /// records would be counted twice by the hot ∪ cold view.
-    fn chunk_of(decoder: &WalBatchDecoder, tp: &TopicPartition, read: &[Arc<WalRecord>], after: i64) -> Result<Option<HotChunk>> {
-        let batches = || {
-            read.iter().filter_map(|r| match r.as_ref() {
-                WalRecord::V2 { flags, canonical_data, topic, partition, record_count, .. }
-                    if *topic == tp.topic && *partition == tp.partition =>
-                {
-                    Some((*flags, canonical_data, *record_count))
+    ///
+    /// Only what a `read_committed` consumer is given: a batch `committed`
+    /// calls hidden (a transaction marker, an aborted record) gives no row,
+    /// and the first undecided one (a transaction still open at or below it)
+    /// ends the chunk, whatever follows it.
+    fn chunk_of(
+        decoder: &WalBatchDecoder,
+        committed: Option<&dyn CommittedBatches>,
+        tp: &TopicPartition,
+        read: &[Arc<WalRecord>],
+        after: i64,
+    ) -> Result<Decoded> {
+        use chronik_common::txn::Fate;
+        let mut through = None;
+        let mut undecided = false;
+        let mut visible: Vec<(u8, &[u8], i32)> = Vec::with_capacity(read.len());
+        for r in read {
+            let WalRecord::V2 { flags, canonical_data, topic, partition, record_count, .. } = r.as_ref();
+            if *topic != tp.topic || *partition != tp.partition {
+                continue;
+            }
+            match committed.map_or(Fate::Visible, |c| c.fate(&tp.topic, tp.partition, *flags, canonical_data)) {
+                Fate::Undecided => {
+                    undecided = true;
+                    break;
                 }
-                _ => None,
-            })
-        };
+                Fate::Hidden => {}
+                Fate::Visible => visible.push((*flags, canonical_data.as_ref(), *record_count)),
+            }
+            through = through.max(Some(r.get_last_offset()));
+        }
+        let batches = || visible.iter().copied();
         // Sized for what is stored; a compressed batch grows them.
         let rows: usize = batches().map(|(_, _, n)| n.max(0) as usize).sum();
         let bytes: usize = batches().map(|(_, data, _)| data.len()).sum();
@@ -980,7 +1049,7 @@ impl HotDataBuffer {
             })
             .map_err(|e| anyhow!("Failed to decode WAL batch: {}", e))?;
         }
-        let Some(&first) = offsets.first() else { return Ok(None) };
+        let Some(&first) = offsets.first() else { return Ok(Decoded { chunk: None, through, undecided }) };
         let rows = offsets.len();
         let mut topics = StringBuilder::with_capacity(rows, rows * tp.topic.len());
         for _ in 0..rows {
@@ -997,7 +1066,7 @@ impl HotDataBuffer {
         ];
         let batch = RecordBatch::try_new(Self::schema(), columns)?;
         let bytes = batch.get_array_memory_size();
-        Ok(Some(HotChunk { batch, first, last, bytes }))
+        Ok(Decoded { chunk: Some(HotChunk { batch, first, last, bytes }), through, undecided })
     }
 
     /// [`Self::hot_buffer_schema`], built once.
@@ -1030,7 +1099,7 @@ impl HotDataBuffer {
             let Ok(mut p) = cell.try_lock() else { continue };
             if now.saturating_sub(p.used_ms) >= IDLE_MS && !p.chunks.is_empty() {
                 debug!(topic = %tp.topic, partition = tp.partition, bytes = p.bytes, "Dropping idle SQL hot rows");
-                p.chunks.clear();
+                p.clear();
                 p.refreshed_ms = 0;
                 self.held_bytes.fetch_sub(std::mem::take(&mut p.bytes), Ordering::Relaxed);
             }
@@ -1193,8 +1262,9 @@ mod tests {
     /// Offsets of t-0 in `records` above `after`.
     fn decoded(records: Vec<WalRecord>, after: i64) -> Vec<i64> {
         let records: Vec<Arc<WalRecord>> = records.into_iter().map(Arc::new).collect();
-        HotDataBuffer::chunk_of(&test_decoder(), &TopicPartition::new("t", 0), &records, after)
+        HotDataBuffer::chunk_of(&test_decoder(), None, &TopicPartition::new("t", 0), &records, after)
             .unwrap()
+            .chunk
             .map_or(Vec::new(), |c| offsets_of(&c.batch).unwrap().values().to_vec())
     }
 
@@ -1261,7 +1331,7 @@ mod tests {
     async fn a_tombstone_is_null_in_the_hot_rows() {
         let values = vec![Some(br#"{"n":7}"#.to_vec()), None, Some(Vec::new())];
         let records = vec![Arc::new(wal_batch_of("t", 0, 0, values))];
-        let chunk = HotDataBuffer::chunk_of(&test_decoder(), &TopicPartition::new("t", 0), &records, -1).unwrap().unwrap();
+        let chunk = HotDataBuffer::chunk_of(&test_decoder(), None, &TopicPartition::new("t", 0), &records, -1).unwrap().chunk.unwrap();
         let column = chunk.batch.column_by_name("_value").unwrap().as_any().downcast_ref::<BinaryArray>().unwrap();
         assert_eq!(
             (0..3).map(|i| column.is_valid(i).then(|| column.value(i))).collect::<Vec<_>>(),
@@ -1403,6 +1473,74 @@ mod tests {
         assert_eq!(b.held_bytes.load(Ordering::SeqCst), 0, "memory given back");
         append(&wal, 50_100..=50_199).await;
         assert_eq!(hot_offsets(&b).await, (50_100..50_200).collect::<Vec<_>>());
+    }
+
+    /// Fates by a batch's first offset: `hidden` ones, and everything from
+    /// `undecided_from` on behind an open transaction.
+    struct Fates {
+        hidden: Vec<i64>,
+        undecided_from: std::sync::atomic::AtomicI64,
+    }
+
+    impl CommittedBatches for Fates {
+        fn fate(&self, _: &str, _: i32, _: u8, payload: &[u8]) -> chronik_common::txn::Fate {
+            use chronik_common::txn::Fate;
+            let batch: CanonicalRecord = bincode::deserialize(payload).unwrap();
+            if batch.base_offset >= self.undecided_from.load(Ordering::SeqCst) {
+                Fate::Undecided
+            } else if self.hidden.contains(&batch.base_offset) {
+                Fate::Hidden
+            } else {
+                Fate::Visible
+            }
+        }
+    }
+
+    /// The hot rows are what a `read_committed` consumer is given: no marker,
+    /// no aborted record, nothing behind an open transaction until it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_committed_records_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 1, 10).await; // 0..=9, plain
+        append(&wal, 10..=19).await; // an aborted transaction
+        append(&wal, 20..=20).await; // its marker
+        append(&wal, 21..=30).await; // a transaction still open
+        append(&wal, 31..=40).await; // plain, behind it
+        let fates = Arc::new(Fates { hidden: vec![10, 20, 41, 52], undecided_from: 21.into() });
+        let b = buffer(wal.clone(), 1_000);
+        b.attach_log_starts(Arc::new(Columnar((-1).into())));
+        b.attach_committed(fates.clone());
+        assert_eq!(hot_offsets(&b).await, (0..10).collect::<Vec<_>>());
+
+        // It commits (marker at 41): its records and the ones behind it show.
+        append(&wal, 41..=41).await;
+        fates.undecided_from.store(i64::MAX, Ordering::SeqCst);
+        let committed: Vec<i64> = (0..10).chain(21..41).collect();
+        assert_eq!(hot_offsets(&b).await, committed);
+        // The marker ended the log: it is not read again, and what follows is.
+        let cell = b.partitions.get(&TopicPartition::new("t", 0)).unwrap().clone();
+        assert_eq!(cell.lock().await.scanned, Some(41));
+        append(&wal, 42..=51).await;
+        append(&wal, 52..=52).await;
+        assert_eq!(hot_offsets(&b).await, committed.iter().copied().chain(42..52).collect::<Vec<_>>());
+
+        // Parquet takes over past a hidden record: nothing is served twice.
+        b.set_flushed_offset("t", 0, 41);
+        assert_eq!(hot_offsets(&b).await, (42..52).collect::<Vec<_>>());
+    }
+
+    /// The newest records of a topic without Parquet stop at an open
+    /// transaction too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_newest_records_stop_at_an_open_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal_with_batches(dir.path(), 10, 10).await; // 0..=99
+        let fates = Arc::new(Fates { hidden: vec![], undecided_from: 80.into() });
+        let b = buffer(wal.clone(), 50);
+        b.attach_committed(fates.clone());
+        assert_eq!(hot_offsets(&b).await, (50..80).collect::<Vec<_>>());
+        fates.undecided_from.store(i64::MAX, Ordering::SeqCst);
+        assert_eq!(hot_offsets(&b).await, (50..100).collect::<Vec<_>>());
     }
 
     /// Past its memory, the buffer asks for Parquet and leaves out the newest
