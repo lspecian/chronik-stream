@@ -473,8 +473,8 @@ impl MetadataStore for CatalogMetadataStore {
         self.local.list_segments(topic, partition).await
     }
 
-    async fn delete_segment(&self, topic: &str, segment_id: &str) -> Result<()> {
-        self.local.delete_segment(topic, segment_id).await
+    async fn delete_segments(&self, topic: &str, partition: u32, segment_ids: Vec<String>) -> Result<()> {
+        self.local.delete_segments(topic, partition, segment_ids).await
     }
 
     async fn persist_parquet_segment(&self, metadata: ParquetSegmentMetadata) -> Result<()> {
@@ -819,6 +819,73 @@ mod tests {
         s.create_acl(acl.clone()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), gen.changed()).await.unwrap().unwrap();
         assert_eq!(s.list_acls().await.unwrap(), vec![acl]);
+    }
+
+    /// A restart applies the catalog log again to rebuild the state. A
+    /// deletion in it was acted on before the restart and is not announced a
+    /// second time: the listener would drop what the node has recorded since
+    /// for the topic created again under the name. One made after the restart
+    /// is announced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_does_not_announce_old_deletions_again() {
+        let dir = TempDir::new().unwrap();
+        let start = || {
+            let mut cfg =
+                ClusterCatalogConfig::new(1, dir.path().join("catalog"), vec![(1, "127.0.0.1:1".to_string())], vec![1]);
+            // The log is applied again one tick after the start: time enough
+            // to subscribe first, as the server does.
+            cfg.tick_interval = Duration::from_millis(50);
+            cfg.election_tick = 10;
+            cfg.heartbeat_tick = 2;
+            cfg.propose_timeout = Duration::from_secs(10);
+            Arc::new(ClusterCatalog::start(cfg, tokio::runtime::Handle::current()).unwrap())
+        };
+        // The bridge's work, by hand: every change so far reaches the store.
+        async fn deliver(
+            store: &CatalogMetadataStore,
+            changes: &mut tokio::sync::broadcast::Receiver<CatalogChange>,
+        ) -> Vec<CatalogChange> {
+            let mut seen = Vec::new();
+            while let Ok(c) = changes.try_recv() {
+                store.handle_change(&c).await;
+                seen.push(c);
+            }
+            seen
+        }
+        let local = local_store(1);
+
+        let catalog = start();
+        let mut changes = catalog.subscribe();
+        let store = CatalogMetadataStore::new(catalog.clone(), local.clone());
+        assert!(catalog.wait_caught_up(Duration::from_secs(10)).await);
+        store.register_broker(broker(1)).await.unwrap();
+        store.create_topic("t", topic_config(1, 1)).await.unwrap();
+        store.update_partition_offset("t", 0, 42, 0).await.unwrap();
+        store.delete_topic("t").await.unwrap();
+        let seen = deliver(&store, &mut changes).await;
+        assert!(seen.contains(&CatalogChange::TopicDeleted("t".into())), "{seen:?}");
+        assert_eq!(store.get_partition_offset("t", 0).await.unwrap(), None, "the deletion drops the node's records");
+        // Created again: the node records the new topic's offsets.
+        store.create_topic("t", topic_config(1, 1)).await.unwrap();
+        store.update_partition_offset("t", 0, 9, 7).await.unwrap();
+        drop((store, changes));
+        assert_eq!(Arc::strong_count(&catalog), 1);
+        drop(catalog); // stops its raft node
+
+        let catalog = start();
+        let mut changes = catalog.subscribe();
+        let store = CatalogMetadataStore::new(catalog.clone(), local.clone());
+        assert!(catalog.wait_caught_up(Duration::from_secs(10)).await);
+        let replayed = deliver(&store, &mut changes).await;
+        assert!(replayed.contains(&CatalogChange::TopicCreated("t".into())), "the log was applied again: {replayed:?}");
+        assert!(!replayed.contains(&CatalogChange::TopicDeleted("t".into())), "{replayed:?}");
+        assert!(store.get_topic("t").await.unwrap().is_some());
+        assert_eq!(store.get_partition_offset("t", 0).await.unwrap(), Some((9, 7)));
+
+        store.delete_topic("t").await.unwrap();
+        let seen = deliver(&store, &mut changes).await;
+        assert!(seen.contains(&CatalogChange::TopicDeleted("t".into())), "{seen:?}");
+        assert_eq!(store.get_partition_offset("t", 0).await.unwrap(), None);
     }
 
     /// A write on a follower is forwarded, and visible on that follower as
