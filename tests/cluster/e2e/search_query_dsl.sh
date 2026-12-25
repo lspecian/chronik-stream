@@ -8,9 +8,9 @@
 # `prefix`, `wildcard` and `regexp` were refused, and a `term` on a JSON
 # string matched every value holding its words (`frontend` also found
 # `frontend-proxy`); `x.keyword` is now the exact value. Up to v2.23.10 a
-# `term` on a record field (`offset`, `partition`) found nothing once the
-# records were archived: an archive's term filter holds text terms only, and
-# the term's absence from it skipped every archive.
+# `term` on a record field (`offset`, `partition`) returned no hits once the
+# records were archived (the count was right): an archive's term filter holds
+# text terms only, and the term's absence from it skipped every archive.
 #
 # 1,200 log-shaped JSON records over 3 partitions, RF3: record i has body
 # template i%6 and service (i/6)%5. Each query's expected count is computed
@@ -39,6 +39,10 @@ count() { # query-json -> hits.total.value
   curl -s -m 60 -X POST "localhost:6092/$T/_search" -H 'Content-Type: application/json' \
     -d "{\"query\":$1,\"size\":0,\"track_total_hits\":true}" \
     | grep -o '"total":{"value":[0-9]*' | grep -o '[0-9]*$'
+}
+page() { # query-json -> hits a page of 10 returns
+  curl -s -m 60 -X POST "localhost:6092/$T/_search" -H 'Content-Type: application/json' \
+    -d "{\"query\":$1,\"size\":10}" | grep -o '"_id":' | wc -l
 }
 # want <body templates, e.g. "0 1 3"> [service] -> records with one of those bodies (and that service)
 want() { awk -v set=" $1 " -v svc="${2:-}" '
@@ -115,6 +119,9 @@ round() { # label
       expected=$(want "$bodies" "$svc")
     fi
     expect "$name" "$(count "$query")" "$expected"
+    # The page of hits takes another way than the count: it asks each
+    # archive's term filter first.
+    [[ "$svc" == =* ]] && expect "$name, page of hits" "$(page "$query")" "$((expected < 10 ? expected : 10))"
   done
 }
 
