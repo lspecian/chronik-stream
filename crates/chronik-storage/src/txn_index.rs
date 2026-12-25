@@ -336,6 +336,7 @@ mod tests {
             through: 40,
             open: vec![OpenTxn { producer_id: 8, first_offset: 30 }],
             aborted: vec![AbortedTxn { producer_id: 7, first_offset: 10, last_offset: 20 }],
+            ..Default::default()
         }));
         assert_eq!(idx.last_stable_offset("t", 0, 100), 30);
         // A WAL segment kept for followers holds batches the archive counted.

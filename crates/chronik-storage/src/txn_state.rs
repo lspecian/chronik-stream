@@ -67,7 +67,28 @@ impl TxnBatch {
     }
 }
 
-/// Open and aborted transactions of the log below `through`.
+/// Where an idempotent or transactional producer stands in a partition: the
+/// epoch and the last sequence of its newest batch there, as the leader
+/// accepted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProducerSeq {
+    pub producer_id: i64,
+    pub epoch: i16,
+    pub last_sequence: i32,
+    /// Offset of that batch's last record.
+    pub last_offset: i64,
+    /// That batch's newest record time, for [`PRODUCER_EXPIRY_MS`].
+    pub last_timestamp: i64,
+}
+
+/// A producer with no batch in a partition for this long (record time,
+/// against the partition's newest) is forgotten there, so the state does not
+/// grow with every producer that ever wrote. Kafka's
+/// `transactional.id.expiration.ms` default.
+pub const PRODUCER_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Open and aborted transactions of the log below `through`, and where each
+/// producer stands there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxnState {
     /// Batches below this offset are accounted for; applying one again does
@@ -75,6 +96,12 @@ pub struct TxnState {
     pub through: i64,
     pub open: Vec<OpenTxn>,
     pub aborted: Vec<AbortedTxn>,
+    /// The producers' sequences. Without them a broker knew a producer only
+    /// from the WAL: once a quiet partition's WAL was archived, a restarted
+    /// broker leading it refused the producer's next batch as out of order
+    /// (#289), which a librdkafka producer takes as fatal.
+    #[serde(default)]
+    pub producers: Vec<ProducerSeq>,
 }
 
 impl TxnState {
@@ -102,6 +129,10 @@ impl TxnState {
     /// The log now ends at `end`: forget what was above it. A transaction
     /// whose ABORT marker was cut away is open again.
     pub fn truncate(&mut self, end: i64) {
+        // A producer whose newest batch was cut away: its sequence before
+        // that batch is not kept, so it is forgotten here; the WAL replay
+        // after a truncation reads what the log still holds of it.
+        self.producers.retain(|p| p.last_offset < end);
         self.open.retain(|t| t.first_offset < end);
         let mut reopened = Vec::new();
         self.aborted.retain(|t| {
@@ -131,7 +162,40 @@ impl TxnState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.aborted.is_empty()
+        self.open.is_empty() && self.aborted.is_empty() && self.producers.is_empty()
+    }
+
+    /// Account for a data batch of an idempotent or transactional producer
+    /// (`base_sequence` >= 0; markers are outside the sequence space): the
+    /// rules a leader applies when it accepts one. A batch of an older epoch
+    /// changes nothing; a newer epoch starts the producer over.
+    pub fn apply_sequenced(&mut self, record: &CanonicalRecord) {
+        if record.producer_id < 0 || record.base_sequence < 0 || record.is_control || record.records.is_empty() {
+            return;
+        }
+        if record.base_offset < self.through {
+            return;
+        }
+        let last_sequence = record.base_sequence.wrapping_add(record.records.len() as i32 - 1);
+        let seq = ProducerSeq {
+            producer_id: record.producer_id,
+            epoch: record.producer_epoch,
+            last_sequence,
+            last_offset: record.last_offset(),
+            last_timestamp: record.max_timestamp,
+        };
+        match self.producers.iter_mut().find(|p| p.producer_id == record.producer_id) {
+            Some(p) if record.producer_epoch < p.epoch => {}
+            Some(p) => *p = seq,
+            None => self.producers.push(seq),
+        }
+    }
+
+    /// Forget producers with no batch for [`PRODUCER_EXPIRY_MS`] before the
+    /// newest one's.
+    fn expire_producers(&mut self) {
+        let Some(newest) = self.producers.iter().map(|p| p.last_timestamp).max() else { return };
+        self.producers.retain(|p| p.last_timestamp >= newest.saturating_sub(PRODUCER_EXPIRY_MS));
     }
 }
 
@@ -346,18 +410,19 @@ pub async fn record_segment(
     partition: i32,
     records: &[CanonicalRecord],
 ) -> ObjectStoreResult<()> {
-    let batches: Vec<(TxnBatch, i64, i64)> = records
-        .iter()
-        .filter_map(|r| TxnBatch::of_record(r).map(|b| (b, r.producer_id, r.base_offset)))
-        .collect();
-    if batches.is_empty() {
+    let sequenced = |r: &&CanonicalRecord| r.producer_id >= 0 && r.base_sequence >= 0 && !r.is_control;
+    if !records.iter().any(|r| TxnBatch::of_record(r).is_some() || sequenced(&r)) {
         return Ok(());
     }
     let mut state = load(store, topic, partition).await?.unwrap_or_default();
     let before = state.clone();
-    for (batch, producer_id, base_offset) in batches {
-        state.apply(batch, producer_id, base_offset);
+    for record in records {
+        state.apply_sequenced(record);
+        if let Some(batch) = TxnBatch::of_record(record) {
+            state.apply(batch, record.producer_id, record.base_offset);
+        }
     }
+    state.expire_producers();
     let end = records.iter().map(|r| r.last_offset() + 1).max().unwrap_or(0);
     state.through = state.through.max(end);
     if state == before {
@@ -400,12 +465,100 @@ mod tests {
         AbortedTxn { producer_id, first_offset, last_offset }
     }
 
+    /// `n` records from `base` of an idempotent producer at `epoch`, first
+    /// sequence `seq`, written at `time` ms.
+    fn idem(base: i64, n: i64, producer_id: i64, epoch: i16, seq: i32, time: i64) -> CanonicalRecord {
+        CanonicalRecord {
+            base_offset: base,
+            partition_leader_epoch: 0,
+            producer_id,
+            producer_epoch: epoch,
+            base_sequence: seq,
+            is_transactional: false,
+            is_control: false,
+            compression: crate::canonical_record::CompressionType::None,
+            timestamp_type: crate::canonical_record::TimestampType::CreateTime,
+            base_timestamp: time,
+            max_timestamp: time,
+            records: (base..base + n)
+                .map(|o| crate::canonical_record::CanonicalRecordEntry {
+                    offset: o,
+                    timestamp: time,
+                    key: None,
+                    value: Some(b"v".to_vec()),
+                    headers: vec![],
+                    attributes: 0,
+                })
+                .collect(),
+            compressed_records_wire_bytes: None,
+            original_v1_wire_format: None,
+            original_v2_wire_format: None,
+        }
+    }
+
+    fn seqs(state: &TxnState) -> Vec<(i64, i16, i32)> {
+        let mut v: Vec<_> = state.producers.iter().map(|p| (p.producer_id, p.epoch, p.last_sequence)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_producer_s_last_sequence_is_kept_per_partition() {
+        let mut state = TxnState::default();
+        state.apply_sequenced(&idem(0, 3, 1, 0, 0, 1_000));
+        state.apply_sequenced(&idem(3, 2, 1, 0, 3, 2_000));
+        state.apply_sequenced(&idem(5, 4, 2, 0, 0, 2_000));
+        assert_eq!(seqs(&state), vec![(1, 0, 4), (2, 0, 3)]);
+        state.apply_sequenced(&idem(9, 1, 1, 1, 0, 3_000));
+        assert_eq!(seqs(&state), vec![(1, 1, 0), (2, 0, 3)], "a new epoch starts the producer over");
+        state.apply_sequenced(&idem(10, 5, 1, 0, 5, 3_000));
+        assert_eq!(seqs(&state), vec![(1, 1, 0), (2, 0, 3)], "an older epoch's batch changes nothing");
+        state.apply_sequenced(&idem(11, 2, -1, -1, -1, 3_000));
+        assert_eq!(state.producers.len(), 2, "a plain producer has no sequence");
+    }
+
+    #[test]
+    fn a_producer_cut_away_or_idle_for_a_week_is_forgotten() {
+        let mut state = TxnState::default();
+        state.apply_sequenced(&idem(0, 3, 1, 0, 0, 1_000));
+        state.apply_sequenced(&idem(3, 3, 2, 0, 0, 1_000));
+        state.truncate(4);
+        assert_eq!(seqs(&state), vec![(1, 0, 2)], "producer 2's newest batch was cut away");
+        state.apply_sequenced(&idem(4, 1, 3, 0, 0, 1_000 + PRODUCER_EXPIRY_MS + 1));
+        state.expire_producers();
+        assert_eq!(seqs(&state), vec![(3, 0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn archiving_a_segment_stores_where_its_producers_stand() {
+        use crate::object_store::{LocalBackend, ObjectStoreConfig, StorageBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBackend::new(ObjectStoreConfig {
+            backend: StorageBackend::Local { path: dir.path().to_string_lossy().to_string() },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // No transaction at all: idempotent batches alone are stored too.
+        record_segment(&store, "t", 2, &[idem(0, 3, 1, 0, 0, 1_000), idem(3, 1, 1, 0, 3, 1_000)]).await.unwrap();
+        let state = load(&store, "t", 2).await.unwrap().expect("a state for the partition");
+        assert_eq!(seqs(&state), vec![(1, 0, 3)]);
+        assert_eq!(state.through, 4);
+        // The same segment again (a re-archive) changes nothing.
+        record_segment(&store, "t", 2, &[idem(0, 3, 1, 0, 0, 1_000)]).await.unwrap();
+        assert_eq!(seqs(&load(&store, "t", 2).await.unwrap().unwrap()), vec![(1, 0, 3)]);
+        // A segment of plain records writes nothing.
+        record_segment(&store, "t", 5, &[idem(0, 3, -1, -1, -1, 1_000)]).await.unwrap();
+        assert!(load(&store, "t", 5).await.unwrap().is_none());
+    }
+
     #[test]
     fn a_view_gives_what_a_read_committed_consumer_reads() {
         let state = TxnState {
             through: 0,
             open: vec![OpenTxn { producer_id: 9, first_offset: 50 }, OpenTxn { producer_id: 5, first_offset: 70 }],
             aborted: vec![aborted(7, 10, 20)],
+            ..Default::default()
         };
         let view = state.view();
         assert_eq!(view.stable_end, 50, "the first offset of the oldest open transaction");
@@ -426,7 +579,7 @@ mod tests {
 
     #[test]
     fn without_an_open_transaction_everything_is_decided() {
-        let state = TxnState { through: 0, open: vec![], aborted: vec![aborted(7, 10, 20)] };
+        let state = TxnState { through: 0, aborted: vec![aborted(7, 10, 20)], ..Default::default() };
         assert_eq!(state.stable_end(), i64::MAX);
         assert_eq!(state.fate_at(-1, false, false, i64::MAX - 1), Fate::Visible);
         assert_eq!(CommittedView::all().fate_at(7, true, false, 15), Fate::Visible);
@@ -503,6 +656,7 @@ mod tests {
             through: 100,
             open: vec![OpenTxn { producer_id: 9, first_offset: 90 }],
             aborted: vec![aborted(7, 10, 20), aborted(8, 40, 60), aborted(6, 70, 80)],
+            ..Default::default()
         };
         state.truncate(50);
         assert_eq!(state.aborted, vec![aborted(7, 10, 20)]);
@@ -512,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_moved_log_start_drops_aborted_transactions_below_it() {
-        let mut state = TxnState { through: 100, open: vec![], aborted: vec![aborted(7, 10, 20), aborted(8, 40, 60)] };
+        let mut state = TxnState { through: 100, aborted: vec![aborted(7, 10, 20), aborted(8, 40, 60)], ..Default::default() };
         state.trim_below(21);
         assert_eq!(state.aborted, vec![aborted(8, 40, 60)]);
         state.trim_below(60);
