@@ -207,6 +207,7 @@ pub struct UnifiedMetrics {
     pub search_remote_read_bytes_by_kind: std::sync::Mutex<Vec<(&'static str, u64)>>, // Those bytes by archive file kind
     pub search_range_cache_bytes: AtomicU64,    // Memory held by the block cache of ranged reads
     pub search_term_block_cache_bytes: AtomicU64, // Memory held by decoded term dictionary blocks
+    pub local_window_bytes: AtomicU64, // Bytes of archived files kept on local disk by the local window
     pub search_throttle_ms: AtomicU64,          // Produce time spent waiting for search headroom (searchable.throttle.enabled)
     pub search_throttle_timeouts: AtomicU64,    // Throttled produce batches written after the longest wait
     pub produce_memory_wait_ms: AtomicU64,      // Produce time spent waiting for room in the produce-memory budget
@@ -428,6 +429,7 @@ impl UnifiedMetrics {
             search_remote_read_bytes_by_kind: std::sync::Mutex::new(Vec::new()),
             search_range_cache_bytes: AtomicU64::new(0),
             search_term_block_cache_bytes: AtomicU64::new(0),
+            local_window_bytes: AtomicU64::new(0),
             search_throttle_ms: AtomicU64::new(0),
             search_throttle_timeouts: AtomicU64::new(0),
             produce_memory_wait_ms: AtomicU64::new(0),
@@ -1035,6 +1037,9 @@ impl UnifiedMetrics {
         output.push_str("# HELP chronik_search_term_block_cache_bytes Memory held by decoded term dictionary blocks\n");
         output.push_str("# TYPE chronik_search_term_block_cache_bytes gauge\n");
         output.push_str(&format!("chronik_search_term_block_cache_bytes {}\n", self.search_term_block_cache_bytes.load(Ordering::Relaxed)));
+        output.push_str("# HELP chronik_local_window_bytes Bytes of archived files this node keeps on local disk as well as in the object store (local.retention.*)\n");
+        output.push_str("# TYPE chronik_local_window_bytes gauge\n");
+        output.push_str(&format!("chronik_local_window_bytes {}\n", self.local_window_bytes.load(Ordering::Relaxed)));
         output.push_str("# HELP chronik_produce_search_throttle_ms_total Produce time spent waiting for search headroom (searchable.throttle.enabled)\n");
         output.push_str("# TYPE chronik_produce_search_throttle_ms_total counter\n");
         output.push_str(&format!("chronik_produce_search_throttle_ms_total {}\n", self.search_throttle_ms.load(Ordering::Relaxed)));
@@ -1627,6 +1632,9 @@ impl MetricsRecorder {
         if let Ok(mut v) = global_metrics().search_remote_read_bytes_by_kind.lock() {
             *v = by_kind;
         }
+    }
+    pub fn set_local_window_bytes(bytes: u64) {
+        global_metrics().local_window_bytes.store(bytes, Ordering::Relaxed);
     }
     pub fn set_search_term_block_cache_bytes(bytes: u64) {
         global_metrics().search_term_block_cache_bytes.store(bytes, Ordering::Relaxed);

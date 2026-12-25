@@ -82,6 +82,7 @@ mod search_coverage;  // every acknowledged record searchable (metric)
 mod storage_stats;  // stored bytes per topic and layer (metrics, /_stats/topics)
 mod retention;  // retention.ms / retention.bytes over the archive
 mod deleted_topics;  // archives deleted topics left behind
+mod local_window;  // recent archived files kept on local disk too (#261)
 mod object_store_layout;  // per-node namespaces in a shared remote store
 mod schema_registry;  // Phase 5: Confluent-compatible Schema Registry
 

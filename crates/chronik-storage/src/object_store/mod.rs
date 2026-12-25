@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod retry;
 pub mod storage;
 pub mod chronik_integration;
+pub mod local_window;
 
 pub use auth::{AuthConfig, S3Credentials, GcsCredentials, AzureCredentials};
 pub use backends::{S3Backend, GcsBackend, AzureBackend, LocalBackend};

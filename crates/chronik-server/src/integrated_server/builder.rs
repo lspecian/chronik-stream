@@ -551,6 +551,29 @@ impl IntegratedKafkaServerBuilder {
         };
         self.dr_object_store = Some(shared_store);
 
+        // A remote store gets the local window in front of it: archived files
+        // of topics with `local.retention.*` (or the node's default) are kept
+        // on local disk as well, and read from there (#261).
+        let object_store_arc = if crate::metadata_dr::is_remote(&object_store_config) {
+            let data_dir = self.data_dir.as_ref().context("data_dir not initialized")?;
+            let windows = Arc::new(chronik_storage::object_store::local_window::LocalWindows::from_env());
+            let store = Arc::new(
+                chronik_storage::object_store::local_window::LocalWindowStore::new(
+                    object_store_arc,
+                    data_dir.join("local-window"),
+                    windows,
+                )
+                .await?,
+            );
+            if let Some(metadata) = self.metadata_store.clone() {
+                crate::local_window::refresh(&store, metadata.as_ref()).await;
+                crate::local_window::start(store.clone(), metadata);
+            }
+            store as Arc<dyn ObjectStoreTrait>
+        } else {
+            object_store_arc
+        };
+
         // Storage configuration (segment writer settings for the produce path)
         let storage_config = IngestStorageConfig {
             object_store_config: object_store_config.clone(),

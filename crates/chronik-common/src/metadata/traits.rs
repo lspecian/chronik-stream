@@ -87,12 +87,11 @@ const KAFKA_TOPIC_CONFIGS: &[&str] = &[
 
 /// Kafka's tiered-storage topic configs. Every topic's sealed segments go to
 /// the object store and the local log is trimmed once they are there; nothing
-/// per topic turns that off or times it, so these are refused instead of
-/// stored and ignored.
+/// per topic turns that off, so these are refused instead of stored and
+/// ignored. `local.retention.ms` and `local.retention.bytes` are taken (how
+/// long archived files stay on local disk as well, #261).
 const TIERING_TOPIC_CONFIGS: &[&str] = &[
     "remote.storage.enable",
-    "local.retention.ms",
-    "local.retention.bytes",
     "remote.log.copy.disable",
     "remote.log.delete.on.disable",
 ];
@@ -101,6 +100,9 @@ const TIERING_TOPIC_CONFIGS: &[&str] = &[
 /// vector search), as the code reads them. `vector.reranker.*` is matched by
 /// its prefix.
 const CHRONIK_TOPIC_CONFIGS: &[&str] = &[
+    // Kafka's names, read by this broker's local window (#261).
+    "local.retention.ms",
+    "local.retention.bytes",
     "searchable",
     "searchable.hot.enabled",
     "searchable.throttle.enabled",
@@ -198,6 +200,9 @@ pub fn check_topic_config_value(name: &str, value: &str) -> std::result::Result<
         "columnar.statistics" => (!one_of(&["none", "chunk", "full"])).then_some("none, chunk or full"),
         "columnar.bloom_filter.columns" | "columnar.dictionary.columns" => {
             column_list(value).is_empty().then_some("column names separated by ; or ,")
+        }
+        "local.retention.ms" | "local.retention.bytes" => {
+            (!value.parse::<i64>().is_ok_and(|n| n >= -2)).then_some("a number, -2 or more")
         }
         _ => None,
     };
@@ -1144,6 +1149,19 @@ mod topic_config_tests {
     }
 
     #[test]
+    fn a_local_window_is_a_number_of_minus_two_or_more() {
+        let mut c = TopicConfig::default();
+        for (name, value) in [("local.retention.ms", "3600000"), ("local.retention.ms", "-2"), ("local.retention.bytes", "-1"), ("local.retention.bytes", "0")] {
+            c.set(name, value).unwrap();
+            assert_eq!(c.config.get(name).map(String::as_str), Some(value));
+        }
+        for (name, value) in [("local.retention.ms", "-3"), ("local.retention.bytes", "1GB"), ("local.retention.ms", "")] {
+            let refused = c.set(name, value).unwrap_err();
+            assert!(refused.contains(name) && refused.contains("-2 or more"), "{refused}");
+        }
+    }
+
+    #[test]
     fn names_that_are_no_topic_config_are_refused() {
         let mut c = TopicConfig::default();
         for name in ["made.up.key", "columnar.enabeld", "vector.reranker.", "vector", "retention", ""] {
@@ -1151,7 +1169,7 @@ mod topic_config_tests {
             assert_eq!(refused, format!("Unknown topic config name: {name}"));
             assert!(!c.config.contains_key(name), "{name} is not stored");
         }
-        for name in ["remote.storage.enable", "local.retention.ms", "local.retention.bytes"] {
+        for name in ["remote.storage.enable", "remote.log.copy.disable"] {
             let refused = c.set(name, "1").unwrap_err();
             assert!(refused.contains(name) && refused.contains("tiering"), "{refused}");
             assert!(!c.config.contains_key(name));
