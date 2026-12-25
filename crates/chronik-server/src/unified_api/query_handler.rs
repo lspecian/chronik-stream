@@ -404,8 +404,24 @@ impl BackendAdapter for ServerBackendAdapter {
         let records = wal.read_from(topic, partition, offset, max_records).await
             .map_err(|e| BackendError::ExecutionFailed(format!("WAL fetch failed: {}", e)))?;
 
+        // What a `read_committed` consumer is given, as search and SQL
+        // answer: no transaction marker, no record of an aborted transaction,
+        // nothing from the first open transaction on.
+        let view = self.state.wal_indexer.as_ref().map(|indexer| indexer.committed_view(topic, partition));
+        let shown = |record: &chronik_wal::WalRecord| {
+            let chronik_wal::WalRecord::V2 { flags, canonical_data, .. } = record;
+            match (&view, chronik_storage::txn_state::BatchHeader::of_wal_payload(*flags, canonical_data)) {
+                (Some(view), Some(batch)) => {
+                    view.fate_at(batch.producer_id, batch.is_transactional, batch.is_control, batch.base_offset)
+                        == chronik_common::txn::Fate::Visible
+                }
+                _ => true,
+            }
+        };
+
         let candidates: Vec<Candidate> = records
             .into_iter()
+            .filter(shown)
             .enumerate()
             .map(|(rank, record)| {
                 let record_offset = record.get_base_offset();

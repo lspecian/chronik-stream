@@ -971,9 +971,12 @@ impl IntegratedKafkaServerBuilder {
             .as_ref()
             .context("metadata_store not initialized before warm-up")?;
 
+        use chronik_common::txn::Fate;
         use chronik_search::hot_text_index::HotDoc;
         use chronik_storage::CanonicalRecord;
         use chronik_wal::record::WalRecord;
+
+        let produce = self.produce_handler_base.clone();
 
         let max_docs = std::env::var("CHRONIK_HOT_TEXT_MAX_DOCS")
             .ok()
@@ -1056,47 +1059,84 @@ impl IntegratedKafkaServerBuilder {
                     }
                 };
 
+                // The index holds what a `read_committed` consumer is given
+                // (`committed_gate`): no transaction marker, no record of an
+                // aborted transaction, and from the first open transaction on
+                // the batches wait for it to end, as those produced now do.
                 let mut docs: Vec<HotDoc> = Vec::new();
+                let mut hidden: Vec<(i64, i64)> = Vec::new();
+                let mut waiting: Vec<CanonicalRecord> = Vec::new();
                 for wal_record in &records {
                     match wal_record {
                         WalRecord::V2 { flags, canonical_data, .. } => {
-                            let canonical = match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
+                            let mut canonical = match CanonicalRecord::from_wal_payload(*flags, canonical_data) {
                                 Ok(c) => c,
                                 Err(_) => continue,
                             };
-                            docs.extend(HotDoc::of_batch(canonical));
+                            // A batch straddling the start brings records before it.
+                            canonical.records.retain(|r| r.offset >= start_offset);
+                            let Some(first) = canonical.records.first().map(|r| r.offset) else { continue };
+                            let fate = match (&produce, waiting.is_empty()) {
+                                (_, false) => Fate::Undecided,
+                                (Some(produce), true) => produce.transaction_index().fate_at(
+                                    &topic_meta.name,
+                                    partition,
+                                    canonical.producer_id,
+                                    canonical.is_transactional,
+                                    canonical.is_control,
+                                    first,
+                                ),
+                                (None, true) if canonical.is_control => Fate::Hidden,
+                                (None, true) => Fate::Visible,
+                            };
+                            match fate {
+                                Fate::Visible => docs.extend(HotDoc::of_batch(canonical)),
+                                Fate::Hidden => hidden.push((first, canonical.last_offset())),
+                                Fate::Undecided => waiting.push(canonical),
+                            }
                         }
                     }
                 }
 
-                // A batch straddling the start brings records before it.
-                docs.retain(|d| d.offset() >= start_offset);
-
-                if docs.is_empty() {
-                    continue;
-                }
                 let doc_count = docs.len();
                 hot_idx.set_value_text_indexed(&topic_meta.name, topic_meta.config.is_value_text_indexed());
-                if let Err(e) = hot_idx
-                    .add_batch(&topic_meta.name, partition, &docs)
-                    .await
-                {
-                    warn!(
-                        topic = %topic_meta.name, partition,
-                        "warm-up: hot add_batch failed: {}", e
-                    );
-                    continue;
+                if !docs.is_empty() {
+                    if let Err(e) = hot_idx
+                        .add_batch(&topic_meta.name, partition, &docs)
+                        .await
+                    {
+                        warn!(
+                            topic = %topic_meta.name, partition,
+                            "warm-up: hot add_batch failed: {}", e
+                        );
+                        continue;
+                    }
                 }
                 // After the add: a reloaded record below the watermark would
                 // otherwise read as a stale watermark and erase it.
                 if let Some(archived) = archived_through {
                     hot_idx.note_archived(&topic_meta.name, partition, archived);
                 }
-                if let Err(e) = hot_idx.commit(&topic_meta.name, partition).await {
-                    warn!(
-                        topic = %topic_meta.name, partition,
-                        "warm-up: hot commit failed: {}", e
-                    );
+                for (first, last) in hidden {
+                    if archived_through.is_none_or(|archived| last > archived) {
+                        hot_idx.note_hidden(&topic_meta.name, partition, first, last);
+                    }
+                }
+                if !docs.is_empty() {
+                    if let Err(e) = hot_idx.commit(&topic_meta.name, partition).await {
+                        warn!(
+                            topic = %topic_meta.name, partition,
+                            "warm-up: hot commit failed: {}", e
+                        );
+                        continue;
+                    }
+                }
+                if let Some(produce) = &produce {
+                    for batch in waiting {
+                        produce.shadow_recovered_batch(&topic_meta.name, partition, batch);
+                    }
+                }
+                if doc_count == 0 {
                     continue;
                 }
 
@@ -1331,6 +1371,9 @@ impl IntegratedKafkaServerBuilder {
     /// transaction left open for longer than the window is not reconstructed (a full
     /// coordinator would have timed it out and written an ABORT); this is a
     /// best-effort safety net, not a substitute for transaction-timeout recovery.
+    /// A partition of a topic with a store derived from the log is the exception:
+    /// its WAL keeps the segments an open transaction has records in, so it is
+    /// read from where the archived state ends (`replay_transactions_before`).
     ///
     /// The same pass rebuilds each producer's last sequence per partition, so a
     /// resend of a batch written before the restart is answered as a duplicate
@@ -1353,6 +1396,9 @@ impl IntegratedKafkaServerBuilder {
                 _ => continue,
             };
             let start_offset = (max_offset + 1).saturating_sub(window as i64).max(0);
+            // A WAL that reaches back further than the window (segments kept
+            // for an open transaction): its transactions first.
+            produce_handler.replay_transactions_before(&tp.topic, tp.partition, start_offset).await;
             let records = match wal_manager.read_from(&tp.topic, tp.partition, start_offset, window).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1611,6 +1657,11 @@ impl IntegratedKafkaServerBuilder {
         // before the followers had fetched it.
         if let Some(tracker) = self.isr_tracker.clone() {
             wal_indexer.set_replication_progress(tracker).await;
+        }
+        // The archives hold what a `read_committed` consumer is given: the
+        // indexer asks the log's transaction index (restored in stage 10).
+        if let Some(produce) = &self.produce_handler_base {
+            wal_indexer.set_transaction_index(produce.transaction_index().clone());
         }
         if let Some(hot) = self.hot_text_index.clone() {
             wal_indexer

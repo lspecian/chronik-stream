@@ -35,7 +35,9 @@ use chronik_common::{Error, Result};
 pub enum Outcome {
     /// Rebuilt and swapped in.
     Rebuilt,
-    /// The raw tier holds fewer of its records than it covers: left alone.
+    /// The raw tier holds fewer of its records than it covers, or cannot
+    /// say yet which of them a search is given (a transaction with records
+    /// in it is still open): left alone.
     Incomplete { found: usize, expected: usize },
     /// It left the catalogue while being rebuilt; nothing changed.
     Raced,
@@ -87,9 +89,18 @@ pub async fn rebuild(indexer: &WalIndexer, entry: &SegmentMetadata, grace: Durat
         return Ok(Outcome::Incomplete { found: seen.len(), expected: entry.record_count });
     }
     batches.sort_by_key(|b| b.base_offset);
+    // The archive holds what a `read_committed` consumer is given of its
+    // offsets, and goes on standing for all of them.
+    let view = indexer.committed_view(&entry.topic, entry.partition);
+    let visible = view.visible(&batches);
+    if !view.decides(&batches) || visible.is_empty() {
+        let found = visible.iter().map(|b| b.records.len()).sum();
+        return Ok(Outcome::Incomplete { found, expected: entry.record_count });
+    }
 
     let suffix = format!("r{}", chrono::Utc::now().timestamp_millis());
-    let rebuilt = indexer.build_unregistered_archive(&entry.topic, entry.partition, batches, &suffix).await?;
+    let rebuilt =
+        indexer.build_unregistered_archive(&entry.topic, entry.partition, visible, &suffix, (lo, hi)).await?;
     let new_path = rebuilt.object_store_path.clone();
     if !indexer.segment_index().replace_segments(std::slice::from_ref(&entry.segment_id), rebuilt).await? {
         let _ = store.delete(&new_path).await;

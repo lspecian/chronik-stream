@@ -27,6 +27,7 @@ mod kafka_handler;
 mod produce_handler;
 mod txn_coordinator;  // ends transactions: markers, completion, timeouts
 mod transaction_index;     // EOS layer 6: per-partition LSO + aborted-txn tracking for read_committed
+mod committed_gate;  // the hot indexes get what a read_committed consumer is given
 mod watermark_flusher;     // v2.7.1: debounced metadata watermark flusher — fixes acks=1 stall under concurrent load
 mod hot_vector_adapter;  // HP-2.6: bridge HotVectorIndex → ColdFlushListener
 mod pipelined_connection;  // v2.2.9: Async request pipelining for leader forwarding

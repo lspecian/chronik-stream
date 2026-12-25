@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod types;
 pub mod metadata;
 pub mod partition_assignment;
+pub mod txn;
 
 pub use error::{Error, Result};
 

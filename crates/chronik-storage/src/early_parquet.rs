@@ -13,12 +13,17 @@
 //! holds), so the indexer later finds them covered. The partition's archive
 //! lock is held throughout: a follower cutting its log waits, then removes
 //! what this wrote above the cut with the rest.
+//!
+//! Only what a `read_committed` consumer is given is written, so a file ends
+//! below the first transaction still open; the hot buffer holds nothing
+//! above it either.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use chronik_columnar::{EarlyFlush, HotDataBuffer};
 use chronik_common::metadata::traits::MetadataStore;
+use chronik_common::txn::Fate;
 use chronik_common::{Error, Result};
 use chronik_wal::{WalManager, WalRecord};
 use tokio::sync::{mpsc, Semaphore};
@@ -26,7 +31,8 @@ use tracing::{debug, info, warn};
 
 use crate::canonical_record::CanonicalRecord;
 use crate::object_store::ObjectStore;
-use crate::wal_indexer::{TopicPartition, WalIndexer, WalIndexerConfig};
+use crate::txn_state::CommittedView;
+use crate::wal_indexer::{Committed, TopicPartition, WalIndexer, WalIndexerConfig};
 
 /// A file is full at this many bytes of keys and values, or records.
 const FILE_BYTES: usize = 32 << 20;
@@ -47,6 +53,7 @@ pub(crate) struct EarlyParquet {
     pub metadata_store: Arc<dyn MetadataStore>,
     pub wal_manager: Arc<WalManager>,
     pub buffer: Arc<HotDataBuffer>,
+    pub committed: Committed,
 }
 
 struct Requests {
@@ -133,7 +140,9 @@ impl EarlyParquet {
                 return Ok(files);
             }
             let end = parquet_end(self.metadata_store.as_ref(), topic, partition).await?;
-            let (batches, records, bytes) = self.read_after(topic, partition, end).await?;
+            let tp = TopicPartition::new(topic.to_string(), partition);
+            let view = self.committed.view(&tp);
+            let (batches, records, bytes) = self.read_after(topic, partition, end, &view).await?;
             let full = records >= FILE_RECORDS || bytes >= FILE_BYTES;
             // The first file makes the room that was asked for; more only
             // when they are whole.
@@ -141,8 +150,7 @@ impl EarlyParquet {
                 return Ok(files);
             }
             let last = batches.iter().map(|b| b.last_offset()).max().unwrap_or(end);
-            let tp = TopicPartition::new(topic.to_string(), partition);
-            WalIndexer::create_parquet_segment(&self.config, &self.object_store, &self.metadata_store, &tp, batches).await?;
+            WalIndexer::create_parquet_segment(&self.config, &self.object_store, &self.metadata_store, &tp, batches, &view).await?;
             self.buffer.flushed_early(topic, partition, last);
             files += 1;
             info!(topic = %topic, partition, from = end + 1, to = last, records, "Wrote Parquet early to make room in the SQL hot buffer");
@@ -152,12 +160,20 @@ impl EarlyParquet {
         }
     }
 
-    /// The batches after offset `end`, up to a file's worth, with the count
-    /// and size of their records.
-    async fn read_after(&self, topic: &str, partition: i32, end: i64) -> Result<(Vec<CanonicalRecord>, usize, usize)> {
+    /// The batches after offset `end` and below the first transaction still
+    /// open, up to a file's worth, with the count and size of the records
+    /// `view` lets through (the file's rows).
+    async fn read_after(
+        &self,
+        topic: &str,
+        partition: i32,
+        end: i64,
+        view: &CommittedView,
+    ) -> Result<(Vec<CanonicalRecord>, usize, usize)> {
         let (mut batches, mut records, mut bytes) = (Vec::new(), 0, 0);
         let mut from = end + 1;
-        while records < FILE_RECORDS && bytes < FILE_BYTES {
+        let mut undecided = false;
+        while !undecided && records < FILE_RECORDS && bytes < FILE_BYTES {
             let read = self
                 .wal_manager
                 .read_shared_bounded(topic, partition, from, READ_MESSAGES, FILE_BYTES / 4)
@@ -177,12 +193,21 @@ impl EarlyParquet {
                 if batch.records.is_empty() {
                     continue;
                 }
-                records += batch.records.len();
-                bytes += batch
-                    .records
-                    .iter()
-                    .map(|r| r.key.as_ref().map_or(0, Vec::len) + r.value.as_ref().map_or(0, Vec::len))
-                    .sum::<usize>();
+                match view.fate(&batch) {
+                    Fate::Undecided => {
+                        undecided = true;
+                        break;
+                    }
+                    Fate::Hidden => {}
+                    Fate::Visible => {
+                        records += batch.records.len();
+                        bytes += batch
+                            .records
+                            .iter()
+                            .map(|r| r.key.as_ref().map_or(0, Vec::len) + r.value.as_ref().map_or(0, Vec::len))
+                            .sum::<usize>();
+                    }
+                }
                 batches.push(batch);
             }
             from = next;
