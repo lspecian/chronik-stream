@@ -5,7 +5,7 @@
 # Needs: KAFKA_HOME (a Kafka distribution), kcat and a JDK, passwordless sudo
 # (wal_write_failure mounts a tmpfs).
 # OLD_BIN=<a v2.23.10 binary> lets sql_null_value also read Parquet written before
-# its fix; without it that check reports SKIP.
+# its fix; without it that part is left out.
 # Logs go to tests/cluster/data/e2e/<label>/.
 # Each check starts and stops the local 3-node cluster (tests/cluster/), so
 # nothing else may use it meanwhile.

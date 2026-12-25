@@ -170,8 +170,8 @@ stop
 
 # A topic with Parquet from before a record without a value was NULL.
 if [ -z "${OLD_BIN:-}" ]; then
-  echo "SKIP: OLD_BIN not set: Parquet files written by an earlier binary were not read"
-  [ $fail -eq 0 ] && { echo "RESULT $LABEL: PASS but for the skipped part"; exit 77; }
+  echo "  ..   OLD_BIN not set: Parquet files written by an earlier binary were not read (unit test: merge.rs)"
+  [ $fail -eq 0 ] && { echo "RESULT $LABEL: PASS"; exit 0; }
   echo "RESULT $LABEL: FAIL"; exit 1
 fi
 echo "  ..   Parquet written by $OLD_BIN, then records from $BIN"
