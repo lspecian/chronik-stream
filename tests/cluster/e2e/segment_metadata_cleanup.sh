@@ -17,10 +17,13 @@
 #   - dr:  DeleteRecords to the start of burst 4, so bursts 1-3 go;
 #   - del: the topic is deleted and created again under the same name, and
 #          gets one burst, of the size of the old topic's first.
-# What the metadata lists is read through DescribeLogDirs (kafka-log-dirs.sh),
-# which answers the sum of the sizes of a partition's records: for each topic
-# it is what the partition's raw segment files on disk add up to, and for ret
-# and dr it went down. The same after a restart.
+# The raw segment files on disk are those of the records kept, the records
+# read are those, and what DescribeLogDirs (kafka-log-dirs.sh) reports for each
+# partition is what the node stores of it (`/_stats/topics`), lower for ret and
+# dr than before. The same after a restart. (Up to v2.23.11 DescribeLogDirs
+# answered the bytes of the raw segments the metadata recorded, so this test
+# read the records through it; their removal is covered by unit tests in
+# chronik-storage archive.rs and wal_metadata_store.rs.)
 #
 # The new del is archived like any topic. Up to v2.23.10 the indexer remembered
 # every WAL segment it had archived, by number and size, for the life of the
@@ -52,15 +55,20 @@ expect() {
 raw() { ls "$D"/segments/segments/"$1"/0/*.segment 2>/dev/null | sort -V; }
 names() { raw "$1" | sed 's|.*/||; s|\.segment$||' | tr '\n' ' '; }
 on_disk() { raw "$1" | xargs -r stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
-listed() { # topic -> bytes of the raw segments the metadata lists for partition 0
+listed() { # topic -> the size DescribeLogDirs reports for partition 0
   $K/kafka-log-dirs.sh --bootstrap-server $B --describe --topic-list "$1" 2>/dev/null | grep '^{' \
     | jq -r --arg p "$1-0" '[.brokers[].logDirs[].partitions[]? | select(.partition == $p) | .size] | add // 0'
 }
 earliest() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic "$1" --time -2 2>/dev/null | awk -F: '{ print $3 }'; }
 latest() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic "$1" --time -1 2>/dev/null | awk -F: '{ print $3 }'; }
 count_read() { timeout 60 kcat -C -b $B -t "$1" -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | wc -l; }
+stored() { curl -s -m 10 "localhost:6092/_stats/topics/$1" | jq -r '[.topic.partitions[]? | select(.partition == 0) | .bytes.total][0] // 0'; }
+agrees() { # topic -> "yes" once DescribeLogDirs reports what the node stores (a stats pass every 2 s)
+  local r s; for _ in $(seq 10); do r=$(listed "$1"); s=$(stored "$1"); [ "$r" = "$s" ] && { echo yes; return; }; sleep 2; done
+  echo "no (reported $r, stored $s)"
+}
 start() { # binary
-  CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_METRICS_PORT=$METRICS \
+  CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_METRICS_PORT=$METRICS CHRONIK_STORAGE_STATS_INTERVAL_SECS=2 \
     CHRONIK_RETENTION_DELAY_SECS=3 CHRONIK_RETENTION_CHECK_INTERVAL_SECS=3 RUST_LOG=info \
     "$1" start --data-dir "$D" >> "$LOG-server.log" 2>&1 &
   pid=$!
@@ -93,7 +101,7 @@ for b in 1 2 3 4 5; do
 done
 for t in $TOPICS; do expect "$t: five raw segments" "$(raw "$t" | wc -l)" "5"; done
 before_ret=$(listed ret); before_dr=$(listed dr)
-echo "  before: ret lists $before_ret bytes ($(on_disk ret) on disk), dr lists $before_dr ($(on_disk dr) on disk)"
+echo "  before: ret reports $before_ret bytes ($(on_disk ret) raw on disk), dr $before_dr ($(on_disk dr) raw on disk)"
 
 # ret: keep bursts 3-5 by size.
 keep=$(raw ret | tail -3 | xargs stat -c %s | awk '{ s += $1 } END { print s }')
@@ -112,12 +120,12 @@ done
 create del
 sleep 3
 expect "del: created again, its end offset" "$(latest del)" "0"
-expect "del: created again, bytes the metadata lists" "$(listed del)" "0"
+expect "del: created again, DescribeLogDirs reports what is stored" "$(agrees del)" "yes"
 burst del 6
 for _ in $(seq 60); do [ "$(raw del | wc -l)" -ge 1 ] && break; sleep 2; done
 
 if [ -n "$PREV" ]; then
-  echo "  left by the previous binary: ret lists $(listed ret) bytes ($(on_disk ret) on disk), dr lists $(listed dr) ($(on_disk dr) on disk)"
+  echo "  left by the previous binary: ret reports $(listed ret) bytes ($(on_disk ret) raw on disk), dr $(listed dr) ($(on_disk dr) raw on disk)"
   stop; start "$BIN"; sleep 10 # its first retention pass
 fi
 
@@ -125,18 +133,18 @@ check() { # when
   echo "$1:"
   expect "ret: raw segments on disk" "$(names ret)" "$ret_start-$((3 * PER - 1)) $((3 * PER))-$((4 * PER - 1)) $((4 * PER))-$((5 * PER - 1)) "
   expect "ret: earliest offset, records read" "$(earliest ret) $(count_read ret)" "$ret_start $((5 * PER - ret_start))"
-  expect "ret: bytes the metadata lists = on disk" "$(listed ret)" "$(on_disk ret)"
+  expect "ret: DescribeLogDirs reports what is stored" "$(agrees ret)" "yes"
   expect "dr: raw segments on disk" "$(names dr)" "$dr_start-$((4 * PER - 1)) $((4 * PER))-$((5 * PER - 1)) "
   expect "dr: earliest offset, records read" "$(earliest dr) $(count_read dr)" "$dr_start $((5 * PER - dr_start))"
-  expect "dr: bytes the metadata lists = on disk" "$(listed dr)" "$(on_disk dr)"
+  expect "dr: DescribeLogDirs reports what is stored" "$(agrees dr)" "yes"
   expect "del: raw segments on disk" "$(names del)" "0-$((PER - 1)) "
   expect "del: end offset, records read" "$(latest del) $(count_read del)" "$PER $PER"
-  expect "del: bytes the metadata lists = on disk" "$(listed del)" "$(on_disk del)"
+  expect "del: DescribeLogDirs reports what is stored" "$(agrees del)" "yes"
 }
 if [ -z "$PREV" ]; then
-  # Whatever unit the sizes are in: deleting segments must lower what is listed.
-  expect "ret: the metadata lists less than before retention" "$([ "$(listed ret)" -lt "$before_ret" ] && echo yes || echo "no ($(listed ret), was $before_ret)")" "yes"
-  expect "dr: the metadata lists less than before DeleteRecords" "$([ "$(listed dr)" -lt "$before_dr" ] && echo yes || echo "no ($(listed dr), was $before_dr)")" "yes"
+  # Deleting segments lowers what is reported.
+  expect "ret: DescribeLogDirs reports less than before retention" "$([ "$(listed ret)" -lt "$before_ret" ] && echo yes || echo "no ($(listed ret), was $before_ret)")" "yes"
+  expect "dr: DescribeLogDirs reports less than before DeleteRecords" "$([ "$(listed dr)" -lt "$before_dr" ] && echo yes || echo "no ($(listed dr), was $before_dr)")" "yes"
 fi
 check "after the segments were deleted"
 stop; start "$BIN"; sleep 8

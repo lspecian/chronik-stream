@@ -191,6 +191,47 @@ mod tests {
     use super::*;
     use kafka_protocol::protocol::Decodable;
 
+    /// A request Kafka's schema encodes decodes at every advertised version:
+    /// all topics, and a list of topics and partitions.
+    #[test]
+    fn request_decodes_at_every_version() {
+        use kafka_protocol::messages::describe_log_dirs_request::DescribableLogDirTopic;
+        use kafka_protocol::protocol::{Encodable, StrBytes};
+        for version in 0..=4 {
+            for topics in [
+                None,
+                Some(vec![
+                    DescribableLogDirTopic::default()
+                        .with_topic(kafka_protocol::messages::TopicName(StrBytes::from_static_str("orders")))
+                        .with_partitions(vec![0, 2]),
+                    DescribableLogDirTopic::default()
+                        .with_topic(kafka_protocol::messages::TopicName(StrBytes::from_static_str("logs")))
+                        .with_partitions(vec![]),
+                ]),
+            ] {
+                let all = topics.is_none();
+                let mut buf = bytes::BytesMut::new();
+                kafka_protocol::messages::DescribeLogDirsRequest::default()
+                    .with_topics(topics)
+                    .encode(&mut buf, version)
+                    .unwrap();
+                let mut bytes = buf.freeze();
+                let mut decoder = crate::parser::Decoder::new(&mut bytes);
+                let decoded = DescribeLogDirsRequest::decode(&mut decoder, version).unwrap();
+                assert_eq!(decoder.remaining(), 0, "v{version}: bytes left over");
+                match decoded.topics {
+                    None => assert!(all, "v{version}"),
+                    Some(t) => {
+                        assert!(!all, "v{version}");
+                        assert_eq!(t.len(), 2);
+                        assert_eq!((t[0].topic.as_str(), t[0].partitions.clone()), ("orders", vec![0, 2]), "v{version}");
+                        assert_eq!((t[1].topic.as_str(), t[1].partitions.len()), ("logs", 0), "v{version}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Every version decodes with Kafka's own schema, to the last byte.
     #[test]
     fn response_matches_the_kafka_schema_at_every_version() {

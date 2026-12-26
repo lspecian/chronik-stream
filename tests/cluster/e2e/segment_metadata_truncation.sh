@@ -19,8 +19,9 @@
 #   5. node 1 returns, cuts its log (the archived segment goes), catches up
 #      and is handed the leadership back
 # Then, asked of node 1 as leader: the end offset is 110, 110 records are
-# read, none of the 40; and the bytes its metadata lists for the partition
-# (DescribeLogDirs) are those of its raw segment files.
+# read, none of the 40; and what DescribeLogDirs reports for its copy is what
+# it stores of it (`/_stats/topics`). (Up to v2.23.11 DescribeLogDirs answered
+# the raw segments the metadata recorded, and this test read those through it.)
 #
 # Usage: segment_metadata_truncation.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat, jq, zstd.
@@ -44,7 +45,7 @@ start_node() { # node id
   # The followers stay frozen through an idle seal and an indexer pass: keep
   # them in the in-sync set meanwhile, or none is elected.
   CHRONIK_REPLICA_LAG_TIME_MAX_MS=600000 CHRONIK_LEADER_REBALANCE_INTERVAL_SECS=5 \
-    CHRONIK_UNIFIED_API_PORT=$((6391 + $1)) RUST_LOG=info \
+    CHRONIK_UNIFIED_API_PORT=$((6391 + $1)) CHRONIK_STORAGE_STATS_INTERVAL_SECS=2 RUST_LOG=info \
     "$BIN" start --config "$DIR/altport-node$1.toml" >> "$LOGS/alt-node$1.log" 2>&1 &
   echo $! > "$LOGS/alt-node$1.pid"
 }
@@ -82,10 +83,14 @@ on_node() { # node tag -> distinct records of that tag in its WAL and raw segmen
   seg_text "$DIR/data/alt-node$1/wal/$T"/0/*.log $(raw "$1") 2>/dev/null | grep -ahoE "$2-[0-9]+" | sort -u | wc -l
 }
 archived_on_node() { seg_text $(raw "$1") 2>/dev/null | grep -ahoE "$2-[0-9]+" | sort -u | wc -l; }
-on_disk() { raw "$1" | xargs -r stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
-listed() { # node -> bytes of the raw segments its metadata lists for partition 0
+listed() { # node -> the size DescribeLogDirs reports for its copy of partition 0
   timeout 30 "$K/kafka-log-dirs.sh" --bootstrap-server "localhost:$((9391 + $1))" --describe --broker-list "$1" --topic-list $T 2>/dev/null \
     | grep '^{' | jq -r --arg p "$T-0" '[.brokers[].logDirs[].partitions[]? | select(.partition == $p) | .size] | add // 0'
+}
+stored() { curl -s -m 10 "localhost:$((6391 + $1))/_stats/topics/$T" | jq -r '[.topic.partitions[]? | select(.partition == 0) | .bytes.total][0] // 0'; }
+agrees() { # node -> "yes" once DescribeLogDirs reports what it stores (a stats pass every 2 s)
+  local r s; for _ in $(seq 10); do r=$(listed "$1"); s=$(stored "$1"); [ "$r" = "$s" ] && [ "$r" -gt 0 ] && { echo yes; return; }; sleep 2; done
+  echo "no (reported $r, stored $s)"
 }
 
 echo "=== $LABEL ($BIN)"
@@ -149,6 +154,6 @@ expect "records read: all, prefix, written after the failover, discarded" \
   "$(wc -l < "$LOGS/segmeta-trunc-$LABEL.read") $(grep -c '^prefix-' "$LOGS/segmeta-trunc-$LABEL.read") $(grep -c '^winner-' "$LOGS/segmeta-trunc-$LABEL.read") $(grep -c '^orphan-' "$LOGS/segmeta-trunc-$LABEL.read")" \
   "$end $PREFIX_N $WINNER_N 0"
 echo "  node 1 after: raw segments $(raw 1 | sed 's|.*/||; s|\.segment$||' | tr '\n' ' ')"
-expect "node 1: bytes its metadata lists = on disk" "$(listed 1)" "$(on_disk 1)"
+expect "node 1: DescribeLogDirs reports what it stores" "$(agrees 1)" "yes"
 
 if [ $fail = 0 ]; then echo "RESULT $LABEL: PASS"; else echo "RESULT $LABEL: FAIL"; exit 1; fi

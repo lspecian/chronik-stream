@@ -117,7 +117,8 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 }
 
 impl Collector {
-    async fn partition(&self, topic: &str, partition: i32) -> PartitionStats {
+    /// What this node stores of one partition, by layer, read now.
+    pub async fn partition(&self, topic: &str, partition: i32) -> PartitionStats {
         let index = self.wal_indexer.segment_index();
         let store = self.wal_indexer.object_store();
         let wal_dir = self.wal_dir.join(topic).join(partition.to_string());
@@ -200,7 +201,7 @@ impl Collector {
 }
 
 /// Start the periodic pass (unless `CHRONIK_STORAGE_STATS_INTERVAL_SECS=0`).
-pub fn spawn(collector: Collector) {
+pub fn spawn(collector: Arc<Collector>) {
     let secs: u64 = std::env::var("CHRONIK_STORAGE_STATS_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -208,7 +209,6 @@ pub fn spawn(collector: Collector) {
     if secs == 0 {
         return;
     }
-    let collector = Arc::new(collector);
     let _ = COLLECTOR.set(collector.clone());
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -217,6 +217,103 @@ pub fn spawn(collector: Collector) {
             tokio::time::sleep(Duration::from_secs(secs)).await;
         }
     });
+}
+
+/// DescribeLogDirs' answer, from the same figures as `/_stats/topics`, read
+/// at the time of the request: one log directory, the data directory, with
+/// its filesystem's total and usable bytes (statvfs), and for every partition
+/// asked for that this node holds a copy of, the bytes it stores of it (all
+/// layers). Partitions placed on other nodes only are left out, as Kafka
+/// leaves out partitions a broker has no log of.
+pub fn log_dirs_source(collector: Arc<Collector>, data_dir: PathBuf) -> chronik_protocol::handler::LogDirsSource {
+    let data_dir = Arc::new(std::fs::canonicalize(&data_dir).unwrap_or(data_dir));
+    Arc::new(move |asked| {
+        let collector = collector.clone();
+        let data_dir = data_dir.clone();
+        Box::pin(async move { describe_log_dirs(&collector, &data_dir, asked).await })
+    })
+}
+
+async fn describe_log_dirs(
+    collector: &Collector,
+    data_dir: &Path,
+    asked: Option<Vec<chronik_protocol::describe_log_dirs_types::DescribeLogDirsTopic>>,
+) -> Vec<chronik_protocol::describe_log_dirs_types::DescribeLogDirsResult> {
+    use chronik_protocol::describe_log_dirs_types::{
+        DescribeLogDirsPartitionResult, DescribeLogDirsResult, DescribeLogDirsTopicResult,
+    };
+    let store = &collector.metadata_store;
+    // (topic, partitions asked for: None = all of them)
+    let wanted: Vec<(String, Option<Vec<i32>>)> = match asked {
+        Some(topics) => topics.into_iter().map(|t| (t.topic, Some(t.partitions))).collect(),
+        None => match store.list_topics().await {
+            Ok(topics) => {
+                let mut names: Vec<String> = topics.into_iter().map(|t| t.name).collect();
+                names.sort();
+                names.into_iter().map(|n| (n, None)).collect()
+            }
+            Err(e) => {
+                debug!("DescribeLogDirs: cannot list topics: {}", e);
+                Vec::new()
+            }
+        },
+    };
+    let mut topics = Vec::new();
+    for (topic, partitions) in wanted {
+        let Ok(Some(meta)) = store.get_topic(&topic).await else { continue };
+        let count = meta.config.partition_count as i32;
+        let partitions = partitions.unwrap_or_else(|| (0..count).collect());
+        let mut held = Vec::new();
+        for partition in partitions {
+            if partition < 0 || partition >= count {
+                continue;
+            }
+            let here = match store.get_partition_replicas(&topic, partition as u32).await {
+                Ok(Some(replicas)) if !replicas.is_empty() => replicas.contains(&collector.node_id),
+                _ => true, // no placement recorded: a single node holds everything
+            };
+            if !here {
+                continue;
+            }
+            let stats = collector.partition(&topic, partition).await;
+            held.push(DescribeLogDirsPartitionResult {
+                partition,
+                size: stats.bytes.total.min(i64::MAX as u64) as i64,
+                offset_lag: 0,
+                is_future_key: false,
+            });
+        }
+        if !held.is_empty() {
+            topics.push(DescribeLogDirsTopicResult { topic, partitions: held });
+        }
+    }
+    let dir = data_dir.to_path_buf();
+    let (total_bytes, usable_bytes) =
+        tokio::task::spawn_blocking(move || filesystem_space(&dir)).await.ok().flatten().unwrap_or((-1, -1));
+    vec![DescribeLogDirsResult {
+        error_code: 0,
+        log_dir: data_dir.display().to_string(),
+        topics,
+        total_bytes,
+        usable_bytes,
+    }]
+}
+
+/// Total and usable bytes of the filesystem holding `dir` (what `df` shows
+/// as its size and available space); `None` when statvfs fails.
+#[allow(unsafe_code)] // statvfs: no safe wrapper in our dependencies
+pub fn filesystem_space(dir: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a valid C string and `stat` a plain struct statvfs fills.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = stat.f_frsize as u64;
+    let total = (stat.f_blocks as u64).saturating_mul(unit);
+    let usable = (stat.f_bavail as u64).saturating_mul(unit);
+    Some((total.min(i64::MAX as u64) as i64, usable.min(i64::MAX as u64) as i64))
 }
 
 #[cfg(test)]
@@ -231,6 +328,15 @@ mod tests {
         std::fs::write(dir.path().join("wal_0_1.log"), vec![0u8; 234]).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         assert_eq!(dir_bytes(dir.path()), 1234);
+    }
+
+    #[test]
+    fn filesystem_space_is_the_filesystems() {
+        let dir = tempfile::tempdir().unwrap();
+        let (total, usable) = filesystem_space(dir.path()).unwrap();
+        assert!(total > 1 << 20, "total {total}");
+        assert!(usable > 0 && usable <= total, "usable {usable} of {total}");
+        assert!(filesystem_space(&dir.path().join("missing")).is_none());
     }
 
     #[test]

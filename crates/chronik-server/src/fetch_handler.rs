@@ -5,7 +5,7 @@ use chronik_common::metadata::traits::MetadataStore;
 use chronik_monitoring::MetricsRecorder;
 use chronik_protocol::{FetchRequest, FetchResponse, FetchResponseTopic, FetchResponsePartition};
 use chronik_storage::{ObjectStoreTrait, SegmentIndex};
-use chronik_storage::kafka_records::{KafkaRecordBatch, RecordHeader as KafkaRecordHeader, CompressionType};
+use chronik_storage::canonical_record::{CanonicalRecord, CanonicalRecordEntry, CompressionType, TimestampType};
 use chronik_storage::tantivy_segment::TantivySegmentReader;
 use chronik_wal::WalManager;
 use dashmap::DashMap;
@@ -106,7 +106,11 @@ pub struct FetchHandler {
     metadata_store: Arc<dyn MetadataStore>,
     object_store: Arc<dyn ObjectStoreTrait>,
     wal_manager: Option<Arc<WalManager>>,
-    segment_index: Option<Arc<SegmentIndex>>,
+    /// The search archives' catalogue: the last tier a fetch reads, for
+    /// records the raw tier does not hold. Attached once the indexer is up
+    /// ([`Self::attach_archive_index`]); up to v2.23.11 nothing attached it
+    /// and that tier answered nothing.
+    segment_index: std::sync::OnceLock<Arc<SegmentIndex>>,
     produce_handler: Option<Arc<crate::produce_handler::ProduceHandler>>,
     state: Arc<RwLock<FetchState>>,
     /// Configuration for fetch behavior
@@ -152,7 +156,7 @@ impl FetchHandler {
             metadata_store,
             object_store,
             wal_manager: None,
-            segment_index: None,
+            segment_index: std::sync::OnceLock::new(),
             produce_handler: None,
             state: Arc::new(RwLock::new(FetchState {
                 buffers: HashMap::new(),
@@ -177,7 +181,7 @@ impl FetchHandler {
             metadata_store,
             object_store,
             wal_manager: Some(wal_manager),
-            segment_index: None,
+            segment_index: std::sync::OnceLock::new(),
             produce_handler: Some(produce_handler),
             state: Arc::new(RwLock::new(FetchState {
                 buffers: HashMap::new(),
@@ -188,6 +192,12 @@ impl FetchHandler {
             append_notify: Arc::new(DashMap::new()),
             hw_from_isr: false,
         }
+    }
+
+    /// The search archives' catalogue, so a fetch of records the raw tier
+    /// does not hold is served from the archives. Only the first call counts.
+    pub fn attach_archive_index(&self, index: Arc<SegmentIndex>) {
+        let _ = self.segment_index.set(index);
     }
 
     /// RP-2.1: attach the ISR tracker so follower fetches record their position.
@@ -999,7 +1009,7 @@ impl FetchHandler {
                 };
 
                 // Encode the records - will recompute CRC
-                self.encode_kafka_records(&records, 0)?
+                Self::encode_kafka_records(&records)?
             }
         };
 
@@ -1181,7 +1191,7 @@ impl FetchHandler {
             // Nothing past this offset. Returning empty is the whole of it —
             // waiting for something to arrive belongs to the request, not to one
             // partition of it, and happens in `wait_for_any_partition`.
-            let empty_records = self.encode_kafka_records(&[], 0)?;
+            let empty_records = Self::encode_kafka_records(&[])?;
             Ok(self.build_success_response(
                 partition,
                 high_watermark,
@@ -1204,29 +1214,21 @@ impl FetchHandler {
         high_watermark: i64,
         max_bytes: i32,
     ) -> Result<Option<Vec<u8>>> {
-        let segment_index = match &self.segment_index {
-            Some(idx) => idx,
-            None => return Ok(None),
-        };
-
+        if self.segment_index.get().is_none() {
+            return Ok(None);
+        }
         tracing::debug!("RAW→TANTIVY: checking Tantivy segment index for {}-{}", topic, partition);
-
-        match self.fetch_from_tantivy(
-            segment_index,
-            topic,
-            partition,
-            fetch_offset,
-            high_watermark,
-            max_bytes,
-        ).await {
-            Ok(Some(bytes)) => {
-                tracing::debug!(
-                    "RAW→TANTIVY: returning {} bytes from Tantivy segments",
-                    bytes.len()
-                );
+        // The archive keeps records, not batches: they are served as one
+        // batch rebuilt from them, cut to the fetch's budget (the whole
+        // archived range to the bound used to go into one response).
+        match self.fetch_from_tantivy_for_records(topic, partition, fetch_offset, high_watermark, max_bytes).await {
+            Ok(mut records) if !records.is_empty() => {
+                cap_to_byte_budget(&mut records, max_bytes);
+                let bytes = Self::encode_kafka_records(&records)?;
+                tracing::debug!("RAW→TANTIVY: returning {} records ({} bytes) from Tantivy segments", records.len(), bytes.len());
                 Ok(Some(bytes))
             }
-            Ok(None) => {
+            Ok(_) => {
                 tracing::debug!("RAW→TANTIVY: no matching Tantivy segments found");
                 Ok(None)
             }
@@ -1418,9 +1420,9 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-        mut records: Vec<chronik_storage::Record>,
-    ) -> Result<Vec<chronik_storage::Record>> {
-        if self.segment_index.is_none() {
+        mut records: Vec<CanonicalRecordEntry>,
+    ) -> Result<Vec<CanonicalRecordEntry>> {
+        if self.segment_index.get().is_none() {
             return Ok(records);
         }
 
@@ -1475,8 +1477,8 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-        mut records: Vec<chronik_storage::Record>,
-    ) -> Result<Vec<chronik_storage::Record>> {
+        mut records: Vec<CanonicalRecordEntry>,
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         debug!(
             "FETCH→S3_RAW_SEGMENTS: Trying to download raw segment from S3 for {}-{} (have {} records so far)",
             topic, partition, records.len()
@@ -1526,10 +1528,10 @@ impl FetchHandler {
         partition: i32,
         fetch_offset: i64,
         max_bytes: i32,
-        mut records: Vec<chronik_storage::Record>,
+        mut records: Vec<CanonicalRecordEntry>,
         buffer_highest_offset: i64,
         buffer_min_offset: i64,
-    ) -> Result<Vec<chronik_storage::Record>> {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         // v1.3.48: Improved WAL fallback logic to detect buffer gaps from trimming
         // Check if we need to read from WAL for missing data
         let need_earlier_records = records.is_empty() ||
@@ -1606,7 +1608,7 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-    ) -> Result<(Vec<chronik_storage::Record>, usize, i64, i64)> {
+    ) -> Result<(Vec<CanonicalRecordEntry>, usize, i64, i64)> {
         let state = self.state.read().await;
         let buffer = match state.buffers.get(&(topic.to_string(), partition)) {
             Some(b) => b,
@@ -1627,10 +1629,10 @@ impl FetchHandler {
             if metadata.last_offset >= fetch_offset && metadata.base_offset < high_watermark {
                 // Decode records from raw batch
                 let raw_batch = &buffer.raw_batches[batch_idx];
-                match self.decode_records_from_raw_batch(raw_batch, fetch_offset, high_watermark) {
+                match Self::decode_records_from_raw_batch(raw_batch, fetch_offset, high_watermark) {
                     Ok(batch_records) => {
                         for record in batch_records {
-                            let record_size = record.value.len() +
+                            let record_size = record.value.as_ref().map_or(0, |v| v.len()) +
                                 record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 24;
 
                             if bytes_fetched + record_size > max_bytes as usize && !records.is_empty() {
@@ -1674,7 +1676,7 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-    ) -> Result<Vec<chronik_storage::Record>> {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         let mut records = self
             .fetch_records_uncapped(topic, partition, fetch_offset, high_watermark, max_bytes)
             .await?;
@@ -1690,7 +1692,7 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-    ) -> Result<Vec<chronik_storage::Record>> {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         debug!(
             "fetch_records called - topic: {}, partition: {}, fetch_offset: {}, high_watermark: {}",
             topic, partition, fetch_offset, high_watermark
@@ -1773,7 +1775,7 @@ impl FetchHandler {
         partition: i32,
         fetch_offset: i64,
         max_bytes: i32,
-    ) -> Result<Vec<chronik_storage::Record>> {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         use chronik_storage::canonical_record::CanonicalRecord;
 
         // CRITICAL FIX (v1.3.55): Match fetch_raw_bytes_from_wal limit increase
@@ -1783,7 +1785,8 @@ impl FetchHandler {
         let wal_records = wal_manager.read_shared_bounded(topic, partition, fetch_offset, max_records, fetch_byte_budget(max_bytes)).await
             .map_err(|e| Error::Internal(format!("WAL read failed: {}", e)))?;
 
-        // Convert WalRecord to chronik_storage::Record
+        // Each record as it was written: a value or header value that is
+        // null stays null (up to v2.23.11 it became empty here).
         let mut records = Vec::new();
         for wal_record in wal_records {
             // Process WAL V2 records (CanonicalRecord batches)
@@ -1794,16 +1797,7 @@ impl FetchHandler {
                     for entry in &canonical_record.records {
                         // Filter by offset range
                         if entry.offset >= fetch_offset {
-                            let storage_record = chronik_storage::Record {
-                                offset: entry.offset,
-                                timestamp: entry.timestamp,
-                                key: entry.key.clone(),
-                                value: entry.value.clone().unwrap_or_default(),
-                                headers: entry.headers.iter()
-                                    .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
-                                    .collect(),
-                            };
-                            records.push(storage_record);
+                            records.push(entry.clone());
                         }
                     }
                 }
@@ -1831,7 +1825,7 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-    ) -> Result<Vec<chronik_storage::Record>> {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
         use chronik_storage::canonical_record::CanonicalRecord;
 
         // Same lookup as the raw path: what this node's store holds, in offset order.
@@ -1901,17 +1895,7 @@ impl FetchHandler {
                             break 'segments;
                         }
 
-                        let storage_record = chronik_storage::Record {
-                            offset: entry.offset,
-                            timestamp: entry.timestamp,
-                            key: entry.key.clone(),
-                            value: entry.value.clone().unwrap_or_default(),
-                            headers: entry.headers.iter()
-                                .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
-                                .collect(),
-                        };
-
-                        all_records.push(storage_record);
+                        all_records.push(entry.clone());
                         bytes_fetched += record_size;
                     }
                 }
@@ -2185,8 +2169,8 @@ impl FetchHandler {
         fetch_offset: i64,
         high_watermark: i64,
         max_bytes: i32,
-    ) -> Result<Vec<chronik_storage::Record>> {
-        let segment_index = match &self.segment_index {
+    ) -> Result<Vec<CanonicalRecordEntry>> {
+        let segment_index = match self.segment_index.get() {
             Some(idx) => idx,
             None => return Ok(vec![]),
         };
@@ -2279,18 +2263,7 @@ impl FetchHandler {
         all_entries.sort_by_key(|e| e.offset);
         all_entries.dedup_by_key(|e| e.offset);
 
-        // Convert entries to chronik_storage::Record
-        let records: Vec<chronik_storage::Record> = all_entries.into_iter()
-            .map(|entry| chronik_storage::Record {
-                offset: entry.offset,
-                timestamp: entry.timestamp,
-                key: entry.key,
-                value: entry.value.unwrap_or_default(),
-                headers: entry.headers.iter()
-                    .filter_map(|h| h.value.as_ref().map(|v| (h.key.clone(), v.clone())))
-                    .collect(),
-            })
-            .collect();
+        let records = all_entries;
 
         debug!(
             "Returning {} records from Tantivy segments for {}-{} range {}-{}",
@@ -2298,114 +2271,6 @@ impl FetchHandler {
         );
 
         Ok(records)
-    }
-
-    /// Fetch data from Tantivy segments (warm storage) - returns raw bytes
-    async fn fetch_from_tantivy(
-        &self,
-        segment_index: &Arc<SegmentIndex>,
-        topic: &str,
-        partition: i32,
-        fetch_offset: i64,
-        high_watermark: i64,
-        _max_bytes: i32,
-    ) -> Result<Option<Vec<u8>>> {
-        use chronik_storage::canonical_record::{CanonicalRecord, CompressionType, TimestampType};
-
-        // Query segment index for matching Tantivy segments
-        let tantivy_segments = segment_index.find_segments_by_offset_range(
-            topic,
-            partition,
-            fetch_offset,
-            high_watermark,
-        ).await?;
-
-        if tantivy_segments.is_empty() {
-            tracing::debug!("No Tantivy segments found for {}-{} range {}-{}",
-                topic, partition, fetch_offset, high_watermark);
-            return Ok(None);
-        }
-
-        tracing::debug!(
-            "Found {} Tantivy segments for {}-{} range {}-{}, downloading and reading",
-            tantivy_segments.len(), topic, partition, fetch_offset, high_watermark
-        );
-
-        // Collect all entries from all matching segments
-        let mut all_entries = Vec::new();
-
-        for segment_metadata in tantivy_segments {
-            // Download segment from object store
-            let segment_data = match self.object_store.get(&segment_metadata.object_store_path).await {
-                Ok(data) => data,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to download Tantivy segment {}: {}",
-                        segment_metadata.segment_id, e
-                    );
-                    continue; // Skip this segment, try others
-                }
-            };
-
-            // Deserialize Tantivy segment
-            let reader = match TantivySegmentReader::from_archive_bytes(segment_data.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to deserialize Tantivy segment {}: {}",
-                        segment_metadata.segment_id, e
-                    );
-                    continue;
-                }
-            };
-
-            // Query for records in the offset range
-            let entries = match reader.query_by_offset_range(fetch_offset, high_watermark) {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to query Tantivy segment {}: {}",
-                        segment_metadata.segment_id, e
-                    );
-                    continue;
-                }
-            };
-
-            tracing::debug!(
-                "Read {} entries from Tantivy segment {}",
-                entries.len(), segment_metadata.segment_id
-            );
-
-            all_entries.extend(entries);
-        }
-
-        if all_entries.is_empty() {
-            tracing::debug!("No entries found in Tantivy segments for {}-{} range {}-{}",
-                topic, partition, fetch_offset, high_watermark);
-            return Ok(None);
-        }
-
-        // Sort entries by offset (should already be sorted, but ensure correctness)
-        all_entries.sort_by_key(|e| e.offset);
-        all_entries.dedup_by_key(|e| e.offset);
-
-        // Reconstruct CanonicalRecord from entries
-        // Note: We use default compression (None) since we're serving the data uncompressed
-        let canonical_record = CanonicalRecord::from_entries(
-            all_entries,
-            CompressionType::None,
-            TimestampType::CreateTime,
-        )?;
-
-        // Convert to Kafka wire format
-        let kafka_batch = canonical_record.to_kafka_batch()?;
-
-        tracing::debug!(
-            "Returning {} bytes from Tantivy segments for {}-{} range {}-{}",
-            kafka_batch.len(), topic, partition, fetch_offset, high_watermark
-        );
-
-        Ok(Some(kafka_batch.to_vec()))
     }
 
     /// Get segments that contain data in the given offset range
@@ -2664,233 +2529,34 @@ impl FetchHandler {
         Ok(())
     }
 
-    /// Decode records from raw Kafka RecordBatch bytes
-    /// CRITICAL v1.3.32: Decode original bytes instead of re-encoding
+    /// The records of one buffered batch with offsets in
+    /// `[min_offset, max_offset)`, each as it was produced: a null value or
+    /// header value stays null. Decoded as the produce path decodes, so a
+    /// compressed batch is decompressed. The decoder this replaces (up to
+    /// v2.23.11) made a null value empty, dropped null header values and
+    /// duplicate header names, read compressed records as if they were not, and
+    /// panicked on a null header value (`usize::MAX` bytes).
     fn decode_records_from_raw_batch(
-        &self,
         raw_bytes: &[u8],
         min_offset: i64,
         max_offset: i64,
-    ) -> Result<Vec<chronik_storage::Record>> {
-        use bytes::Buf;
-
-        let mut cursor = raw_bytes;
-        let mut records = Vec::new();
-
-        // Skip RecordBatch header to get to records
-        // RecordBatch format v2:
-        // - base_offset (8 bytes)
-        // - batch_length (4 bytes)
-        // - partition_leader_epoch (4 bytes)
-        // - magic (1 byte)
-        // - crc (4 bytes)
-        // - attributes (2 bytes)
-        // - last_offset_delta (4 bytes)
-        // - base_timestamp (8 bytes)
-        // - max_timestamp (8 bytes)
-        // - producer_id (8 bytes)
-        // - producer_epoch (2 bytes)
-        // - base_sequence (4 bytes)
-        // - record_count (4 bytes)
-        // Total header: 61 bytes
-
-        if raw_bytes.len() < 61 {
-            return Err(Error::Protocol("RecordBatch too small".into()));
-        }
-
-        let base_offset = cursor.get_i64();
-        cursor.advance(4); // batch_length
-        cursor.advance(4); // partition_leader_epoch
-        cursor.advance(1); // magic
-        cursor.advance(4); // crc
-        cursor.advance(2); // attributes
-        cursor.advance(4); // last_offset_delta
-        let base_timestamp = cursor.get_i64();
-        cursor.advance(8); // max_timestamp
-        cursor.advance(8); // producer_id
-        cursor.advance(2); // producer_epoch
-        cursor.advance(4); // base_sequence
-        let record_count = cursor.get_i32();
-
-        // Parse individual records
-        for _ in 0..record_count {
-            if cursor.remaining() == 0 {
-                break;
-            }
-
-            // Read record length (varint)
-            let length = self.read_varint(&mut cursor)?;
-            if cursor.remaining() < length as usize {
-                break;
-            }
-
-            // Read attributes (1 byte)
-            cursor.advance(1);
-
-            // Read timestamp delta (varint)
-            let timestamp_delta = self.read_varlong(&mut cursor)?;
-
-            // Read offset delta (varint)
-            let offset_delta = self.read_varint(&mut cursor)?;
-            let record_offset = base_offset + offset_delta as i64;
-
-            // Check if record is in requested range
-            if record_offset < min_offset || record_offset >= max_offset {
-                // Skip this record
-                let key_len = self.read_varint(&mut cursor)?;
-                if key_len >= 0 {
-                    cursor.advance(key_len as usize);
-                }
-                let value_len = self.read_varint(&mut cursor)?;
-                if value_len >= 0 {
-                    cursor.advance(value_len as usize);
-                }
-                let header_count = self.read_varint(&mut cursor)?;
-                for _ in 0..header_count {
-                    let key_len = self.read_varint(&mut cursor)?;
-                    cursor.advance(key_len as usize);
-                    let val_len = self.read_varint(&mut cursor)?;
-                    cursor.advance(val_len as usize);
-                }
-                continue;
-            }
-
-            // Read key (varint length + bytes)
-            let key_len = self.read_varint(&mut cursor)?;
-            let key = if key_len >= 0 {
-                let mut key_bytes = vec![0u8; key_len as usize];
-                cursor.copy_to_slice(&mut key_bytes);
-                Some(key_bytes)
-            } else {
-                None
-            };
-
-            // Read value (varint length + bytes)
-            let value_len = self.read_varint(&mut cursor)?;
-            let value = if value_len >= 0 {
-                let mut value_bytes = vec![0u8; value_len as usize];
-                cursor.copy_to_slice(&mut value_bytes);
-                value_bytes
-            } else {
-                vec![]
-            };
-
-            // Read headers (varint count, then key-value pairs)
-            let header_count = self.read_varint(&mut cursor)?;
-            let mut headers = std::collections::HashMap::new();
-            for _ in 0..header_count {
-                let key_len = self.read_varint(&mut cursor)?;
-                let mut key_bytes = vec![0u8; key_len as usize];
-                cursor.copy_to_slice(&mut key_bytes);
-                let key_str = String::from_utf8_lossy(&key_bytes).to_string();
-
-                let val_len = self.read_varint(&mut cursor)?;
-                let mut val_bytes = vec![0u8; val_len as usize];
-                cursor.copy_to_slice(&mut val_bytes);
-
-                headers.insert(key_str, val_bytes);
-            }
-
-            records.push(chronik_storage::Record {
-                offset: record_offset,
-                timestamp: base_timestamp + timestamp_delta,
-                key,
-                value,
-                headers,
-            });
-        }
-
-        Ok(records)
+    ) -> Result<Vec<CanonicalRecordEntry>> {
+        let batch = CanonicalRecord::from_kafka_batch(raw_bytes)?;
+        Ok(batch
+            .records
+            .into_iter()
+            .filter(|r| r.offset >= min_offset && r.offset < max_offset)
+            .collect())
     }
 
-    /// Read varint from byte slice (zigzag encoded)
-    fn read_varint(&self, cursor: &mut &[u8]) -> Result<i32> {
-        use bytes::Buf;
-        let mut result: i32 = 0;
-        let mut shift = 0;
-        loop {
-            if cursor.remaining() == 0 {
-                return Err(Error::Protocol("Unexpected end of varint".into()));
-            }
-            let byte = cursor.get_u8();
-            result |= ((byte & 0x7F) as i32) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
-        // Zigzag decode
-        Ok((result >> 1) ^ -(result & 1))
-    }
-
-    /// Read varlong from byte slice (zigzag encoded)
-    fn read_varlong(&self, cursor: &mut &[u8]) -> Result<i64> {
-        use bytes::Buf;
-        let mut result: i64 = 0;
-        let mut shift = 0;
-        loop {
-            if cursor.remaining() == 0 {
-                return Err(Error::Protocol("Unexpected end of varlong".into()));
-            }
-            let byte = cursor.get_u8();
-            result |= ((byte & 0x7F) as i64) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
-        // Zigzag decode
-        Ok((result >> 1) ^ -(result & 1))
-    }
-
-    /// Encode records in Kafka RecordBatch format
-    fn encode_kafka_records(
-        &self,
-        records: &[chronik_storage::Record],
-        _leader_epoch: i32,
-    ) -> Result<Vec<u8>> {
-        use bytes::Bytes;
-        
-        // For empty record sets, return an empty vector
-        // The protocol handler will write this as a 0-length bytes field
+    /// `records` as one uncompressed v2 batch (nothing for none), each record
+    /// as stored: null keys, values and header values are written as null.
+    fn encode_kafka_records(records: &[CanonicalRecordEntry]) -> Result<Vec<u8>> {
         if records.is_empty() {
             return Ok(vec![]);
         }
-        
-        // Group records into batches (simple approach: one batch for all)
-        let base_offset = records[0].offset;
-        let base_timestamp = records[0].timestamp;
-        
-        let mut batch = KafkaRecordBatch::new(
-            base_offset,
-            base_timestamp,
-            -1, // No producer ID for fetched records
-            -1, // No producer epoch
-            -1, // No base sequence
-            CompressionType::None, // No compression for now
-            false, // Not transactional
-        );
-        
-        // Add all records to the batch
-        for record in records {
-            let headers: Vec<KafkaRecordHeader> = record.headers.iter()
-                .map(|(k, v)| KafkaRecordHeader {
-                    key: k.clone(),
-                    value: Some(Bytes::from(v.clone())),
-                })
-                .collect();
-            
-            batch.add_record(
-                record.key.as_ref().map(|k| Bytes::from(k.clone())),
-                Some(Bytes::from(record.value.clone())),
-                headers,
-                record.timestamp,
-            );
-        }
-        
-        // Encode the batch
-        let encoded = batch.encode()?;
-        Ok(encoded.to_vec())
+        let batch = CanonicalRecord::from_entries(records.to_vec(), CompressionType::None, TimestampType::CreateTime)?;
+        Ok(batch.to_kafka_batch()?.to_vec())
     }
 }
 
@@ -2926,7 +2592,7 @@ fn first_batch_base(bytes: &[u8]) -> Option<i64> {
 /// timeout cannot interrupt. Measured live on signal-stream v2.16.8: one tokio
 /// worker at 100% in this loop for as long as followers kept fetching, every
 /// follower fetch of the partition timing out, consumers reading nothing.
-fn merge_by_offset(records: &mut Vec<chronik_storage::Record>, incoming: Vec<chronik_storage::Record>) {
+fn merge_by_offset(records: &mut Vec<CanonicalRecordEntry>, incoming: Vec<CanonicalRecordEntry>) {
     let mut held: std::collections::HashSet<i64> = records.iter().map(|r| r.offset).collect();
     records.extend(incoming.into_iter().filter(|r| held.insert(r.offset)));
     records.sort_by_key(|r| r.offset);
@@ -2937,14 +2603,14 @@ fn merge_by_offset(records: &mut Vec<chronik_storage::Record>, incoming: Vec<chr
 ///
 /// The archive tiers read to the high watermark; without this the whole
 /// remainder of the partition was encoded into one response.
-fn cap_to_byte_budget(records: &mut Vec<chronik_storage::Record>, max_bytes: i32) {
+fn cap_to_byte_budget(records: &mut Vec<CanonicalRecordEntry>, max_bytes: i32) {
     let budget = fetch_byte_budget(max_bytes);
     let mut used = 0usize;
     let mut keep = records.len();
     for (i, r) in records.iter().enumerate() {
-        let size = r.value.len()
+        let size = r.value.as_ref().map_or(0, |v| v.len())
             + r.key.as_ref().map_or(0, |k| k.len())
-            + r.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            + r.headers.iter().map(|h| h.key.len() + h.value.as_ref().map_or(0, |v| v.len())).sum::<usize>()
             + RECORD_OVERHEAD_BYTES;
         if i > 0 && used + size > budget {
             keep = i;
@@ -3233,9 +2899,83 @@ mod fetch_wait_budget_tests {
     }
 }
 #[cfg(test)]
+mod null_record_tests {
+    use super::FetchHandler;
+    use chronik_storage::canonical_record::{
+        CanonicalRecord, CanonicalRecordEntry, CompressionType, RecordHeader, TimestampType,
+    };
+
+    fn entry(offset: i64, value: Option<&[u8]>, headers: Vec<RecordHeader>) -> CanonicalRecordEntry {
+        CanonicalRecordEntry {
+            offset,
+            timestamp: 1_700_000_000_000 + offset,
+            key: Some(format!("k{offset}").into_bytes()),
+            value: value.map(|v| v.to_vec()),
+            headers,
+            attributes: 0,
+        }
+    }
+
+    fn header(key: &str, value: Option<&[u8]>) -> RecordHeader {
+        RecordHeader { key: key.into(), value: value.map(|v| v.to_vec()) }
+    }
+
+    /// What a client sends: a tombstone, an empty value, a value, a null
+    /// header value and a header name twice.
+    fn produced() -> Vec<CanonicalRecordEntry> {
+        vec![
+            entry(10, None, vec![]),
+            entry(11, Some(b""), vec![header("h", None)]),
+            entry(12, Some(b"v"), vec![header("h", Some(b"1")), header("h", Some(b"2"))]),
+        ]
+    }
+
+    fn as_read(batches: &[u8]) -> Vec<(i64, Option<Vec<u8>>, Vec<(String, Option<Vec<u8>>)>)> {
+        let batch = CanonicalRecord::from_kafka_batch(batches).unwrap();
+        batch
+            .records
+            .into_iter()
+            .map(|r| (r.offset, r.value, r.headers.into_iter().map(|h| (h.key, h.value)).collect()))
+            .collect()
+    }
+
+    /// The parsed-records path (buffer decode, then re-encode) keeps nulls
+    /// null, compressed batches included.
+    #[test]
+    fn a_null_value_and_header_value_stay_null() {
+        let want = as_read(
+            &CanonicalRecord::from_entries(produced(), CompressionType::None, TimestampType::CreateTime)
+                .unwrap()
+                .to_kafka_batch()
+                .unwrap(),
+        );
+        assert_eq!(want[0].1, None);
+        assert_eq!(want[1].1, Some(vec![]));
+        for compression in [CompressionType::None, CompressionType::Gzip, CompressionType::Zstd] {
+            let wire = CanonicalRecord::from_entries(produced(), compression, TimestampType::CreateTime)
+                .unwrap()
+                .to_kafka_batch()
+                .unwrap();
+            let decoded = FetchHandler::decode_records_from_raw_batch(&wire, 0, 100).unwrap();
+            assert_eq!(decoded.len(), 3, "{compression:?}");
+            let served = FetchHandler::encode_kafka_records(&decoded).unwrap();
+            assert_eq!(as_read(&served), want, "{compression:?}");
+        }
+        // Only the offsets asked for.
+        let wire = CanonicalRecord::from_entries(produced(), CompressionType::None, TimestampType::CreateTime)
+            .unwrap()
+            .to_kafka_batch()
+            .unwrap();
+        let some = FetchHandler::decode_records_from_raw_batch(&wire, 11, 12).unwrap();
+        assert_eq!(some.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![11]);
+        assert!(FetchHandler::encode_kafka_records(&[]).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tier_merge_tests {
     use super::{cap_to_byte_budget, merge_by_offset, RECORD_OVERHEAD_BYTES};
-    use chronik_storage::Record;
+    use chronik_storage::canonical_record::CanonicalRecordEntry as Record;
     use std::time::{Duration, Instant};
 
     fn rec(offset: i64, value_len: usize) -> Record {
@@ -3243,8 +2983,9 @@ mod tier_merge_tests {
             offset,
             timestamp: 0,
             key: None,
-            value: vec![0u8; value_len],
-            headers: Default::default(),
+            value: Some(vec![0u8; value_len]),
+            headers: Vec::new(),
+            attributes: 0,
         }
     }
 

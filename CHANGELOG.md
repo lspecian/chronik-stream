@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Records only a search archive held were never fetched.** Fetch reads the WAL, then the raw segments, then the search archives, but the archives' catalogue was never handed to the fetch handler, so that tier always answered nothing: once the raw tier lacked records (a lost or unreadable segment) a consumer got empty answers in a loop, about 1,600 fetches a second, while the log start said the records were there. The archive tier is now attached when the indexer starts, and what it serves is cut to the fetch's byte budget (it rebuilt everything from the fetch offset to the bound into one batch). Test: `tests/cluster/e2e/fetch_null_value.sh`.
+- **The parsed-records fetch path lost null values.** When no tier answers with stored batches, and for ListOffsets by timestamp, a fetch decodes records and encodes them again; that path turned a record without a value (a tombstone) into one with an empty value, dropped header values that were null and repeated header names, read compressed batches in the fetch buffer (acks=0) as if they were not, and a null header value there made it allocate `usize::MAX` bytes (a panic). It now keeps each record as stored (`CanonicalRecordEntry`) and decodes buffered batches as the produce path does. Test: `tests/cluster/e2e/fetch_null_value.sh`.
+- **DescribeLogDirs (`kafka-log-dirs.sh`, AdminClient `describeLogDirs`) reported made-up figures.** It named the log directory `/data` whatever the data directory was, gave a partition's size as the raw segments the metadata recorded (0 for records still in the WAL; nothing for search archives or Parquet), and only v0 was advertised, so the directory's total and usable bytes never reached a client (they were the size of the directory's inode and half of it). It now answers, read at the request, with what `/_stats/topics` counts for each partition this node holds a copy of (partitions placed only elsewhere are left out, as Kafka does), the data directory's path, and its filesystem's total and usable bytes (statvfs), versions 0-4. Test: `tests/cluster/e2e/log_dirs_real_sizes.sh`.
+
 ## [2.23.11] - 2026-12-25
 
 ### Added
