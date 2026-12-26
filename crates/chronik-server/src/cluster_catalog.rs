@@ -67,6 +67,8 @@ struct CatalogStateMachine {
     /// Entries up to here were applied by this node before it restarted and
     /// are applied again to rebuild the state (see `StateMachine::replaying`).
     replayed_through: u64,
+    /// Holds a deleted topic's name until this node purged it.
+    purges: Arc<crate::topic_purges::TopicPurges>,
 }
 
 impl StateMachine for CatalogStateMachine {
@@ -93,6 +95,10 @@ impl StateMachine for CatalogStateMachine {
             // left to the deleted-topic sweep.
             if index <= self.replayed_through && matches!(c, CatalogChange::TopicDeleted(_)) {
                 continue;
+            }
+            if let CatalogChange::TopicDeleted(name) = &c {
+                // Before a later entry can create it again (see `topic_purges`).
+                self.purges.deletion_applied(name);
             }
             let _ = self.changes.send(c);
         }
@@ -185,6 +191,7 @@ pub struct ClusterCatalog {
     leader_flag: Arc<AtomicBool>,
     faults: NetFaults,
     forwarder: Forwarder,
+    purges: Arc<crate::topic_purges::TopicPurges>,
 }
 
 impl ClusterCatalog {
@@ -196,12 +203,14 @@ impl ClusterCatalog {
         let conf_state = Arc::new(RwLock::new(ConfState::default()));
         let (changes, _) = broadcast::channel(4096);
         let directory = PeerDirectory::new(config.peers.clone());
+        let purges = crate::topic_purges::TopicPurges::new();
         let sm = CatalogStateMachine {
             state: state.clone(),
             changes: changes.clone(),
             conf_state: conf_state.clone(),
             directory: directory.clone(),
             replayed_through: 0,
+            purges: purges.clone(),
         };
         let runtime_for_watch = runtime.clone();
         let faults = NetFaults::from_env(&runtime, config.node_id);
@@ -247,6 +256,7 @@ impl ClusterCatalog {
             leader_flag,
             faults,
             forwarder: Forwarder::new(),
+            purges,
         })
     }
 
@@ -268,6 +278,11 @@ impl ClusterCatalog {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CatalogChange> {
         self.changes.subscribe()
+    }
+
+    /// Deleted topics this node has not finished purging (see `topic_purges`).
+    pub fn topic_purges(&self) -> Arc<crate::topic_purges::TopicPurges> {
+        self.purges.clone()
     }
 
     pub fn status(&self) -> RaftStatus {

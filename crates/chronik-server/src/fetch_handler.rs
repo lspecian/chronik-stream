@@ -640,8 +640,15 @@ impl FetchHandler {
             }
         };
 
+        // A topic deleted and created again under this name: until this node
+        // purged the old one, what it holds under the name is the old topic's.
+        let purged = match &self.produce_handler {
+            Some(ph) => ph.wait_until_purged(topic).await,
+            None => true,
+        };
+
         // Check partition in range
-        if partition < 0 || partition >= topic_metadata.config.partition_count as i32 {
+        if !purged || partition < 0 || partition >= topic_metadata.config.partition_count as i32 {
             return Ok(Some(FetchResponsePartition {
                 partition,
                 error_code: 3, // UNKNOWN_TOPIC_OR_PARTITION

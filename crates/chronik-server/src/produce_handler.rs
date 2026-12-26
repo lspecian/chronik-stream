@@ -616,6 +616,10 @@ pub struct ProduceHandler {
     /// stored there first (`offset_reserve`), so a restore never hands one
     /// out twice. Attached once disaster-recovery uploads start.
     offset_reserve: Arc<std::sync::OnceLock<Arc<crate::offset_reserve::OffsetReserve>>>,
+    /// Deleted topics this node is still purging: a partition of a topic
+    /// created again under the name is not written or read before (see
+    /// `topic_purges`). Attached with the deletion cleanup.
+    topic_purges: Arc<std::sync::OnceLock<Arc<crate::topic_purges::TopicPurges>>>,
     producer_info: Arc<RwLock<HashMap<i64, ProducerInfo>>>,
     /// See [`InFlightSequences`].
     in_flight_sequences: InFlightSequences,
@@ -1052,6 +1056,9 @@ impl ProduceHandler {
     ) -> std::result::Result<i64, i16> {
         use chronik_protocol::delete_records_types::error_codes as ec;
 
+        if !self.wait_until_purged(topic).await {
+            return Err(ec::UNKNOWN_TOPIC_OR_PARTITION);
+        }
         // Ensure partition state exists (loads persisted offsets from metadata).
         let state = self
             .get_or_create_partition_state(topic, partition)
@@ -1402,6 +1409,7 @@ impl ProduceHandler {
             held_start_cache: Arc::new(DashMap::new()),
             archive_index: Arc::new(std::sync::OnceLock::new()),
             offset_reserve: Arc::new(std::sync::OnceLock::new()),
+            topic_purges: Arc::new(std::sync::OnceLock::new()),
             producer_info: Arc::new(RwLock::new(HashMap::new())),
             in_flight_sequences: Arc::new(DashMap::new()),
             committing_sequences: Arc::new(DashMap::new()),
@@ -2271,6 +2279,19 @@ impl ProduceHandler {
         // `produce_order`). The turn passes once the append lock is held.
         if let Some(turn) = &turn {
             turn.wait().await;
+        }
+
+        // A topic deleted and created again under this name: the old one's
+        // purge removes the partition's WAL, offsets and archive by name, so
+        // nothing of the new one may be written before it is done.
+        if !self.wait_until_purged(topic).await {
+            return Ok(ProduceResponsePartition {
+                index: partition,
+                error_code: chronik_protocol::produce_types::error_codes::UNKNOWN_TOPIC_OR_PARTITION,
+                base_offset: -1,
+                log_append_time: -1,
+                log_start_offset: 0,
+            });
         }
 
         // Before any await: later batches of this producer wait while this
@@ -3190,6 +3211,32 @@ impl ProduceHandler {
     /// Attach the offset reserve; see `offset_reserve`.
     pub fn attach_offset_reserve(&self, reserve: Arc<crate::offset_reserve::OffsetReserve>) {
         let _ = self.offset_reserve.set(reserve);
+    }
+
+    /// Attach the deleted topics this node is purging; see `topic_purges`.
+    pub fn attach_topic_purges(&self, purges: Arc<crate::topic_purges::TopicPurges>) {
+        let _ = self.topic_purges.set(purges);
+    }
+
+    /// Wait while this node still purges a deleted topic of this name, at
+    /// most [`crate::topic_purges::MAX_WAIT`]. Returns whether the name is
+    /// free: `false` means the caller must not touch the partition yet (it
+    /// answers a retriable error).
+    /// Whether this node is still purging a deleted topic of this name.
+    pub fn is_purging(&self, topic: &str) -> bool {
+        self.topic_purges.get().is_some_and(|p| p.is_held(topic))
+    }
+
+    /// See `topic_purges`; `None` before the deletion cleanup is wired.
+    pub fn topic_purges(&self) -> Option<&Arc<crate::topic_purges::TopicPurges>> {
+        self.topic_purges.get()
+    }
+
+    pub async fn wait_until_purged(&self, topic: &str) -> bool {
+        match self.topic_purges.get() {
+            Some(purges) => purges.wait_free(topic, crate::topic_purges::MAX_WAIT).await,
+            None => true,
+        }
     }
 
     /// First boot after a restore from the object store
@@ -4165,6 +4212,7 @@ impl Clone for ProduceHandler {
             held_start_cache: Arc::clone(&self.held_start_cache),
             archive_index: Arc::clone(&self.archive_index),
             offset_reserve: Arc::clone(&self.offset_reserve),
+            topic_purges: Arc::clone(&self.topic_purges),
             producer_info: Arc::clone(&self.producer_info),
             in_flight_sequences: Arc::clone(&self.in_flight_sequences),
             committing_sequences: Arc::clone(&self.committing_sequences),
