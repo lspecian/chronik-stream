@@ -13,13 +13,15 @@
 //! - Object store (cold data, hours to days, archived)
 
 use crate::{
-    canonical_record::{CanonicalRecord, CanonicalRecordEntry, TimestampType},
+    canonical_record::{CanonicalRecord, TimestampType},
     tantivy_segment::TantivySegmentWriter,
     object_store::{ObjectStore, ObjectStoreConfig},
     segment_index::{SegmentIndex, SegmentMetadata as SegmentIndexMetadata, ParquetSegmentMetadata},
 };
 use chronik_wal::{WalManager, WalRecord};
 use crate::txn_index::TxnIndex;
+#[cfg(test)]
+use crate::canonical_record::CanonicalRecordEntry;
 use crate::txn_state::CommittedView;
 use chronik_common::{Result, Error};
 use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata as MetadataSegmentMetadata};
@@ -32,7 +34,7 @@ use chronik_columnar::{
     HotDataBuffer,
     VectorIndexManager, VectorIndexConfig, HnswIndexConfig, EmbeddingPipeline,
 };
-use chronik_embeddings::{VectorSearchConfig, create_provider};
+use chronik_embeddings::{VectorSearchConfig, shared_provider, text_to_embed};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
@@ -3506,11 +3508,8 @@ impl WalIndexer {
 
         for cr in &canonical_records {
             for entry in &cr.records {
-                let text = Self::extract_text_from_field(field, entry);
-                if let Some(t) = text {
-                    if !t.is_empty() {
-                        texts.push((entry.offset, t));
-                    }
+                if let Some(t) = text_to_embed(field, entry.key.as_deref(), entry.value.as_deref()) {
+                    texts.push((entry.offset, t));
                 }
             }
         }
@@ -3537,7 +3536,7 @@ impl WalIndexer {
         );
 
         // Create embedding provider from config
-        let provider = match create_provider(&vector_config) {
+        let provider = match shared_provider(&vector_config.embedding) {
             Ok(p) => p,
             Err(e) => {
                 // Not fatal — the rest of the segment still indexes. But say
@@ -3635,75 +3634,6 @@ impl WalIndexer {
                 );
                 Err(Error::Internal(format!("Embedding pipeline failed: {}", e)))
             }
-        }
-    }
-
-    /// Extract text from a record field based on field configuration
-    ///
-    /// Field can be:
-    /// - "value" - Extract from record value (decoded as UTF-8)
-    /// - "key" - Extract from record key (decoded as UTF-8)
-    /// - "$.path.to.field" - JSON path extraction from value
-    fn extract_text_from_field(field: &str, entry: &CanonicalRecordEntry) -> Option<String> {
-        match field {
-            "value" => {
-                // Extract from value, treating as UTF-8 text
-                entry.value.as_ref().and_then(|v| String::from_utf8(v.clone()).ok())
-            }
-            "key" => {
-                // Extract from key, treating as UTF-8 text
-                entry.key.as_ref().and_then(|k| String::from_utf8(k.clone()).ok())
-            }
-            path if path.starts_with("$.") => {
-                // JSON path extraction from value
-                entry.value.as_ref().and_then(|v| {
-                    // Parse value as JSON
-                    let json_str = String::from_utf8(v.clone()).ok()?;
-                    let json: serde_json::Value = serde_json::from_str(&json_str).ok()?;
-
-                    // Navigate JSON path (simple implementation for common paths)
-                    // Full JSONPath support would require a library like jsonpath-rust
-                    Self::extract_json_path(&json, path)
-                })
-            }
-            _ => {
-                // Unknown field type, try as value
-                entry.value.as_ref().and_then(|v| String::from_utf8(v.clone()).ok())
-            }
-        }
-    }
-
-    /// Simple JSON path extraction (supports basic dot notation)
-    ///
-    /// Examples:
-    /// - "$.message" -> json["message"]
-    /// - "$.data.text" -> json["data"]["text"]
-    /// - "$.items[0].content" -> json["items"][0]["content"]
-    fn extract_json_path(json: &serde_json::Value, path: &str) -> Option<String> {
-        // Remove "$." prefix
-        let path = path.strip_prefix("$.")?;
-
-        let mut current = json;
-
-        for part in path.split('.') {
-            // Handle array indexing like "items[0]"
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().ok()?;
-
-                current = current.get(field_name)?.get(index)?;
-            } else {
-                current = current.get(part)?;
-            }
-        }
-
-        // Convert final value to string
-        match current {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            serde_json::Value::Bool(b) => Some(b.to_string()),
-            _ => Some(current.to_string()), // Arrays/objects as JSON string
         }
     }
 
@@ -4818,142 +4748,6 @@ mod tests {
         assert!(b3 > 0, "the new tail should be written");
         assert_eq!(m3, 4, "highest offset is now 4");
         assert_eq!(seg_count(&metadata_store).await, 2, "one more, non-overlapping segment");
-    }
-
-    // v2.2.22: Vector text extraction tests
-
-    #[test]
-    fn test_extract_text_from_value_field() {
-        let entry = CanonicalRecordEntry {
-            offset: 0,
-            timestamp: 0,
-            key: None,
-            value: Some(b"Hello, world!".to_vec()),
-            headers: vec![],
-            attributes: 0,
-        };
-
-        let result = WalIndexer::extract_text_from_field("value", &entry);
-        assert_eq!(result, Some("Hello, world!".to_string()));
-    }
-
-    #[test]
-    fn test_extract_text_from_key_field() {
-        let entry = CanonicalRecordEntry {
-            offset: 0,
-            timestamp: 0,
-            key: Some(b"my-key".to_vec()),
-            value: Some(b"my-value".to_vec()),
-            headers: vec![],
-            attributes: 0,
-        };
-
-        let result = WalIndexer::extract_text_from_field("key", &entry);
-        assert_eq!(result, Some("my-key".to_string()));
-    }
-
-    #[test]
-    fn test_extract_text_from_missing_value() {
-        let entry = CanonicalRecordEntry {
-            offset: 0,
-            timestamp: 0,
-            key: None,
-            value: None,
-            headers: vec![],
-            attributes: 0,
-        };
-
-        let result = WalIndexer::extract_text_from_field("value", &entry);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_json_path_simple() {
-        let json = serde_json::json!({
-            "message": "Hello from JSON!"
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.message");
-        assert_eq!(result, Some("Hello from JSON!".to_string()));
-    }
-
-    #[test]
-    fn test_extract_json_path_nested() {
-        let json = serde_json::json!({
-            "data": {
-                "text": "Nested value"
-            }
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.data.text");
-        assert_eq!(result, Some("Nested value".to_string()));
-    }
-
-    #[test]
-    fn test_extract_json_path_with_array_index() {
-        let json = serde_json::json!({
-            "items": [
-                {"content": "First"},
-                {"content": "Second"}
-            ]
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.items[0].content");
-        assert_eq!(result, Some("First".to_string()));
-
-        let result2 = WalIndexer::extract_json_path(&json, "$.items[1].content");
-        assert_eq!(result2, Some("Second".to_string()));
-    }
-
-    #[test]
-    fn test_extract_json_path_from_record() {
-        let json_value = serde_json::json!({
-            "event": {
-                "message": "User logged in"
-            }
-        });
-
-        let entry = CanonicalRecordEntry {
-            offset: 0,
-            timestamp: 0,
-            key: None,
-            value: Some(json_value.to_string().into_bytes()),
-            headers: vec![],
-            attributes: 0,
-        };
-
-        let result = WalIndexer::extract_text_from_field("$.event.message", &entry);
-        assert_eq!(result, Some("User logged in".to_string()));
-    }
-
-    #[test]
-    fn test_extract_json_path_invalid_path() {
-        let json = serde_json::json!({
-            "message": "Hello"
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.nonexistent");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_json_path_number_value() {
-        let json = serde_json::json!({
-            "count": 42
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.count");
-        assert_eq!(result, Some("42".to_string()));
-    }
-
-    #[test]
-    fn test_extract_json_path_boolean_value() {
-        let json = serde_json::json!({
-            "active": true
-        });
-
-        let result = WalIndexer::extract_json_path(&json, "$.active");
-        assert_eq!(result, Some("true".to_string()));
     }
 
     // v2.2.23: S3 path generation tests

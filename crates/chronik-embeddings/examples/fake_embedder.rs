@@ -7,8 +7,9 @@
 //!
 //! Usage: fake_embedder <port> <dims> [--fail-file <path>]
 //!
-//! Each vector is derived from the text's bytes (a seeded hash per dimension,
-//! normalized), so the same text always embeds the same.
+//! Each vector is derived from the request's model and the text's bytes (a
+//! seeded hash per dimension, normalized), so the same text always embeds the
+//! same under one model, and differently under another.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -61,7 +62,12 @@ fn serve(stream: TcpStream, dims: usize, fail_file: Option<&std::path::Path>) ->
                         .as_array()
                         .map(|a| a.iter().map(|t| t.as_str().unwrap_or("").to_string()).collect())
                         .unwrap_or_default();
-                    let embeddings: Vec<Vec<f32>> = texts.iter().map(|t| embed(t, dims)).collect();
+                    // The model the provider names is part of what is
+                    // embedded: two models give the same text different
+                    // vectors, as real ones do.
+                    let model = req["model"].as_str().unwrap_or("");
+                    let embeddings: Vec<Vec<f32>> =
+                        texts.iter().map(|t| embed(&format!("{model}\0{t}"), dims)).collect();
                     ("200 OK", serde_json::json!({ "embeddings": embeddings }).to_string())
                 }
                 Err(e) => ("400 Bad Request", serde_json::json!({ "error": e.to_string() }).to_string()),

@@ -76,11 +76,15 @@ pub struct HotVectorHit {
 /// Configuration for the hot vector index.
 #[derive(Debug, Clone)]
 pub struct HotVectorConfig {
-    /// Soft cap on vectors per partition. When exceeded, oldest offsets are
-    /// dropped on the next commit cycle.
+    /// Vectors a partition holds that the indexer's vector index does not
+    /// (`CHRONIK_HOT_VECTOR_MAX_VECTORS`): at it the partition asks the
+    /// indexer to archive it now (the pressure hook).
     pub max_vectors_per_partition: usize,
-    /// Expected vector dimensionality. Adds checked at insert time.
-    pub dimensions: usize,
+    /// The memory bound per partition (`CHRONIK_HOT_VECTOR_HARD_MAX_VECTORS`,
+    /// default 10x the above): past it the oldest are dropped, unsearchable
+    /// until the indexer embeds them. Nothing else drops a vector the
+    /// indexer's index does not hold.
+    pub hard_max_vectors_per_partition: usize,
     /// Distance metric used by queries.
     pub metric: HotDistanceMetric,
 }
@@ -89,7 +93,7 @@ impl Default for HotVectorConfig {
     fn default() -> Self {
         Self {
             max_vectors_per_partition: 50_000,
-            dimensions: 1536,
+            hard_max_vectors_per_partition: 500_000,
             metric: HotDistanceMetric::Cosine,
         }
     }
@@ -100,12 +104,22 @@ struct HotVectorPartition {
     topic: String,
     partition: i32,
     config: HotVectorConfig,
+    /// The length of every vector of the partition: that of the first one
+    /// added (a topic's model decides it, so topics differ).
+    dimensions: Option<usize>,
     /// (offset, vector) pairs kept in insertion order.
     vectors: Vec<(i64, Vec<f32>)>,
     /// offset → index into `vectors` for O(1) lookup + dedup.
     offset_to_index: HashMap<i64, usize>,
     min_offset: Option<i64>,
     max_offset: Option<i64>,
+    /// Offsets up to here are in the indexer's vector index (see
+    /// [`HotVectorIndex::evict_up_to`]): a vector for one of them arriving
+    /// late is not kept a second time.
+    covered_up_to: Option<i64>,
+    /// Whether the last trim dropped vectors past the hard cap (warned once
+    /// per spell).
+    dropping: bool,
     /// This partition's size, as reported to `chronik_memory_bytes`.
     memory: chronik_monitoring::heap::Reported,
 }
@@ -114,7 +128,7 @@ impl HotVectorPartition {
     /// Report the bytes the vectors hold: each vector's floats, its slot in
     /// `vectors` and its entry in `offset_to_index`.
     fn report(&mut self) {
-        let per = self.config.dimensions * std::mem::size_of::<f32>()
+        let per = self.dimensions.unwrap_or(0) * std::mem::size_of::<f32>()
             + std::mem::size_of::<(i64, Vec<f32>)>()
             + 2 * std::mem::size_of::<i64>();
         self.memory.set(self.vectors.len() * per);
@@ -124,28 +138,35 @@ impl HotVectorPartition {
         Self {
             topic,
             partition,
+            dimensions: None,
             vectors: Vec::new(),
             offset_to_index: HashMap::new(),
             min_offset: None,
             max_offset: None,
+            covered_up_to: None,
+            dropping: false,
             memory: chronik_monitoring::heap::Reported::new(chronik_monitoring::heap::Part::HotVector),
             config,
         }
     }
 
-    fn add(&mut self, offset: i64, vector: Vec<f32>) -> Result<()> {
-        if vector.len() != self.config.dimensions {
+    /// Whether the vector was added (not a duplicate, nor of an offset the
+    /// indexer's index holds).
+    fn add(&mut self, offset: i64, vector: Vec<f32>) -> Result<bool> {
+        let dims = *self.dimensions.get_or_insert(vector.len());
+        if vector.len() != dims {
             return Err(anyhow!(
                 "hot vector dim mismatch for {}-{}: expected {}, got {}",
                 self.topic,
                 self.partition,
-                self.config.dimensions,
+                dims,
                 vector.len()
             ));
         }
-        // Dedup — if we already have this offset, drop the duplicate.
-        if self.offset_to_index.contains_key(&offset) {
-            return Ok(());
+        // Dedup — if we already have this offset, drop the duplicate; and
+        // one the indexer's index holds already.
+        if self.offset_to_index.contains_key(&offset) || self.covered_up_to.is_some_and(|c| offset <= c) {
+            return Ok(false);
         }
         let idx = self.vectors.len();
         self.vectors.push((offset, vector));
@@ -153,7 +174,7 @@ impl HotVectorPartition {
         self.min_offset = Some(self.min_offset.map_or(offset, |o| o.min(offset)));
         self.max_offset = Some(self.max_offset.map_or(offset, |o| o.max(offset)));
         self.report();
-        Ok(())
+        Ok(true)
     }
 
     fn get_cached(&self, offset: i64) -> Option<&[f32]> {
@@ -165,12 +186,12 @@ impl HotVectorPartition {
     /// Brute-force top-k search. At 50K vectors × 1536 dims this is ~10ms on
     /// a modern CPU — fine for the hot path's latency budget.
     fn search(&self, query: &[f32], k: usize) -> Result<Vec<HotVectorHit>> {
-        if query.len() != self.config.dimensions {
+        if let Some(dims) = self.dimensions.filter(|d| *d != query.len()) {
             return Err(anyhow!(
                 "query dim mismatch for {}-{}: expected {}, got {}",
                 self.topic,
                 self.partition,
-                self.config.dimensions,
+                dims,
                 query.len()
             ));
         }
@@ -199,14 +220,18 @@ impl HotVectorPartition {
         Ok(hits)
     }
 
-    /// Drop all vectors with offset ≤ threshold. Rebuilds the linear vec in
-    /// place — O(n) but bounded by `max_vectors_per_partition`.
+    /// The indexer's vector index holds every offset up to `threshold`:
+    /// drop their vectors, and keep none arriving for them later. Rebuilds
+    /// the linear vec in place — O(n) but bounded by the hard cap.
     fn evict_up_to(&mut self, threshold: i64) -> usize {
+        self.covered_up_to = Some(self.covered_up_to.map_or(threshold, |c| c.max(threshold)));
         self.keep(|offset| offset > threshold)
     }
 
     /// Drop all vectors with offset ≥ `end` (the log was cut back there).
+    /// The offsets from `end` on are other records' now, not covered.
     fn drop_from(&mut self, end: i64) -> usize {
+        self.covered_up_to = self.covered_up_to.map(|c| c.min(end - 1));
         self.keep(|offset| offset < end)
     }
 
@@ -232,25 +257,47 @@ impl HotVectorPartition {
         self.offset_to_index = new_map;
         self.min_offset = new_min;
         self.max_offset = new_max;
+        if self.vectors.is_empty() {
+            self.dimensions = None;
+        }
         self.report();
         before - self.vectors.len()
     }
 
-    fn over_capacity(&self) -> bool {
-        self.vectors.len() > self.config.max_vectors_per_partition
-    }
-
-    /// Keep only the most recent `max_vectors_per_partition` offsets.
+    /// Past the hard cap, keep only the most recent
+    /// `hard_max_vectors_per_partition` vectors. Every vector held is one the
+    /// indexer's index lacks (it evicts what that index holds), so what this
+    /// drops is unsearchable until the indexer embeds it.
     fn trim_to_capacity(&mut self) -> usize {
-        if !self.over_capacity() {
+        let cap = self.config.hard_max_vectors_per_partition;
+        if self.vectors.len() <= cap {
+            self.dropping = false;
             return 0;
         }
-        let Some(max_off) = self.max_offset else {
-            return 0;
-        };
-        let keep = self.config.max_vectors_per_partition as i64;
-        let threshold = max_off.saturating_sub(keep);
-        self.evict_up_to(threshold)
+        let mut offsets: Vec<i64> = self.vectors.iter().map(|(o, _)| *o).collect();
+        let over = offsets.len() - cap;
+        let (_, threshold, _) = offsets.select_nth_unstable(over - 1);
+        let threshold = *threshold;
+        let dropped = self.keep(|offset| offset > threshold);
+        chronik_monitoring::MetricsRecorder::record_hot_vector_dropped_full(dropped as u64);
+        if !self.dropping {
+            warn!(
+                topic = %self.topic,
+                partition = self.partition,
+                dropped,
+                cap,
+                "hot vector index full: vectors the vector index does not hold yet dropped, 
+                 unsearchable until the indexer embeds them (CHRONIK_HOT_VECTOR_HARD_MAX_VECTORS)"
+            );
+        }
+        self.dropping = true;
+        dropped
+    }
+
+    /// Whether the partition holds enough vectors the indexer's index lacks
+    /// that it should be archived now.
+    fn under_pressure(&self) -> bool {
+        self.vectors.len() >= self.config.max_vectors_per_partition
     }
 }
 
@@ -262,7 +309,14 @@ pub struct HotVectorIndex {
     /// across them (see `vector_cuts`). A cut is recorded before it removes;
     /// an add reads it under its partition's lock.
     cuts: std::sync::Mutex<CutLog>,
+    /// Called with a partition holding `max_vectors_per_partition` vectors or
+    /// more: the server asks the indexer to archive it now, so they reach the
+    /// vector index before the hard cap drops any.
+    pressure: std::sync::OnceLock<PressureHook>,
 }
+
+/// See [`HotVectorIndex::set_pressure_hook`].
+pub type PressureHook = Box<dyn Fn(&str, i32) + Send + Sync>;
 
 impl HotVectorIndex {
     pub fn new(config: HotVectorConfig) -> Self {
@@ -270,7 +324,14 @@ impl HotVectorIndex {
             partitions: DashMap::new(),
             config,
             cuts: std::sync::Mutex::new(CutLog::default()),
+            pressure: std::sync::OnceLock::new(),
         }
+    }
+
+    /// What to call when a partition holds `max_vectors_per_partition`
+    /// vectors the indexer's index lacks (set once).
+    pub fn set_pressure_hook(&self, hook: PressureHook) {
+        let _ = self.pressure.set(hook);
     }
 
     pub fn config(&self) -> &HotVectorConfig {
@@ -338,8 +399,15 @@ impl HotVectorIndex {
         if cut_away() {
             return Ok(false);
         }
-        guard.add(offset, vector)?;
-        Ok(true)
+        let added = guard.add(offset, vector)?;
+        let pressed = guard.under_pressure();
+        drop(guard);
+        if pressed {
+            if let Some(hook) = self.pressure.get() {
+                hook(topic, partition);
+            }
+        }
+        Ok(added)
     }
 
     /// The partition's log was cut back to `end` (a follower discarding a
@@ -468,7 +536,8 @@ impl HotVectorIndex {
         Ok(evicted)
     }
 
-    /// Background-timer hook: trim every partition to `max_vectors_per_partition`.
+    /// Background-timer hook: trim every partition to the hard cap
+    /// (`hard_max_vectors_per_partition`).
     /// Unlike the hot text path, the vector store has no hidden tombstones, so
     /// trimming alone is sufficient — no hard reset needed.
     pub async fn trim_all(&self) -> Result<()> {
@@ -529,10 +598,10 @@ impl HotVectorIndex {
 mod tests {
     use super::*;
 
-    fn cfg(dims: usize) -> HotVectorConfig {
+    fn cfg() -> HotVectorConfig {
         HotVectorConfig {
             max_vectors_per_partition: 100,
-            dimensions: dims,
+            hard_max_vectors_per_partition: 1000,
             metric: HotDistanceMetric::Cosine,
         }
     }
@@ -543,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_and_search_single_partition() {
-        let idx = HotVectorIndex::new(cfg(3));
+        let idx = HotVectorIndex::new(cfg());
         idx.add_vector("t", 0, 0, v(&[1.0, 0.0, 0.0])).await.unwrap();
         idx.add_vector("t", 0, 1, v(&[0.0, 1.0, 0.0])).await.unwrap();
         idx.add_vector("t", 0, 2, v(&[0.9, 0.1, 0.0])).await.unwrap();
@@ -560,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn dedup_by_offset() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         idx.add_vector("t", 0, 0, v(&[1.0, 0.0])).await.unwrap();
         idx.add_vector("t", 0, 0, v(&[0.0, 1.0])).await.unwrap();
         assert_eq!(idx.vector_count("t", 0).await, 1);
@@ -568,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_embed_cache_lookup() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         idx.add_vector("t", 0, 42, v(&[0.3, 0.4])).await.unwrap();
         let hit = idx.get_cached_vector("t", 0, 42).await;
         assert_eq!(hit, Some(vec![0.3, 0.4]));
@@ -577,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn evict_drops_old_offsets() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         for i in 0..10 {
             idx.add_vector("t", 0, i, v(&[i as f32, 0.0]))
                 .await
@@ -595,7 +664,7 @@ mod tests {
     async fn trim_all_caps_vector_count() {
         let idx = HotVectorIndex::new(HotVectorConfig {
             max_vectors_per_partition: 5,
-            dimensions: 2,
+            hard_max_vectors_per_partition: 5,
             metric: HotDistanceMetric::Cosine,
         });
         for i in 0..50 {
@@ -605,13 +674,61 @@ mod tests {
         }
         assert_eq!(idx.vector_count("t", 0).await, 50);
         idx.trim_all().await.unwrap();
-        let remaining = idx.vector_count("t", 0).await;
-        assert!(remaining <= 5, "expected ≤ 5, got {}", remaining);
+        assert_eq!(idx.vector_count("t", 0).await, 5);
+        assert!(idx.get_cached_vector("t", 0, 44).await.is_none());
+        assert!(idx.get_cached_vector("t", 0, 45).await.is_some(), "the newest five stay");
+    }
+
+    /// Records without text leave gaps in the offsets: the hard cap keeps a
+    /// number of vectors, not a range of offsets.
+    #[tokio::test]
+    async fn the_hard_cap_keeps_the_newest_vectors_across_gaps() {
+        let idx = HotVectorIndex::new(HotVectorConfig { hard_max_vectors_per_partition: 3, ..cfg() });
+        for o in [0, 10, 20, 30, 40] {
+            idx.add_vector("t", 0, o, v(&[1.0, 0.0])).await.unwrap();
+        }
+        idx.trim_all().await.unwrap();
+        assert_eq!(idx.vector_count("t", 0).await, 3);
+        assert!(idx.get_cached_vector("t", 0, 20).await.is_some());
+        assert!(idx.get_cached_vector("t", 0, 10).await.is_none());
+    }
+
+    /// Below the hard cap nothing is trimmed, however many the soft cap is
+    /// exceeded by: those vectors are not in the vector index yet. The
+    /// partition asks to be archived instead.
+    #[tokio::test]
+    async fn past_the_soft_cap_vectors_stay_and_the_partition_asks_to_be_archived() {
+        let idx = HotVectorIndex::new(HotVectorConfig { max_vectors_per_partition: 3, ..cfg() });
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        idx.set_pressure_hook(Box::new(move |topic, partition| {
+            assert_eq!((topic, partition), ("t", 0));
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        for o in 0..10 {
+            idx.add_vector_since("t", 0, o, v(&[1.0, 0.0]), 0).await.unwrap();
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8, "from the third vector on");
+        idx.trim_all().await.unwrap();
+        assert_eq!(idx.vector_count("t", 0).await, 10);
+    }
+
+    /// Once the vector index holds offsets, a vector arriving late for one of
+    /// them is not kept again; after a cut below them it is again.
+    #[tokio::test]
+    async fn offsets_the_vector_index_holds_are_not_added_again() {
+        let idx = HotVectorIndex::new(cfg());
+        idx.add_vector("t", 0, 0, v(&[1.0, 0.0])).await.unwrap();
+        idx.evict_up_to("t", 0, 5).await.unwrap();
+        assert!(!idx.add_vector_since("t", 0, 3, v(&[1.0, 0.0]), idx.cut_mark("t")).await.unwrap());
+        assert!(idx.add_vector_since("t", 0, 6, v(&[1.0, 0.0]), idx.cut_mark("t")).await.unwrap());
+        idx.truncate("t", 0, 2).await;
+        assert!(idx.add_vector_since("t", 0, 3, v(&[1.0, 0.0]), idx.cut_mark("t")).await.unwrap(), "offset 3 is another record now");
     }
 
     #[tokio::test]
     async fn search_topic_merges_partitions() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         idx.add_vector("t", 0, 0, v(&[1.0, 0.0])).await.unwrap();
         idx.add_vector("t", 1, 0, v(&[0.99, 0.0])).await.unwrap();
         idx.add_vector("t", 2, 0, v(&[0.0, 1.0])).await.unwrap();
@@ -626,14 +743,15 @@ mod tests {
 
     #[tokio::test]
     async fn dim_mismatch_is_rejected() {
-        let idx = HotVectorIndex::new(cfg(3));
+        let idx = HotVectorIndex::new(cfg());
+        idx.add_vector("t", 0, 1, v(&[1.0, 0.0, 0.0])).await.unwrap();
         let err = idx.add_vector("t", 0, 0, v(&[1.0, 0.0])).await;
         assert!(err.is_err());
     }
 
     #[tokio::test]
     async fn missing_partition_returns_empty() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         let hits = idx
             .search_partition("nope", 0, &v(&[1.0, 0.0]), 5)
             .await
@@ -647,9 +765,12 @@ mod tests {
     /// being embedded for a discarded record is refused when it arrives.
     #[tokio::test]
     async fn a_cut_drops_the_vectors_from_its_offset_on_and_refuses_late_ones() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         for o in 0..10 {
-            idx.add_vector("t", 0, o, v(&[1.0, o as f32])).await.unwrap();
+            // Offset 3 of partition 0 is still being embedded.
+            if o != 3 {
+                idx.add_vector("t", 0, o, v(&[1.0, o as f32])).await.unwrap();
+            }
             idx.add_vector("t", 1, o, v(&[1.0, o as f32])).await.unwrap();
         }
         let before = idx.cut_mark("t");
@@ -657,7 +778,7 @@ mod tests {
         assert_eq!(idx.truncate("t", 0, 6).await, 4);
         assert_eq!(idx.truncate("t", 0, 6).await, 0, "idempotent");
         assert_eq!(idx.truncate("nope", 0, 6).await, 0);
-        assert_eq!(idx.vector_count("t", 0).await, 6);
+        assert_eq!(idx.vector_count("t", 0).await, 5);
         assert_eq!(idx.vector_count("t", 1).await, 10, "other partitions untouched");
         assert!(idx.get_cached_vector("t", 0, 5).await.is_some());
         assert!(idx.get_cached_vector("t", 0, 6).await.is_none());
@@ -666,7 +787,7 @@ mod tests {
 
         // Handed over before the cut, embedded after it.
         assert!(!idx.add_vector_since("t", 0, 7, v(&[0.0, 1.0]), before).await.unwrap());
-        assert!(idx.add_vector_since("t", 0, 5, v(&[0.0, 1.0]), before).await.unwrap(), "below the cut");
+        assert!(idx.add_vector_since("t", 0, 3, v(&[0.0, 1.0]), before).await.unwrap(), "below the cut");
         assert!(idx.add_vector_since("t", 1, 12, v(&[0.0, 1.0]), before).await.unwrap(), "another partition");
         assert!(idx.get_cached_vector("t", 0, 7).await.is_none());
         // Handed over after it: the leader's record at that offset.
@@ -678,7 +799,7 @@ mod tests {
     /// again under the name, and taken over by the indexer for its records.
     #[tokio::test]
     async fn a_deleted_topic_is_forgotten_and_nothing_embedded_for_it_comes_back() {
-        let idx = HotVectorIndex::new(cfg(2));
+        let idx = HotVectorIndex::new(cfg());
         for p in 0..3 {
             idx.add_vector("t", p, 0, v(&[1.0, 0.0])).await.unwrap();
         }

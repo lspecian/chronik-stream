@@ -252,6 +252,8 @@ Cold-only baseline (same script with `--disable-hot-text`): first probe timed ou
 
 ### HP-2.6: Eviction / cold handoff (with vector reuse)
 
+> **Changed after v2.23.11.** The search-archive eviction below dropped hot vectors before the indexer's embedding step had reused them (and the trim timer dropped vectors no index held yet past the cap), so records fell out of vector search. Hot vectors are now evicted only once the indexer's vector index holds them (`process_vector_embeddings_with_model` in `wal_indexer.rs`); `hot_vector_adapter.rs` is gone. See the CHANGELOG.
+
 - [x] `HotVectorColdFlushAdapter` (in [crates/chronik-server/src/hot_vector_adapter.rs](../crates/chronik-server/src/hot_vector_adapter.rs)) implements the shared `ColdFlushListener` trait and calls `index.evict_up_to(topic, partition, max_offset)` on a detached task
 - [x] **`WalIndexer::cold_flush_listener` upgraded from `Option` to `Vec`** so both the hot text (HP-1.4) and hot vector adapters can register. The previous single-slot design would have overwritten HP-1.4.
 - [x] main.rs wires the adapter into `wal_indexer.set_cold_flush_listener` alongside the hot-text adapter (both branches: single-node + cluster)

@@ -246,6 +246,29 @@ async fn needs_fan_out(state: &UnifiedApiState, headers: &HeaderMap, topic: &str
     false
 }
 
+/// The provider that embeds `topic`'s records, from its resolved vector
+/// config (topic settings over the server's `CHRONIK_EMBEDDING_*`), so a query
+/// is embedded with the model its vectors were made with: the indexer and the
+/// hot index take theirs the same way (`chronik_embeddings::shared_provider`).
+/// Up to v2.23.11 queries used the server's provider, so a topic naming
+/// another model was not found once the indexer had embedded it. The server's
+/// provider when the topic is not known here or its config names none that
+/// can be built.
+pub(crate) async fn topic_embedder(
+    state: &UnifiedApiState,
+    topic: &str,
+) -> Option<std::sync::Arc<dyn chronik_embeddings::EmbeddingProvider>> {
+    if let Ok(Some(meta)) = state.metadata_store.get_topic(topic).await {
+        match chronik_embeddings::VectorSearchConfig::from_topic_config(&meta.config.config)
+            .and_then(|c| chronik_embeddings::shared_provider(&c.embedding))
+        {
+            Ok(provider) => return Some(provider),
+            Err(e) => debug!(topic = %topic, "no embedding provider from the topic's config: {}", e),
+        }
+    }
+    state.embedding_provider.clone()
+}
+
 /// Search by text query endpoint
 pub async fn search(
     State(state): State<UnifiedApiState>,
@@ -276,7 +299,7 @@ pub async fn search(
         }
     };
 
-    let provider = match &state.embedding_provider {
+    let provider = match topic_embedder(&state, &topic).await {
         Some(p) => p,
         None => {
             let error_response = VectorErrorResponse {
@@ -299,18 +322,22 @@ pub async fn search(
 
     let service = VectorSearchService::new(
         std::sync::Arc::clone(index_manager),
-        std::sync::Arc::clone(provider),
+        provider,
     ).with_cache(state.embedding_cache.clone());
 
-    // VO-5: Use model-specific search when model param provided
+    // VO-5: Use model-specific search when model param provided. Otherwise
+    // the query's vector is kept for the hot index too.
     let search_result = if let Some(model_id) = model_param {
-        service.search_by_text_model(&topic, &request.query, search_k, filters, model_id).await
+        service.search_by_text_model(&topic, &request.query, search_k, filters, model_id).await.map(|r| (r, None))
     } else {
-        service.search_by_text(&topic, &request.query, search_k, filters).await
+        match service.embed_query(&request.query).await {
+            Ok(qvec) => service.search_by_vector(&topic, &qvec, search_k, filters).await.map(|r| (r, Some(qvec))),
+            Err(e) => Err(e),
+        }
     };
 
     match search_result {
-        Ok(mut results) => {
+        Ok((mut results, query_vector)) => {
             // VO-5: Get vector count for the searched model
             let total_vectors = if let Some(model_id) = model_param {
                 service.get_vector_count_for_model(&topic, model_id).await
@@ -319,27 +346,19 @@ pub async fn search(
             };
             let mut reranked = false;
 
-            // HP-2.5: merge hot vector hits if the hot path is wired + we have
-            // a cached query embedding. The cache is populated by the cold path's
-            // search_by_text call immediately above, so this piggybacks on it
-            // without a second embedding call. The hot index holds the default
-            // model's vectors, so only a search of that model reads it.
-            if let (Some(hot_idx), Some(cache), None) =
-                (&state.hot_vector_index, &state.embedding_cache, model_param)
-            {
-                if let Some(qvec) = cache.get(&chronik_columnar::QueryEmbeddingCache::key(&request.query)).await {
-                    match hot_idx.search_topic(&topic, &qvec, search_k).await {
-                        Ok(hot_hits) if !hot_hits.is_empty() => {
-                            results = merge_hot_cold_results(
-                                hot_hits,
-                                results,
-                                search_k,
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            debug!(topic = %topic, "hot vector search failed: {}", e);
-                        }
+            // HP-2.5: merge hot vector hits, searched with the query vector
+            // the cold search used (it read them only through the query
+            // embedding cache, so with the cache off never). The hot index
+            // holds the default model's vectors, so only a search of that
+            // model reads it.
+            if let (Some(hot_idx), Some(qvec)) = (&state.hot_vector_index, &query_vector) {
+                match hot_idx.search_topic(&topic, qvec, search_k).await {
+                    Ok(hot_hits) if !hot_hits.is_empty() => {
+                        results = merge_hot_cold_results(hot_hits, results, search_k);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!(topic = %topic, "hot vector search failed: {}", e);
                     }
                 }
             }
@@ -857,7 +876,7 @@ pub async fn hybrid_search(
         }
     };
 
-    let provider = match &state.embedding_provider {
+    let provider = match topic_embedder(&state, &topic).await {
         Some(p) => p,
         None => {
             let error_response = VectorErrorResponse {
@@ -876,10 +895,12 @@ pub async fn hybrid_search(
     // Step 1: Vector semantic search
     let service = VectorSearchService::new(
         std::sync::Arc::clone(index_manager),
-        std::sync::Arc::clone(provider),
+        provider,
     ).with_cache(state.embedding_cache.clone());
 
-    // VO-5: Use model-specific search when model param provided
+    // VO-5: Use model-specific search when model param provided. Otherwise
+    // the query's vector is kept for the hot index too.
+    let mut query_vector = None;
     let mut vector_results = if let Some(ref model_id) = request.model {
         match service.search_by_text_model(&topic, &request.query, search_k, filters.clone(), model_id).await {
             Ok(results) => results,
@@ -889,7 +910,15 @@ pub async fn hybrid_search(
             }
         }
     } else {
-        match service.search_by_text(&topic, &request.query, search_k, filters.clone()).await {
+        let searched = match service.embed_query(&request.query).await {
+            Ok(qvec) => {
+                let results = service.search_by_vector(&topic, &qvec, search_k, filters.clone()).await;
+                query_vector = Some(qvec);
+                results
+            }
+            Err(e) => Err(e),
+        };
+        match searched {
             Ok(results) => results,
             Err(e) => {
                 error!(topic = %topic, error = %e, "Vector search failed in hybrid");
@@ -898,17 +927,13 @@ pub async fn hybrid_search(
         }
     };
 
-    // HP-2 follow-up C: merge hot vector hits into the hybrid vector side.
-    // Piggybacks on the query embedding cache populated by search_by_text above
-    // (default model only: those are the vectors the hot index holds).
-    if let (Some(hot_idx), Some(cache), None) =
-        (&state.hot_vector_index, &state.embedding_cache, request.model.as_ref())
-    {
-        if let Some(qvec) = cache.get(&chronik_columnar::QueryEmbeddingCache::key(&request.query)).await {
-            if let Ok(hot_hits) = hot_idx.search_topic(&topic, &qvec, search_k).await {
-                if !hot_hits.is_empty() {
-                    vector_results = merge_hot_cold_results(hot_hits, vector_results, search_k);
-                }
+    // HP-2 follow-up C: merge hot vector hits into the hybrid vector side,
+    // searched with the query vector the cold search used (default model
+    // only: those are the vectors the hot index holds).
+    if let (Some(hot_idx), Some(qvec)) = (&state.hot_vector_index, &query_vector) {
+        if let Ok(hot_hits) = hot_idx.search_topic(&topic, qvec, search_k).await {
+            if !hot_hits.is_empty() {
+                vector_results = merge_hot_cold_results(hot_hits, vector_results, search_k);
             }
         }
     }

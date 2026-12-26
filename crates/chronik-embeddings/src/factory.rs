@@ -28,6 +28,27 @@ pub fn create_provider(config: &VectorSearchConfig) -> Result<Arc<dyn EmbeddingP
     create_provider_from_model_config(&config.embedding)
 }
 
+/// The provider for `config`, one per distinct configuration for the whole
+/// process. Every path that embeds for a topic (the hot index at produce
+/// time, the indexer, a query) takes its provider from here, from the topic's
+/// resolved [`VectorSearchConfig`], so they embed with the same model; up to
+/// v2.23.11 the hot path and queries used the server's provider whatever the
+/// topic named. A configuration that fails is not kept (it is tried again).
+pub fn shared_provider(config: &EmbeddingModelConfig) -> Result<Arc<dyn EmbeddingProvider>> {
+    static PROVIDERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<dyn EmbeddingProvider>>>,
+    > = std::sync::OnceLock::new();
+    let key = format!("{:?}", config);
+    let providers = PROVIDERS.get_or_init(Default::default);
+    if let Some(p) = providers.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(Arc::clone(p));
+    }
+    let provider = create_provider_from_model_config(config)?;
+    Ok(Arc::clone(
+        providers.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(provider),
+    ))
+}
+
 /// Create a provider from model configuration.
 pub fn create_provider_from_model_config(
     config: &EmbeddingModelConfig,

@@ -98,12 +98,16 @@ pub enum ProviderKind {
 }
 
 /// Item handed from the produce-path hook to the batcher.
-#[derive(Debug)]
 pub struct PendingEmbed {
     pub topic: String,
     pub partition: i32,
     pub offset: i64,
+    /// What the topic embeds of the record (`vector.field`), as the indexer
+    /// takes it (`chronik_embeddings::text_to_embed`).
     pub text: String,
+    /// The topic's provider and model (`chronik_embeddings::shared_provider`),
+    /// the ones the indexer and queries use for it.
+    pub embedder: Arc<dyn EmbeddingProvider>,
     /// HP-3 Item 2: record's produce timestamp (ms since epoch). Sampled at
     /// flush time to report freshness (produce → visible-in-hot-vector).
     pub produce_timestamp_ms: i64,
@@ -177,11 +181,10 @@ impl MicroBatcherHandle {
 }
 
 /// Start the batcher: spawns a background task that consumes from the
-/// channel and flushes to the embedder. Returns the producer handle for
-/// the produce path and the JoinHandle of the worker.
+/// channel and flushes to each item's embedder. Returns the producer handle
+/// for the produce path and the JoinHandle of the worker.
 pub fn start(
     config: MicroBatcherConfig,
-    embedder: Arc<dyn EmbeddingProvider>,
     index: Arc<HotVectorIndex>,
 ) -> (MicroBatcherHandle, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<Queued>(config.queue_size);
@@ -191,14 +194,13 @@ pub fn start(
         metrics: Arc::clone(&metrics),
         index: Arc::clone(&index),
     };
-    let worker = tokio::spawn(run_worker(rx, config, embedder, index, metrics));
+    let worker = tokio::spawn(run_worker(rx, config, index, metrics));
     (handle, worker)
 }
 
 async fn run_worker(
     mut rx: mpsc::Receiver<Queued>,
     config: MicroBatcherConfig,
-    embedder: Arc<dyn EmbeddingProvider>,
     index: Arc<HotVectorIndex>,
     metrics: Arc<MicroBatcherMetrics>,
 ) {
@@ -210,7 +212,6 @@ async fn run_worker(
         batch_size = config.batch_size,
         window_ms = config.window.as_millis() as u64,
         queue = config.queue_size,
-        provider = embedder.name(),
         "hot vector batcher started"
     );
 
@@ -221,13 +222,13 @@ async fn run_worker(
                     Some(item) => {
                         buf.push(item);
                         if buf.len() >= config.batch_size {
-                            flush(&mut buf, embedder.as_ref(), index.as_ref(), &metrics).await;
+                            flush(&mut buf, index.as_ref(), &metrics).await;
                         }
                     }
                     None => {
                         // Sender dropped — flush remaining and exit.
                         if !buf.is_empty() {
-                            flush(&mut buf, embedder.as_ref(), index.as_ref(), &metrics).await;
+                            flush(&mut buf, index.as_ref(), &metrics).await;
                         }
                         debug!("hot vector batcher worker exiting (channel closed)");
                         return;
@@ -236,47 +237,35 @@ async fn run_worker(
             }
             _ = ticker.tick() => {
                 if !buf.is_empty() {
-                    flush(&mut buf, embedder.as_ref(), index.as_ref(), &metrics).await;
+                    flush(&mut buf, index.as_ref(), &metrics).await;
                 }
             }
         }
     }
 }
 
-/// HP Gap 1: Truncate a UTF-8 string at a char boundary so it fits under
-/// `max_bytes`. We don't tokenize (that would require a tokenizer dep per
-/// provider); instead we use a conservative 2 bytes/token ratio, which
-/// handles English (~4 bytes/token) and multilingual text (~2 bytes/token).
-fn truncate_to_byte_budget(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+/// Embed what was collected, one request per embedder (topics may name
+/// different providers or models), in the order the items came.
+async fn flush(buf: &mut Vec<Queued>, index: &HotVectorIndex, metrics: &Arc<MicroBatcherMetrics>) {
+    let mut batch = std::mem::take(buf);
+    while !batch.is_empty() {
+        let embedder = Arc::clone(&batch[0].item.embedder);
+        let (same, rest): (Vec<Queued>, Vec<Queued>) =
+            batch.into_iter().partition(|q| Arc::ptr_eq(&q.item.embedder, &embedder));
+        batch = rest;
+        flush_one(same, embedder.as_ref(), index, metrics).await;
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
-async fn flush(
-    buf: &mut Vec<Queued>,
+async fn flush_one(
+    batch: Vec<Queued>,
     embedder: &dyn EmbeddingProvider,
     index: &HotVectorIndex,
     metrics: &Arc<MicroBatcherMetrics>,
 ) {
-    if buf.is_empty() {
-        return;
-    }
-    let batch = std::mem::take(buf);
-    // HP Gap 1: cap each text at the embedder's declared input budget.
-    // Conservative 2-bytes-per-token ratio covers both English and
-    // multilingual payloads. Oversize inputs that would otherwise cause
-    // the embedder to reject the entire batch are truncated instead.
-    let max_bytes = embedder.max_input_tokens().saturating_mul(2);
-    let texts: Vec<&str> = batch
-        .iter()
-        .map(|q| truncate_to_byte_budget(q.item.text.as_str(), max_bytes))
-        .collect();
+    // The produce path already cut each text to the embedder's input budget
+    // (`chronik_embeddings::fit_input`), as the indexer does.
+    let texts: Vec<&str> = batch.iter().map(|q| q.item.text.as_str()).collect();
 
     let start = Instant::now();
     let result = embedder.embed_batch(&texts).await;
@@ -371,10 +360,11 @@ async fn flush(
     );
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hot_vector_index::{HotDistanceMetric, HotVectorConfig};
+    use crate::hot_vector_index::HotVectorConfig;
     use async_trait::async_trait;
     use chronik_embeddings::provider::{
         EmbeddingBatch, EmbeddingProvider, EmbeddingResult,
@@ -432,17 +422,13 @@ mod tests {
         }
     }
 
-    fn index(dims: usize) -> Arc<HotVectorIndex> {
-        Arc::new(HotVectorIndex::new(HotVectorConfig {
-            max_vectors_per_partition: 1000,
-            dimensions: dims,
-            metric: HotDistanceMetric::Cosine,
-        }))
+    fn index() -> Arc<HotVectorIndex> {
+        Arc::new(HotVectorIndex::new(HotVectorConfig::default()))
     }
 
     #[tokio::test]
     async fn batcher_flushes_on_batch_size() {
-        let idx = index(4);
+        let idx = index();
         let embedder = Arc::new(FakeEmbedder {
             dims: 4,
             calls: AtomicUsize::new(0),
@@ -452,14 +438,15 @@ mod tests {
             window: Duration::from_secs(10), // large enough it won't fire
             queue_size: 100,
         };
-        let (h, _worker) = start(config, embedder.clone(), Arc::clone(&idx));
+        let emb: Arc<dyn EmbeddingProvider> = embedder.clone();
+        let (h, _worker) = start(config, Arc::clone(&idx));
 
         for i in 0..3 {
             assert!(h.enqueue(PendingEmbed {
                 topic: "t".into(),
                 partition: 0,
                 offset: i,
-                text: format!("msg-{}", i), produce_timestamp_ms: 0,
+                text: format!("msg-{}", i), produce_timestamp_ms: 0, embedder: emb.clone(),
             }));
         }
 
@@ -475,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn batcher_flushes_on_window() {
-        let idx = index(4);
+        let idx = index();
         let embedder = Arc::new(FakeEmbedder {
             dims: 4,
             calls: AtomicUsize::new(0),
@@ -485,14 +472,15 @@ mod tests {
             window: Duration::from_millis(50),
             queue_size: 100,
         };
-        let (h, _worker) = start(config, embedder.clone(), Arc::clone(&idx));
+        let emb: Arc<dyn EmbeddingProvider> = embedder.clone();
+        let (h, _worker) = start(config, Arc::clone(&idx));
 
         for i in 0..2 {
             assert!(h.enqueue(PendingEmbed {
                 topic: "t".into(),
                 partition: 0,
                 offset: i,
-                text: format!("msg-{}", i), produce_timestamp_ms: 0,
+                text: format!("msg-{}", i), produce_timestamp_ms: 0, embedder: emb.clone(),
             }));
         }
 
@@ -510,16 +498,17 @@ mod tests {
     /// follower truncation) is not added when its vector arrives.
     #[tokio::test]
     async fn a_record_queued_before_a_cut_is_not_added_after_it() {
-        let idx = index(4);
+        let idx = index();
         let embedder = Arc::new(FakeEmbedder { dims: 4, calls: AtomicUsize::new(0) });
         let config = MicroBatcherConfig { batch_size: 1000, window: Duration::from_millis(200), queue_size: 100 };
-        let (h, _worker) = start(config, embedder, Arc::clone(&idx));
+        let emb: Arc<dyn EmbeddingProvider> = embedder;
+        let (h, _worker) = start(config, Arc::clone(&idx));
         let pending = |offset: i64, text: &str| PendingEmbed {
             topic: "t".into(),
             partition: 0,
             offset,
             text: text.into(),
-            produce_timestamp_ms: 0,
+            produce_timestamp_ms: 0, embedder: emb.clone(),
         };
 
         assert!(h.enqueue(pending(0, "kept")));
@@ -538,23 +527,37 @@ mod tests {
         assert_eq!(held[0], 't' as u32 as f32 / 1000.0, "the vector of the record written after the cut");
     }
 
-    #[test]
-    fn truncation_respects_char_boundaries() {
-        // Multi-byte UTF-8 at the cut point — must not split a code point.
-        let s = "abc\u{1F600}xyz"; // "abc😀xyz", 😀 = 4 bytes
-        // Truncate at byte=5 (middle of the emoji).
-        let out = truncate_to_byte_budget(s, 5);
-        assert!(out.chars().all(|c| c != '\u{FFFD}'));
-        // The emoji is truncated, only "abc" remains.
-        assert_eq!(out, "abc");
-
-        // Below budget: unchanged.
-        let short = "hello";
-        assert_eq!(truncate_to_byte_budget(short, 100), "hello");
-
-        // Exactly at budget.
-        assert_eq!(truncate_to_byte_budget("hello", 5), "hello");
+    /// Topics naming different providers or models: each item is embedded by
+    /// its own embedder, in one request per embedder.
+    #[tokio::test]
+    async fn items_are_embedded_by_their_own_embedder() {
+        let idx = index();
+        let a = Arc::new(FakeEmbedder { dims: 4, calls: AtomicUsize::new(0) });
+        let b = Arc::new(FakeEmbedder { dims: 4, calls: AtomicUsize::new(0) });
+        let config = MicroBatcherConfig { batch_size: 4, window: Duration::from_secs(10), queue_size: 100 };
+        let (h, _worker) = start(config, Arc::clone(&idx));
+        for i in 0..4 {
+            let embedder: Arc<dyn EmbeddingProvider> = if i % 2 == 0 { a.clone() } else { b.clone() };
+            assert!(h.enqueue(PendingEmbed {
+                topic: "t".into(),
+                partition: 0,
+                offset: i,
+                text: format!("msg-{}", i),
+                produce_timestamp_ms: 0,
+                embedder,
+            }));
+        }
+        for _ in 0..50 {
+            if idx.vector_count("t", 0).await == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(idx.vector_count("t", 0).await, 4);
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1, "one request for a's two items");
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1, "one request for b's two items");
     }
+
 
     /// HP-3.3: Verify that when the embedder returns an error, the batch
     /// is dropped (cold path will re-embed from WAL), no vectors are added,
@@ -583,25 +586,26 @@ mod tests {
             }
         }
 
-        let idx = index(4);
+        let idx = index();
         let embedder = Arc::new(FailingEmbedder);
         let config = MicroBatcherConfig {
             batch_size: 2,
             window: Duration::from_secs(10),
             queue_size: 100,
         };
-        let (h, _worker) = start(config, embedder, Arc::clone(&idx));
+        let emb: Arc<dyn EmbeddingProvider> = embedder;
+        let (h, _worker) = start(config, Arc::clone(&idx));
         h.enqueue(PendingEmbed {
             topic: "t".into(),
             partition: 0,
             offset: 0,
-            text: "a".into(), produce_timestamp_ms: 0,
+            text: "a".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         });
         h.enqueue(PendingEmbed {
             topic: "t".into(),
             partition: 0,
             offset: 1,
-            text: "b".into(), produce_timestamp_ms: 0,
+            text: "b".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         });
         // Give the worker a chance to flush.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -614,13 +618,13 @@ mod tests {
             topic: "t".into(),
             partition: 0,
             offset: 2,
-            text: "c".into(), produce_timestamp_ms: 0,
+            text: "c".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         }));
     }
 
     #[tokio::test]
     async fn overflow_increments_drop_counter() {
-        let idx = index(4);
+        let idx = index();
         let embedder = Arc::new(FakeEmbedder {
             dims: 4,
             calls: AtomicUsize::new(0),
@@ -630,21 +634,22 @@ mod tests {
             window: Duration::from_secs(60), // worker won't drain
             queue_size: 2,
         };
-        let (h, _worker) = start(config, embedder.clone(), Arc::clone(&idx));
+        let emb: Arc<dyn EmbeddingProvider> = embedder.clone();
+        let (h, _worker) = start(config, Arc::clone(&idx));
 
         // The two enqueues fill the channel.
         assert!(h.enqueue(PendingEmbed {
-            topic: "t".into(), partition: 0, offset: 0, text: "a".into(), produce_timestamp_ms: 0,
+            topic: "t".into(), partition: 0, offset: 0, text: "a".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         }));
         assert!(h.enqueue(PendingEmbed {
-            topic: "t".into(), partition: 0, offset: 1, text: "b".into(), produce_timestamp_ms: 0,
+            topic: "t".into(), partition: 0, offset: 1, text: "b".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         }));
         // Subsequent enqueues are dropped.
         let dropped1 = !h.enqueue(PendingEmbed {
-            topic: "t".into(), partition: 0, offset: 2, text: "c".into(), produce_timestamp_ms: 0,
+            topic: "t".into(), partition: 0, offset: 2, text: "c".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         });
         let dropped2 = !h.enqueue(PendingEmbed {
-            topic: "t".into(), partition: 0, offset: 3, text: "d".into(), produce_timestamp_ms: 0,
+            topic: "t".into(), partition: 0, offset: 3, text: "d".into(), produce_timestamp_ms: 0, embedder: emb.clone(),
         });
         assert!(dropped1 || dropped2, "at least one should overflow");
         assert!(h.metrics().dropped_overflow.load(Ordering::Relaxed) >= 1);

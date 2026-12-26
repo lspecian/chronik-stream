@@ -91,6 +91,24 @@ pub trait EmbeddingProvider: Send + Sync {
     }
 }
 
+/// Cut `text` to what `provider` takes in one input, at a character
+/// boundary: [`EmbeddingProvider::max_input_tokens`] at a conservative 2 bytes
+/// a token (English runs ~4, other scripts ~2), since no tokenizer is at hand.
+/// Every path that embeds a record does this, so a long record gets the same
+/// vector from the hot index as from the indexer (the indexer sent it whole,
+/// and a provider refused the batch it was in).
+pub fn fit_input(provider: &dyn EmbeddingProvider, text: &mut String) {
+    let max_bytes = provider.max_input_tokens().saturating_mul(2);
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
 /// Statistics for embedding operations.
 #[derive(Debug, Clone, Default)]
 pub struct EmbeddingStats {
@@ -193,5 +211,27 @@ mod tests {
 
         stats.record_error();
         assert_eq!(stats.errors, 1);
+    }
+
+    #[test]
+    fn fit_input_cuts_at_a_char_boundary() {
+        struct Tiny;
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for Tiny {
+            async fn embed(&self, _: &str) -> anyhow::Result<EmbeddingResult> { unreachable!() }
+            async fn embed_batch(&self, _: &[&str]) -> anyhow::Result<EmbeddingBatch> { unreachable!() }
+            fn dimensions(&self) -> usize { 1 }
+            fn name(&self) -> &str { "tiny" }
+            fn model(&self) -> &str { "tiny" }
+            fn max_input_tokens(&self) -> usize { 2 } // 4 bytes
+        }
+        let fit = |s: &str| {
+            let mut s = s.to_string();
+            fit_input(&Tiny, &mut s);
+            s
+        };
+        assert_eq!(fit("abc\u{1F600}xyz"), "abc", "the emoji would be split");
+        assert_eq!(fit("abcd"), "abcd", "exactly at the budget");
+        assert_eq!(fit("ab"), "ab");
     }
 }
