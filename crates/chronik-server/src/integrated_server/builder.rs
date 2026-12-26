@@ -410,6 +410,10 @@ impl IntegratedKafkaServerBuilder {
         let store = self.catalog_store.clone().context("catalog store not initialized")?;
         let bus = self.metadata_event_bus.clone().context("metadata_event_bus not initialized")?;
         let mut changes = catalog.subscribe();
+        // Subscribed first: every deletion held from here on reaches the loop
+        // below, which releases it (see `topic_purges`).
+        let purges = catalog.topic_purges();
+        purges.listening();
         tokio::spawn(async move {
             use chronik_common::metadata::catalog::CatalogChange;
             use crate::metadata_events::MetadataEvent as ServerEvent;
@@ -419,11 +423,16 @@ impl IntegratedKafkaServerBuilder {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         // Missed changes: tell listeners to re-read everything.
                         warn!("Catalog change listener lagged by {}; re-announcing the catalog", n);
+                        purges.announcements_lost();
                         CatalogChange::Reset
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
                 store.handle_change(&change).await;
+                if let CatalogChange::TopicDeleted(name) = &change {
+                    // Its purge, started by that, holds the name itself now.
+                    purges.deletion_handled(name);
+                }
                 let events: Vec<ServerEvent> = {
                     let state = catalog.read();
                     let assignment_event = |topic: &str, partition: u32| {
@@ -818,10 +827,9 @@ impl IntegratedKafkaServerBuilder {
     ///
     /// The index itself is created here so it can be wired into the
     /// `ProduceHandler` (for later enqueue via the `OnceLock` slot),
-    /// `WalIndexer` (for eviction via the `ColdFlushListener` adapter),
-    /// and the unified API (for query-time hot+cold merge). The actual
-    /// batcher — which needs an `EmbeddingProvider` — is constructed in
-    /// `main.rs` after the embedder is built from env vars; it sets the
+    /// `WalIndexer` (to reuse its vectors, and evict them once its vector
+    /// index holds them), and the unified API (for query-time hot+cold
+    /// merge). The batcher is started in `main.rs`, which sets the
     /// `OnceLock` once it has the handle.
     ///
     /// Controlled by `CHRONIK_HOT_VECTOR_ENABLED` (default: true).
@@ -847,27 +855,32 @@ impl IntegratedKafkaServerBuilder {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(50_000);
-        let dims = std::env::var("CHRONIK_EMBEDDING_DIMENSIONS")
+        let hard_max_vectors = std::env::var("CHRONIK_HOT_VECTOR_HARD_MAX_VECTORS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1536);
+            .unwrap_or(max_vectors.saturating_mul(10))
+            .max(max_vectors);
         // Metric is fixed to Cosine for Phase 2 first pass — matches OpenAI
         // text-embedding-3-* and the default VectorIndexConfig.
         let config = HotVectorConfig {
             max_vectors_per_partition: max_vectors,
-            dimensions: dims,
+            hard_max_vectors_per_partition: hard_max_vectors,
             metric: HotDistanceMetric::Cosine,
         };
         let idx = Arc::new(HotVectorIndex::new(config));
+        // A partition holding as many vectors as the vector index lacks
+        // asks the indexer to archive it now (as the hot text index does), so
+        // the hard cap rarely has to drop one.
+        idx.set_pressure_hook(Box::new(chronik_storage::wal_indexer::request_indexing));
 
-        // Background trim timer — keeps RAM bounded independent of eviction.
+        // Background trim timer: the hard cap, the memory bound.
         // Already spawned; dropping the handle detaches it.
         drop(Arc::clone(&idx).start_trim_timer(std::time::Duration::from_millis(250)));
 
         let slot = Arc::new(std::sync::OnceLock::new());
         info!(
-            "✅ HotVectorIndex enabled — max_vectors/partition={}, dims={}",
-            max_vectors, dims
+            "✅ HotVectorIndex enabled — max_vectors/partition={}, hard max={}",
+            max_vectors, hard_max_vectors
         );
         Some((idx, slot))
     }
@@ -2028,13 +2041,30 @@ impl IntegratedKafkaServerBuilder {
             columnar: self.wal_indexer.clone(),
             metadata: metadata.clone(),
         };
+        // Writers and readers of a topic wait while this node purges it, so a
+        // topic created again under the name is not touched before (see
+        // `topic_purges`).
+        let purges = self.cluster_catalog.as_ref().map(|c| c.topic_purges());
+        if let (Some(purges), Some(handler)) = (&purges, &self.produce_handler_base) {
+            handler.attach_topic_purges(purges.clone());
+        }
         let runtime = tokio::runtime::Handle::current();
 
         let on_delete = purge.clone();
+        let bus = self.metadata_event_bus.clone();
         metadata.on_topic_deleted(Arc::new(move |topic: String| {
             let purge = on_delete.clone();
+            let bus = bus.clone();
+            // Taken here, before the bridge releases the deletion it handles.
+            let held = purges.as_ref().map(|p| p.purging(&topic));
             runtime.spawn(async move {
                 purge.purge_topic(&topic).await;
+                drop(held);
+                // The replica fetcher left a topic created again under the
+                // name out of its plan while this ran: plan again.
+                if let Some(bus) = bus {
+                    bus.publish(crate::metadata_events::MetadataEvent::TopicCreated);
+                }
             });
         }));
         info!("✅ Topic deletion cleanup wired (archive, WAL, offsets, epochs)");

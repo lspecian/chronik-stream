@@ -38,13 +38,15 @@ pub mod openai;
 pub mod external;
 pub mod factory;
 pub mod reranker;
+pub mod field;
 
 
 // Re-exports
 pub use config::{VectorSearchConfig, EmbeddingModelConfig, HnswConfig, QuantizationMode};
-pub use provider::{EmbeddingProvider, EmbeddingBatch, EmbeddingResult};
+pub use provider::{fit_input, EmbeddingProvider, EmbeddingBatch, EmbeddingResult};
 pub use openai::OpenAIProvider;
 pub use external::ExternalProvider;
-pub use factory::{create_provider, create_provider_from_model_config};
+pub use factory::{create_provider, create_provider_from_model_config, shared_provider};
+pub use field::text_to_embed;
 pub use reranker::{RerankerProvider, RerankerConfig, RerankResult, create_reranker};
 

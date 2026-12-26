@@ -2894,22 +2894,29 @@ impl VectorSearchService {
         k: usize,
         filters: Option<VectorSearchFilters>,
     ) -> Result<Vec<VectorSearchResult>> {
-        let cache_key = crate::vector_cache::QueryEmbeddingCache::key(query_text);
+        let query_vector = self.embed_query(query_text).await?;
+        self.search_by_vector(topic, &query_vector, k, filters).await
+    }
+
+    /// The query's embedding by this service's provider, from the query
+    /// embedding cache when it holds it. Callers that also search the hot
+    /// vector index search it with this vector.
+    pub async fn embed_query(&self, query_text: &str) -> Result<Vec<f32>> {
+        let provider = self.provider.as_ref()
+            .ok_or_else(|| anyhow!("Embedding provider not configured (use search_by_vector for raw vectors)"))?;
+        let cache_key = crate::vector_cache::QueryEmbeddingCache::key(provider.as_ref(), query_text);
 
         // Check embedding cache first
         if let Some(ref cache) = self.embedding_cache {
             if let Some(cached_vector) = cache.get(&cache_key).await {
                 chronik_monitoring::MetricsRecorder::record_embedding_cache_operation("hit");
-                return self.search_by_vector(topic, &cached_vector, k, filters).await;
+                return Ok(cached_vector);
             }
             chronik_monitoring::MetricsRecorder::record_embedding_cache_operation("miss");
         }
 
         // Cache miss — call embedding provider
-        let provider = self.provider.as_ref()
-            .ok_or_else(|| anyhow!("Embedding provider not configured (use search_by_vector for raw vectors)"))?;
-        let embedding_result = provider.embed(query_text).await?;
-        let query_vector = embedding_result.vector;
+        let query_vector = provider.embed(query_text).await?.vector;
 
         // Store in cache for future queries
         if let Some(ref cache) = self.embedding_cache {
@@ -2919,9 +2926,7 @@ impl VectorSearchService {
                 cache.memory_bytes().await,
             );
         }
-
-        // Search by vector
-        self.search_by_vector(topic, &query_vector, k, filters).await
+        Ok(query_vector)
     }
 
     /// Search by vector directly

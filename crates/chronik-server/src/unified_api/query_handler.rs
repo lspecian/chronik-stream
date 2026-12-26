@@ -202,32 +202,16 @@ impl BackendAdapter for ServerBackendAdapter {
         let manager = self.state.vector_index_manager.as_ref()
             .ok_or_else(|| BackendError::NotAvailable("Vector search not enabled".into()))?;
 
-        let provider = self.state.embedding_provider.as_ref()
+        // The topic's provider and model, as its vectors were made with.
+        let provider = super::vector_handler::topic_embedder(&self.state, topic).await
             .ok_or_else(|| BackendError::NotAvailable("Embedding provider not configured".into()))?;
 
         // Embed query text (with cache check)
-        let cache_key = chronik_columnar::QueryEmbeddingCache::key(query);
-        let query_vector = if let Some(ref cache) = self.state.embedding_cache {
-            if let Some(cached) = cache.get(&cache_key).await {
-                chronik_monitoring::MetricsRecorder::record_embedding_cache_operation("hit");
-                cached
-            } else {
-                chronik_monitoring::MetricsRecorder::record_embedding_cache_operation("miss");
-                let result = provider.embed(query).await
-                    .map_err(|e| BackendError::ExecutionFailed(format!("Embedding failed: {}", e)))?;
-                let vector = result.vector;
-                cache.insert(cache_key, vector.clone()).await;
-                chronik_monitoring::MetricsRecorder::update_embedding_cache_size(
-                    cache.size().await,
-                    cache.memory_bytes().await,
-                );
-                vector
-            }
-        } else {
-            let result = provider.embed(query).await
-                .map_err(|e| BackendError::ExecutionFailed(format!("Embedding failed: {}", e)))?;
-            result.vector
-        };
+        let query_vector = chronik_columnar::VectorSearchService::new(Arc::clone(manager), provider)
+            .with_cache(self.state.embedding_cache.clone())
+            .embed_query(query)
+            .await
+            .map_err(|e| BackendError::ExecutionFailed(format!("Embedding failed: {}", e)))?;
 
         // Search across all partitions of the topic (cold HNSW).
         let raw_results = manager.search_topic(topic, &query_vector, k).await

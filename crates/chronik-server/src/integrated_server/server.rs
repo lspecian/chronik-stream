@@ -202,6 +202,16 @@ impl IntegratedKafkaServer {
             }
         }
 
+        // Step 2b: the vector index, which that run just gave the records the
+        // hot vector index held. It is in memory between periodic snapshots
+        // (every 5 minutes), so up to v2.23.11 a restart found none of the
+        // vectors embedded since the last one until the vector catch-up
+        // re-embedded them (3 minutes after boot at the earliest).
+        match self.get_wal_indexer().vector_index_manager().save_all_indexes().await {
+            Ok(saved) => info!("Vector indexes saved ({} partitions)", saved),
+            Err(e) => error!("Saving the vector indexes failed: {}", e),
+        }
+
         // Step 3: the metadata of what was just archived, or a restore would
         // start from an image older than it.
         if let Some(uploader) = &self.dr_uploader {

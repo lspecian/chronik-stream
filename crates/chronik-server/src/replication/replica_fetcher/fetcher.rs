@@ -442,6 +442,10 @@ pub struct ReplicaFetcher {
     metadata_events: Option<Arc<crate::metadata_events::MetadataEventBus>>,
     /// Follower LEO per partition, the offset the next fetch asks from.
     positions: Arc<DashMap<(String, i32), i64>>,
+    /// Purges of deleted topics finished on this node when `positions` was
+    /// last known to be current: a purge removes a copy under its name, and a
+    /// topic created again under it starts from an empty one here.
+    purges_seen: Arc<AtomicU64>,
     /// Partitions whose fetched records could not be applied, and when they
     /// may be asked for again. See `REFUSAL_BACKOFF_MAX`.
     refused: Arc<DashMap<(String, i32), Refusal>>,
@@ -513,6 +517,7 @@ impl ReplicaFetcher {
             peers,
             metadata_events: None,
             positions: Arc::new(DashMap::new()),
+            purges_seen: Arc::new(AtomicU64::new(0)),
             refused: Arc::new(DashMap::new()),
             straddled: Arc::new(DashMap::new()),
             missing_history: Arc::new(DashMap::new()),
@@ -840,6 +845,11 @@ impl ReplicaFetcher {
         let mut out = Vec::new();
 
         for topic in topics {
+            // Followed once this node has purged the deleted topic of the
+            // same name (the end of the purge announces itself on the bus).
+            if self.purging(&topic.name) {
+                continue;
+            }
             let assignments = match self.metadata_store.get_partition_assignments(&topic.name).await {
                 Ok(assignments) => assignments,
                 Err(e) => {
@@ -1676,7 +1686,26 @@ impl ReplicaFetcher {
     /// progress, and consumers capped at the in-sync watermark see almost
     /// nothing (1 of 100 records). The seeding read below is where local state
     /// legitimately comes in: after a restart it is the only thing that knows.
+    /// Whether this node is still purging a deleted topic of this name: the
+    /// copy under it is the old topic's, and is going.
+    fn purging(&self, topic: &str) -> bool {
+        self.produce_handler.as_ref().is_some_and(|h| h.is_purging(topic))
+    }
+
+    /// After a purge finished here, positions read before it may be the
+    /// removed copy's end (a topic deleted and created again under the name
+    /// within one plan keeps its fetch task): read them all again from the
+    /// local logs.
+    fn forget_positions_after_purges(&self) {
+        let Some(purges) = self.produce_handler.as_ref().and_then(|h| h.topic_purges()) else { return };
+        let finished = purges.purges_finished();
+        if self.purges_seen.swap(finished, Ordering::SeqCst) != finished {
+            self.positions.clear();
+        }
+    }
+
     async fn position_of(&self, topic: &str, partition: i32) -> i64 {
+        self.forget_positions_after_purges();
         let key = (topic.to_string(), partition);
         if let Some(offset) = self.positions.get(&key) {
             return *offset;
@@ -1725,6 +1754,13 @@ impl ReplicaFetcher {
         partition: super::protocol::FetchedPartition,
     ) -> PartitionOutcome {
         let index = partition.partition;
+
+        // The copy here is a deleted topic's, being purged: nothing of the
+        // topic created again under the name is written into it (the purge
+        // would remove it). Fetched again once the purge is done.
+        if self.purging(topic) {
+            return PartitionOutcome::Fine;
+        }
 
         // Asked for an offset below the leader's log start: everything this
         // copy holds is below it, deleted on the leader. Start at the leader's
@@ -2558,7 +2594,7 @@ mod tests {
         index.register_topic(topic, HnswIndexConfig { dimensions: 2, ..Default::default() }).await;
         let hot = Arc::new(HotVectorIndex::new(HotVectorConfig {
             max_vectors_per_partition: 1000,
-            dimensions: 2,
+            hard_max_vectors_per_partition: 10_000,
             metric: HotDistanceMetric::Cosine,
         }));
         for p in [partition, 1] {
