@@ -114,6 +114,11 @@ impl TopicPurge {
                 Err(e) => warn!("Deleted topic {}: could not remove the archive of partition {}: {}", topic, partition, e),
             }
         }
+        // What readers cached of the old topic while this ran (an archive's
+        // end is cached for seconds): a topic created again under the name
+        // must not start from it. Nothing of the new topic is here yet, as
+        // its writers wait for this purge (`topic_purges`).
+        self.produce_handler.forget_topic(topic);
         info!(
             "Deleted topic {}: removed its WAL, local state and {} archived segment(s) across {} partition(s)",
             topic,
