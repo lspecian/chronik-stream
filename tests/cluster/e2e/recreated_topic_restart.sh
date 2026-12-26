@@ -12,8 +12,10 @@
 # Here, one node: topic x gets a burst, archived; it is deleted and created
 # again; the new x gets two bursts, archived, and DeleteRecords up to offset
 # 200. Then two restarts. After each, the earliest offset is still 200, a
-# consumer reads the 800 records from there, and the metadata lists the raw
-# segment on disk.
+# consumer reads the 800 records from there, and DescribeLogDirs reports what
+# the node stores of the partition (`/_stats/topics`). (Up to v2.23.11
+# DescribeLogDirs answered the raw segments the metadata recorded, and this
+# test read those through it.)
 #
 # Usage: recreated_topic_restart.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat, jq.
@@ -30,8 +32,7 @@ expect() {
   else echo "  FAIL $1: got '$2', want '$3'"; fail=1; fi
 }
 raw() { ls "$D"/segments/segments/"$1"/0/*.segment 2>/dev/null | sort -V; }
-on_disk() { raw "$1" | xargs -r stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
-listed() { # topic -> bytes of the raw segments the metadata lists for partition 0
+listed() { # topic -> the size DescribeLogDirs reports for partition 0
   $K/kafka-log-dirs.sh --bootstrap-server $B --describe --topic-list "$1" 2>/dev/null | grep '^{' \
     | jq -r --arg p "$1-0" '[.brokers[].logDirs[].partitions[]? | select(.partition == $p) | .size] | add // 0'
 }
@@ -39,8 +40,13 @@ earliest() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic "$1" --time -
 latest() { $K/kafka-get-offsets.sh --bootstrap-server $B --topic "$1" --time -1 2>/dev/null | awk -F: '{ print $3 }'; }
 first_read() { timeout 60 kcat -C -b $B -t "$1" -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | head -1; }
 count_read() { timeout 60 kcat -C -b $B -t "$1" -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | wc -l; }
+stored() { curl -s -m 10 "localhost:6092/_stats/topics/$1" | jq -r '[.topic.partitions[]? | select(.partition == 0) | .bytes.total][0] // 0'; }
+agrees() { # topic -> "yes" once DescribeLogDirs reports what the node stores (a stats pass every 2 s)
+  local r s; for _ in $(seq 10); do r=$(listed "$1"); s=$(stored "$1"); [ "$r" = "$s" ] && [ "$r" -gt 0 ] && { echo yes; return; }; sleep 2; done
+  echo "no (reported $r, stored $s)"
+}
 start() {
-  CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_METRICS_PORT=$METRICS RUST_LOG=info \
+  CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_METRICS_PORT=$METRICS CHRONIK_STORAGE_STATS_INTERVAL_SECS=2 RUST_LOG=info \
     "$BIN" start --data-dir "$D" >> "$LOG-server.log" 2>&1 &
   pid=$!
   for _ in $(seq 60); do curl -fsS -m 2 localhost:6092/health >/dev/null 2>&1 && return 0; sleep 1; done
@@ -84,7 +90,7 @@ check() { # when
   echo "$1:"
   expect "earliest and end offset" "$(earliest x) $(latest x)" "$start_at $((2 * PER))"
   expect "first offset read, records read" "$(first_read x) $(count_read x)" "$start_at $((2 * PER - start_at))"
-  expect "bytes the metadata lists = on disk" "$(listed x)" "$(on_disk x)"
+  expect "DescribeLogDirs reports what is stored" "$(agrees x)" "yes"
 }
 check "before a restart"
 for round in first second; do

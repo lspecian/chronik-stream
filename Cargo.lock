@@ -1836,6 +1836,7 @@ dependencies = [
  "futures",
  "hyper-util",
  "kafka-protocol 0.15.1",
+ "libc",
  "libmimalloc-sys",
  "mimalloc",
  "openssl",

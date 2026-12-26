@@ -1760,19 +1760,31 @@ impl IntegratedKafkaServerBuilder {
                 hot: self.hot_text_index.clone(),
                 node_id: self.config.node_id,
             });
-            // Stored bytes per topic and layer (metrics, /_stats/topics).
-            crate::storage_stats::spawn(crate::storage_stats::Collector {
+            // Stored bytes per topic and layer (metrics, /_stats/topics,
+            // DescribeLogDirs).
+            let collector = Arc::new(crate::storage_stats::Collector {
                 metadata_store: metadata_store.clone(),
                 wal_indexer: wal_indexer.clone(),
                 produce,
                 wal_dir: PathBuf::from(&self.config.data_dir).join("wal"),
                 node_id: self.config.node_id,
             });
+            if let Some(kafka_handler) = self.kafka_handler.as_ref() {
+                kafka_handler.set_log_dirs(crate::storage_stats::log_dirs_source(
+                    collector.clone(),
+                    PathBuf::from(&self.config.data_dir),
+                ));
+            }
+            crate::storage_stats::spawn(collector);
         }
 
         // So a node counts its Tantivy archives as held (fetch falls back to them).
         if let Some(produce) = self.produce_handler_base.as_ref() {
             produce.attach_archive_index(wal_indexer.segment_index().clone());
+        }
+        // ... and serves them from there.
+        if let Some(fetch_handler) = self.fetch_handler.as_ref() {
+            fetch_handler.attach_archive_index(wal_indexer.segment_index().clone());
         }
 
         // Merge runs of small archives into larger ones, in the background
