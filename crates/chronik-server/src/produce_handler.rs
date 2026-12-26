@@ -694,18 +694,25 @@ pub struct ProduceHandler {
     /// NEW (v2.2.9 - async pipelined): Expected 300,000+ msg/s @ <5ms p99 (100x+ improvement)
     pipelined_pool: Arc<PipelinedConnectionPool>,
     /// v2.2.16: Cache for topic searchability to avoid metadata store lookups on every produce
-    /// Key: topic name, Value: (is_searchable, last_updated)
-    /// TTL: 60 seconds to pick up config changes within reasonable time
-    searchable_topic_cache: Arc<DashMap<String, (bool, std::time::Instant)>>,
+    /// Key: topic name, Value: (is_searchable, last_updated, config generation)
+    /// An entry holds only while `topic_config_generation` is the one it was
+    /// read in (a topic config change starts a new one), and at most 60 s.
+    searchable_topic_cache: Arc<DashMap<String, (bool, std::time::Instant, u64)>>,
     /// Same shape, for `searchable.throttle.enabled`.
-    search_throttle_cache: Arc<DashMap<String, (bool, std::time::Instant)>>,
+    search_throttle_cache: Arc<DashMap<String, (bool, std::time::Instant, u64)>>,
+    /// Moves on every catalog change of a topic (`topic_configs_changed`), so
+    /// the three caches above answer a config change at once. Up to v2.23.11
+    /// they kept the old settings for up to 60 s after an AlterConfigs: a
+    /// changed `vector.field` or model was embedded the old way meanwhile, and
+    /// the indexer reused those vectors.
+    topic_config_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Same shape as `searchable_topic_cache`, for the hot-vector check.
     /// Key: topic name, Value: (what the hot path embeds of the topic, None
     /// when nothing; last_updated). Without it, `hot_vector_topic` hit the
     /// metadata store on EVERY produce — a full `TopicMetadata` fetch and
     /// clone per batch, on the hot path, to answer a question whose answer
     /// changes about never.
-    vector_topic_cache: Arc<DashMap<String, (Option<Arc<HotVectorTopic>>, std::time::Instant)>>,
+    vector_topic_cache: Arc<DashMap<String, (Option<Arc<HotVectorTopic>>, std::time::Instant, u64)>>,
     /// Hot path NRT search — in-memory Tantivy shadowing the WAL tail.
     /// Fire-and-forget from the produce path; never blocks acks.
     /// See `docs/ROADMAP_HOT_PATH.md` (HP-1.2).
@@ -866,19 +873,20 @@ impl ProduceHandler {
     }
 
     /// `searchable.throttle.enabled` for `topic` (cached like
-    /// `is_topic_searchable`, so a change takes up to a minute).
+    /// `is_topic_searchable`).
     async fn is_topic_search_throttled(&self, topic: &str) -> bool {
         const CACHE_TTL_SECS: u64 = 60;
+        let generation = self.topic_config_generation();
         if let Some(entry) = self.search_throttle_cache.get(topic) {
-            let (throttled, at) = *entry;
-            if at.elapsed().as_secs() < CACHE_TTL_SECS {
+            let (throttled, at, read_in) = *entry;
+            if read_in == generation && at.elapsed().as_secs() < CACHE_TTL_SECS {
                 return throttled;
             }
         }
         match self.metadata_store.get_topic(topic).await {
             Ok(Some(meta)) => {
                 let throttled = meta.config.is_searchable_throttle_enabled();
-                self.search_throttle_cache.insert(topic.to_string(), (throttled, std::time::Instant::now()));
+                self.search_throttle_cache.insert(topic.to_string(), (throttled, std::time::Instant::now(), generation));
                 throttled
             }
             _ => false,
@@ -948,9 +956,10 @@ impl ProduceHandler {
         const CACHE_TTL_SECS: u64 = 60;
 
         // Check cache first
+        let generation = self.topic_config_generation();
         if let Some(entry) = self.searchable_topic_cache.get(topic) {
-            let (is_searchable, last_updated) = *entry;
-            if last_updated.elapsed().as_secs() < CACHE_TTL_SECS {
+            let (is_searchable, last_updated, read_in) = *entry;
+            if read_in == generation && last_updated.elapsed().as_secs() < CACHE_TTL_SECS {
                 return is_searchable;
             }
         }
@@ -962,7 +971,7 @@ impl ProduceHandler {
                 // Only cache when topic exists - avoids race with auto-create
                 self.searchable_topic_cache.insert(
                     topic.to_string(),
-                    (is_searchable, std::time::Instant::now())
+                    (is_searchable, std::time::Instant::now(), generation)
                 );
                 is_searchable
             }
@@ -1452,6 +1461,7 @@ impl ProduceHandler {
             pipelined_pool: Arc::new(PipelinedConnectionPool::new(10000)),  // v2.2.9: Async pipelined connection pool (capacity increased from 1000 → 10000 to prevent channel blocking)
             searchable_topic_cache: Arc::new(DashMap::new()),  // v2.2.16: Cache for topic searchability
             search_throttle_cache: Arc::new(DashMap::new()),
+            topic_config_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             vector_topic_cache: Arc::new(DashMap::new()),      // same, for the hot-vector check
             hot_text_index: None,  // HP-1.2: Wired via set_hot_text_index
             hot_vector_batcher: None,  // HP-2.3: Wired via set_hot_vector_batcher
@@ -3331,7 +3341,24 @@ impl ProduceHandler {
     /// recreated under the same name is a new log; inheriting the old one's
     /// next offset or epochs would start it in the middle of a history it
     /// never had.
+    /// The topic config generation, read before a cached setting is looked
+    /// up: an entry read in an older one is stale.
+    fn topic_config_generation(&self) -> u64 {
+        self.topic_config_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The catalog applied a change to a topic (created, config changed,
+    /// deleted) or announces everything again: cached topic settings read
+    /// before it no longer hold. The catalog state is applied before its
+    /// change is announced, so a lookup in the new generation reads the new
+    /// settings, and one that began before the change stores its answer under
+    /// the old generation, which no lookup takes.
+    pub fn topic_configs_changed(&self) {
+        self.topic_config_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     pub fn forget_topic(&self, topic: &str) {
+        self.topic_configs_changed();
         if let Some(hot) = &self.hot_text_index {
             hot.forget_topic(topic);
         }
@@ -3662,9 +3689,10 @@ impl ProduceHandler {
     async fn hot_vector_topic(&self, topic: &str) -> Option<Arc<HotVectorTopic>> {
         const CACHE_TTL_SECS: u64 = 60;
 
+        let generation = self.topic_config_generation();
         if let Some(entry) = self.vector_topic_cache.get(topic) {
-            let (embeds, last_updated) = &*entry;
-            if last_updated.elapsed().as_secs() < CACHE_TTL_SECS {
+            let (embeds, last_updated, read_in) = &*entry;
+            if *read_in == generation && last_updated.elapsed().as_secs() < CACHE_TTL_SECS {
                 return embeds.clone();
             }
         }
@@ -3680,7 +3708,7 @@ impl ProduceHandler {
                 // existence with vectors enabled — the same race
                 // `is_topic_searchable` avoids.
                 self.vector_topic_cache
-                    .insert(topic.to_string(), (embeds.clone(), std::time::Instant::now()));
+                    .insert(topic.to_string(), (embeds.clone(), std::time::Instant::now(), generation));
                 embeds
             }
             _ => None,
@@ -4263,6 +4291,7 @@ impl Clone for ProduceHandler {
             pipelined_pool: Arc::clone(&self.pipelined_pool),  // v2.2.9: Async pipelined connection pool
             searchable_topic_cache: Arc::clone(&self.searchable_topic_cache),  // v2.2.16: Share cache
             search_throttle_cache: Arc::clone(&self.search_throttle_cache),
+            topic_config_generation: Arc::clone(&self.topic_config_generation),
             vector_topic_cache: Arc::clone(&self.vector_topic_cache),
             hot_text_index: self.hot_text_index.clone(),  // HP-1.2
             hot_vector_batcher: self.hot_vector_batcher.clone(),  // HP-2.3

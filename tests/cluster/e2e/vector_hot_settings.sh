@@ -34,6 +34,8 @@
 #      all found (more than the cap the indexer's index does not hold yet).
 #   5. vhs_restart: 8 records found while hot; graceful stop, start: they and
 #      every earlier topic's records found as soon as the broker serves.
+#   6. vhs_alter: vector.field changed while records flow: records produced
+#      after the change are found by the new field at once.
 #
 # Usage: vector_hot_settings.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat, curl, jq; the fake_embedder example, from
@@ -156,6 +158,32 @@ expect "vhs_restart found after the restart" "$(wait_found vhs_restart r $R 30)"
 expect "vhs_trim found after the restart" "$(found vhs_trim t 50)" "50"
 expect "vhs_field found after the restart" "$(found vhs_field f $N)" "$N"
 expect "vhs_search found after the restart" "$(found vhs_search s $S)" "$S"
+
+echo "-- 6. vhs_alter: vector.field changed from \$.msg to \$.alt while records flow"
+# Up to v2.23.11 the produce path kept a topic's vector settings for 60 s
+# after a change: records produced meanwhile were embedded from the old field,
+# and the indexer took those vectors over.
+produce_alt() { # tag, count: the text under `alt`, something else under `msg`
+  seq 1 "$2" | while read -r i; do
+    printf '{"msg":"unrelated %s %d","alt":"%s"}\n' "$1" "$i" "$(text "$1" "$i" vhs_alter)"
+  done | timeout 60 kcat -P -b $B -t vhs_alter -p 0 -X acks=1 2>/dev/null
+}
+create vhs_alter 'vector.enabled=true,searchable=false,vector.field=$.msg'
+produce vhs_alter a $N json
+expect "found by \$.msg before the change" "$(wait_found vhs_alter a $N)" "$N"
+$K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name vhs_alter \
+  --add-config 'vector.field=$.alt' >/dev/null 2>&1
+sleep 1
+produce_alt b $N
+found_b() { local n=0 i r o
+  for i in $(seq 1 $N); do o=$((N + i - 1))
+    r=$(vsearch vhs_alter "$(text b "$i" vhs_alter)" 1 | jq -r '.results[0] | select(. != null) | select(.score < 0.0001) | .offset' 2>/dev/null)
+    [ "$r" = "$o" ] && n=$((n + 1))
+  done; echo $n; }
+f=0; for _ in $(seq 20); do f=$(found_b); [ "$f" = "$N" ] && break; sleep 1; done
+expect "records after the change found by \$.alt as soon as produced" "$f" "$N"
+expect "embedded by the indexer" "$(wait_vectors vhs_alter $((2 * N)) 240)" "$((2 * N))"
+expect "records after the change found by \$.alt (indexer's index)" "$(found_b)" "$N"
 
 expect "panics" "$(grep -c panicked "$LOG-server.log")" "0"
 if [ $fail = 0 ]; then echo "RESULT $LABEL: PASS"; else echo "RESULT $LABEL: FAIL"; exit 1; fi
