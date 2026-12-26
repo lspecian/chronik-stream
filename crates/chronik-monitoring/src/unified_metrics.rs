@@ -225,6 +225,7 @@ pub struct UnifiedMetrics {
     pub hot_vector_embedder_errors: AtomicU64,
     pub hot_vector_vectors_added: AtomicU64,   // Successfully indexed into hot HNSW
     pub hot_vector_evicted: AtomicU64,         // Evicted via cold-flush
+    pub hot_vector_dropped_full: AtomicU64,    // Dropped at the hard cap before the vector index held them
     pub hot_vector_searches: AtomicU64,
     pub hot_vector_search_latency_us_sum: AtomicU64,
     pub hot_vector_search_count: AtomicU64,
@@ -446,6 +447,7 @@ impl UnifiedMetrics {
             hot_vector_embedder_errors: AtomicU64::new(0),
             hot_vector_vectors_added: AtomicU64::new(0),
             hot_vector_evicted: AtomicU64::new(0),
+            hot_vector_dropped_full: AtomicU64::new(0),
             hot_vector_searches: AtomicU64::new(0),
             hot_vector_search_latency_us_sum: AtomicU64::new(0),
             hot_vector_search_count: AtomicU64::new(0),
@@ -1106,6 +1108,8 @@ impl UnifiedMetrics {
             self.hot_vector_vectors_added.load(Ordering::Relaxed)));
         output.push_str(&format!("chronik_hot_vector_vectors_total{{op=\"evicted\"}} {}\n",
             self.hot_vector_evicted.load(Ordering::Relaxed)));
+        output.push_str(&format!("chronik_hot_vector_vectors_total{{op=\"dropped_full\"}} {}\n",
+            self.hot_vector_dropped_full.load(Ordering::Relaxed)));
 
         let hv_count = self.hot_vector_search_count.load(Ordering::Relaxed);
         let hv_sum = self.hot_vector_search_latency_us_sum.load(Ordering::Relaxed);
@@ -1695,6 +1699,11 @@ impl MetricsRecorder {
     }
     pub fn record_hot_vector_evict(vectors: u64) {
         global_metrics().hot_vector_evicted.fetch_add(vectors, Ordering::Relaxed);
+    }
+    /// Vectors dropped at the hot index's hard cap that the vector index
+    /// did not hold yet: unsearchable until the indexer embeds them.
+    pub fn record_hot_vector_dropped_full(vectors: u64) {
+        global_metrics().hot_vector_dropped_full.fetch_add(vectors, Ordering::Relaxed);
     }
     pub fn record_hot_vector_search(duration: std::time::Duration) {
         let us = duration.as_micros() as u64;

@@ -36,11 +36,19 @@ pub struct QueryEmbeddingCache {
 }
 
 impl QueryEmbeddingCache {
-    /// The key a query's embedding by the default model is kept under. Every
-    /// reader must use it: the hot vector index was searched with the query
-    /// as typed, so a query with a capital letter found no hot vector.
-    pub fn key(query_text: &str) -> String {
-        query_text.trim().to_lowercase()
+    /// The key a query's embedding by `provider` is kept under. Every reader
+    /// must use it: the hot vector index was searched with the query as typed,
+    /// so a query with a capital letter found no hot vector. The provider is
+    /// part of it because topics may name different models, and a query is
+    /// embedded with its topic's.
+    pub fn key(provider: &dyn chronik_embeddings::EmbeddingProvider, query_text: &str) -> String {
+        format!(
+            "{}\x1f{}\x1f{}\x1f{}",
+            provider.name(),
+            provider.model(),
+            provider.dimensions(),
+            query_text.trim().to_lowercase()
+        )
     }
 
     /// Create a new cache with the given capacity and TTL.

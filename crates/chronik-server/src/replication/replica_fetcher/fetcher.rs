@@ -2558,7 +2558,7 @@ mod tests {
         index.register_topic(topic, HnswIndexConfig { dimensions: 2, ..Default::default() }).await;
         let hot = Arc::new(HotVectorIndex::new(HotVectorConfig {
             max_vectors_per_partition: 1000,
-            dimensions: 2,
+            hard_max_vectors_per_partition: 10_000,
             metric: HotDistanceMetric::Cosine,
         }));
         for p in [partition, 1] {

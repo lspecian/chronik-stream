@@ -555,6 +555,30 @@ struct ProduceRecord {
     value: Vec<u8>,
 }
 
+/// What the hot vector path embeds of a topic's records: the same as the
+/// indexer, from the topic's resolved vector config (topic settings over the
+/// server's `CHRONIK_EMBEDDING_*`).
+struct HotVectorTopic {
+    /// `vector.field`: `value`, `key` or a `$.json.path`.
+    field: String,
+    /// The topic's provider and model (`chronik_embeddings::shared_provider`).
+    embedder: Arc<dyn chronik_embeddings::EmbeddingProvider>,
+}
+
+impl HotVectorTopic {
+    /// None when the topic's vector config does not parse or names a provider
+    /// that cannot be built; the indexer logs why when it gets there.
+    fn of(topic: &str, config: &std::collections::HashMap<String, String>) -> Option<Self> {
+        let resolved = chronik_embeddings::VectorSearchConfig::from_topic_config(config)
+            .map_err(|e| debug!(topic, "hot vector path off: invalid vector config: {}", e))
+            .ok()?;
+        let embedder = chronik_embeddings::shared_provider(&resolved.embedding)
+            .map_err(|e| debug!(topic, "hot vector path off: no embedding provider: {}", e))
+            .ok()?;
+        Some(Self { field: resolved.field, embedder })
+    }
+}
+
 /// Produce handler metrics
 #[derive(Debug, Default)]
 pub struct ProduceMetrics {
@@ -672,11 +696,12 @@ pub struct ProduceHandler {
     /// Same shape, for `searchable.throttle.enabled`.
     search_throttle_cache: Arc<DashMap<String, (bool, std::time::Instant)>>,
     /// Same shape as `searchable_topic_cache`, for the hot-vector check.
-    /// Key: topic name, Value: (is_vector_hot_enabled, last_updated)
-    /// Without it, `is_topic_vector_enabled` hit the metadata store on EVERY
-    /// produce — a full `TopicMetadata` fetch and clone per batch, on the hot
-    /// path, to answer a question whose answer changes about never.
-    vector_topic_cache: Arc<DashMap<String, (bool, std::time::Instant)>>,
+    /// Key: topic name, Value: (what the hot path embeds of the topic, None
+    /// when nothing; last_updated). Without it, `hot_vector_topic` hit the
+    /// metadata store on EVERY produce — a full `TopicMetadata` fetch and
+    /// clone per batch, on the hot path, to answer a question whose answer
+    /// changes about never.
+    vector_topic_cache: Arc<DashMap<String, (Option<Arc<HotVectorTopic>>, std::time::Instant)>>,
     /// Hot path NRT search — in-memory Tantivy shadowing the WAL tail.
     /// Fire-and-forget from the produce path; never blocks acks.
     /// See `docs/ROADMAP_HOT_PATH.md` (HP-1.2).
@@ -2795,10 +2820,9 @@ impl ProduceHandler {
             record.map(|record| (record, ticket))
         });
         // HP-2.3: fire-and-forget enqueue into the hot vector batcher
-        let vectors = if self.is_topic_vector_enabled(topic).await {
-            Self::hot_vector_items(topic, partition, &records)
-        } else {
-            Vec::new()
+        let vectors = match self.hot_vector_topic(topic).await {
+            Some(embeds) => Self::hot_vector_items(topic, partition, &records, &embeds),
+            None => Vec::new(),
         };
         if text.is_some() || !vectors.is_empty() {
             self.hot_shadows.offer(
@@ -3573,8 +3597,9 @@ impl ProduceHandler {
         self.hot_vector_batcher = Some(slot);
     }
 
-    /// HP-2.3: Check whether a topic has vector search enabled AND the
-    /// hot-path (NRT) enqueue is enabled for it. Users opt out of the hot
+    /// HP-2.3: What the hot path embeds of a topic's records, when it has
+    /// vector search enabled AND the hot-path (NRT) enqueue is enabled for
+    /// it. Users opt out of the hot
     /// path per-topic via `vector.hot.enabled=false` — cold-path embedding
     /// still runs on the WalIndexer cadence. HP-2 follow-up B.
     ///
@@ -3587,29 +3612,31 @@ impl ProduceHandler {
     /// store, which fetches and clones a whole `TopicMetadata` to read two
     /// booleans that change roughly never. `is_topic_searchable` right next to
     /// it had been cached since v2.2.16; this one was simply missed.
-    async fn is_topic_vector_enabled(&self, topic: &str) -> bool {
+    async fn hot_vector_topic(&self, topic: &str) -> Option<Arc<HotVectorTopic>> {
         const CACHE_TTL_SECS: u64 = 60;
 
         if let Some(entry) = self.vector_topic_cache.get(topic) {
-            let (enabled, last_updated) = *entry;
+            let (embeds, last_updated) = &*entry;
             if last_updated.elapsed().as_secs() < CACHE_TTL_SECS {
-                return enabled;
+                return embeds.clone();
             }
         }
 
         match self.metadata_store.get_topic(topic).await {
             Ok(Some(meta)) => {
-                let enabled =
-                    meta.config.is_vector_enabled() && meta.config.is_vector_hot_enabled();
+                let embeds = (meta.config.is_vector_enabled() && meta.config.is_vector_hot_enabled())
+                    .then(|| HotVectorTopic::of(topic, &meta.config.config))
+                    .flatten()
+                    .map(Arc::new);
                 // Only cache a hit. Caching a miss would pin `false` for 60s
                 // against a topic that auto-create is about to bring into
                 // existence with vectors enabled — the same race
                 // `is_topic_searchable` avoids.
                 self.vector_topic_cache
-                    .insert(topic.to_string(), (enabled, std::time::Instant::now()));
-                enabled
+                    .insert(topic.to_string(), (embeds.clone(), std::time::Instant::now()));
+                embeds
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -3641,21 +3668,27 @@ impl ProduceHandler {
         );
     }
 
-    /// What the hot vector micro-batcher gets of a batch (the cold path
-    /// embeds from the WAL whatever never reaches it).
-    fn hot_vector_items(topic: &str, partition: i32, records: &[ProduceRecord]) -> Vec<PendingEmbed> {
+    /// What the hot vector micro-batcher gets of a batch: each record's text
+    /// as the topic's `vector.field` names it, for the topic's embedder, cut
+    /// to its input budget — what the indexer embeds of it (the cold path
+    /// embeds from the WAL whatever never reaches the hot index).
+    fn hot_vector_items(
+        topic: &str,
+        partition: i32,
+        records: &[ProduceRecord],
+        embeds: &HotVectorTopic,
+    ) -> Vec<PendingEmbed> {
         records
             .iter()
             .filter_map(|r| {
-                // For Phase 2 first pass the embedded text is the UTF-8 value.
-                // `vector.field` config support (key, JSON path) lands later.
-                // Binary payloads are skipped.
-                let text = std::str::from_utf8(&r.value).ok()?.to_string();
+                let mut text = chronik_embeddings::text_to_embed(&embeds.field, r.key.as_deref(), Some(&r.value))?;
+                chronik_embeddings::fit_input(embeds.embedder.as_ref(), &mut text);
                 Some(PendingEmbed {
                     topic: topic.to_string(),
                     partition,
                     offset: r.offset,
                     text,
+                    embedder: Arc::clone(&embeds.embedder),
                     produce_timestamp_ms: r.timestamp,
                 })
             })

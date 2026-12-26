@@ -41,7 +41,6 @@ mod txn_coordinator;  // ends transactions: markers, completion, timeouts
 mod transaction_index;     // EOS layer 6: per-partition LSO + aborted-txn tracking for read_committed
 mod committed_gate;  // the hot indexes get what a read_committed consumer is given
 mod watermark_flusher;     // v2.7.1: debounced metadata watermark flusher — fixes acks=1 stall under concurrent load
-mod hot_vector_adapter;  // HP-2.6: bridge HotVectorIndex → ColdFlushListener
 mod pipelined_connection;  // v2.2.9: Async request pipelining for leader forwarding
 mod storage;
 mod consumer_group;
@@ -1066,6 +1065,43 @@ fn wire_agent_memory(state: unified_api::UnifiedApiState) -> unified_api::Unifie
     state
 }
 
+/// Start the hot vector batcher (HP-2.x) and hand the hot vector index to the
+/// indexer, which reuses its vectors and evicts those its own vector index
+/// holds, and to the Unified API, which merges it into searches. Each record
+/// is embedded with its topic's provider and model (as the indexer and queries
+/// do), so this needs no server-wide provider; the batch size and window
+/// follow the server's provider kind.
+async fn wire_hot_vectors(
+    server: &IntegratedKafkaServer,
+    wal_indexer: &Arc<chronik_storage::wal_indexer::WalIndexer>,
+    unified_state: unified_api::UnifiedApiState,
+) -> unified_api::UnifiedApiState {
+    use chronik_columnar::hot_vector_batcher::{MicroBatcherConfig, ProviderKind};
+    let (Some(hot_vec_idx), Some(slot)) = (server.get_hot_vector_index(), server.get_hot_vector_batcher_slot()) else {
+        return unified_state;
+    };
+    let provider_kind = match chronik_embeddings::EmbeddingModelConfig::from_env().provider {
+        chronik_embeddings::config::EmbeddingProvider::OpenAI => ProviderKind::OpenAi,
+        _ => ProviderKind::Local,
+    };
+    let cfg = match provider_kind {
+        ProviderKind::OpenAi => MicroBatcherConfig::openai_defaults(),
+        ProviderKind::Local => MicroBatcherConfig::local_defaults(),
+    }
+    .with_env_overrides(provider_kind);
+    info!(
+        "HP-2.x: starting hot vector batcher (batch={}, window_ms={})",
+        cfg.batch_size,
+        cfg.window.as_millis() as u64
+    );
+    let (handle, _worker) = chronik_columnar::hot_vector_batcher::start(cfg, Arc::clone(&hot_vec_idx));
+    if slot.set(handle).is_err() {
+        warn!("HP-2.x: hot vector batcher slot already populated (unexpected)");
+    }
+    wal_indexer.set_hot_vector_index(Arc::clone(&hot_vec_idx)).await;
+    unified_state.with_hot_vector_index(hot_vec_idx)
+}
+
 fn try_create_embedding_cache() -> Option<Arc<chronik_columnar::QueryEmbeddingCache>> {
     let enabled = std::env::var("CHRONIK_EMBEDDING_CACHE_ENABLED")
         .map(|v| v.to_lowercase() != "false" && v != "0")
@@ -1468,47 +1504,7 @@ async fn run_cluster_mode(
         wal_indexer.set_hot_buffer(hb.clone()).await;
         unified_state = unified_state.with_hot_buffer(hb.clone());
     }
-    // HP-2.6/2.8: Build the micro-batcher once we have an embedder, populate
-    // the shared slot, wire the hot vector index into WalIndexer for
-    // eviction, and expose it to the unified API for query-time merge.
-    if let (Some(provider), Some(hot_vec_idx), Some(slot)) = (
-        embedder.as_ref(),
-        server.get_hot_vector_index(),
-        server.get_hot_vector_batcher_slot(),
-    ) {
-        use chronik_columnar::hot_vector_batcher::{MicroBatcherConfig, ProviderKind};
-        let provider_kind = match provider.name() {
-            "openai" => ProviderKind::OpenAi,
-            _ => ProviderKind::Local,
-        };
-        let cfg = match provider_kind {
-            ProviderKind::OpenAi => MicroBatcherConfig::openai_defaults(),
-            ProviderKind::Local => MicroBatcherConfig::local_defaults(),
-        }
-        .with_env_overrides(provider_kind);
-        info!(
-            "HP-2.x: starting hot vector batcher (provider={}, batch={}, window_ms={})",
-            provider.name(),
-            cfg.batch_size,
-            cfg.window.as_millis() as u64
-        );
-        let (handle, _worker) = chronik_columnar::hot_vector_batcher::start(
-            cfg,
-            Arc::clone(provider),
-            Arc::clone(&hot_vec_idx),
-        );
-        if slot.set(handle).is_err() {
-            warn!("HP-2.x: hot vector batcher slot already populated (unexpected)");
-        }
-        // Cold-flush eviction adapter
-        let adapter = crate::hot_vector_adapter::HotVectorColdFlushAdapter::new(
-            Arc::clone(&hot_vec_idx),
-        );
-        wal_indexer.set_cold_flush_listener(adapter).await;
-        // HP-2 follow-up A: cold embedding pipeline reuses hot-cached vectors.
-        wal_indexer.set_hot_vector_index(Arc::clone(&hot_vec_idx)).await;
-        unified_state = unified_state.with_hot_vector_index(hot_vec_idx);
-    }
+    unified_state = wire_hot_vectors(&server, &wal_indexer, unified_state).await;
     if let Some(cache) = try_create_embedding_cache() {
         unified_state = unified_state.with_embedding_cache(cache);
     }
@@ -1762,44 +1758,7 @@ async fn run_single_node_mode(
             wal_indexer.set_hot_buffer(hb.clone()).await;
             unified_state = unified_state.with_hot_buffer(hb.clone());
         }
-        // HP-2.x: Hot vector batcher + cold-flush adapter + unified state wiring.
-        if let (Some(provider), Some(hot_vec_idx), Some(slot)) = (
-            embedder.as_ref(),
-            server.get_hot_vector_index(),
-            server.get_hot_vector_batcher_slot(),
-        ) {
-            use chronik_columnar::hot_vector_batcher::{MicroBatcherConfig, ProviderKind};
-            let provider_kind = match provider.name() {
-                "openai" => ProviderKind::OpenAi,
-                _ => ProviderKind::Local,
-            };
-            let cfg = match provider_kind {
-                ProviderKind::OpenAi => MicroBatcherConfig::openai_defaults(),
-                ProviderKind::Local => MicroBatcherConfig::local_defaults(),
-            }
-            .with_env_overrides(provider_kind);
-            info!(
-                "HP-2.x: starting hot vector batcher (provider={}, batch={}, window_ms={})",
-                provider.name(),
-                cfg.batch_size,
-                cfg.window.as_millis() as u64
-            );
-            let (handle, _worker) = chronik_columnar::hot_vector_batcher::start(
-                cfg,
-                Arc::clone(provider),
-                Arc::clone(&hot_vec_idx),
-            );
-            if slot.set(handle).is_err() {
-                warn!("HP-2.x: hot vector batcher slot already populated (unexpected)");
-            }
-            let adapter = crate::hot_vector_adapter::HotVectorColdFlushAdapter::new(
-                Arc::clone(&hot_vec_idx),
-            );
-            wal_indexer.set_cold_flush_listener(adapter).await;
-            // HP-2 follow-up A: cold embedding pipeline reuses hot-cached vectors.
-            wal_indexer.set_hot_vector_index(Arc::clone(&hot_vec_idx)).await;
-            unified_state = unified_state.with_hot_vector_index(hot_vec_idx);
-        }
+        unified_state = wire_hot_vectors(&server, &wal_indexer, unified_state).await;
         if let Some(cache) = try_create_embedding_cache() {
             unified_state = unified_state.with_embedding_cache(cache);
         }
