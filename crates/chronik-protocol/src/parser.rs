@@ -833,7 +833,8 @@ pub fn supported_api_versions() -> HashMap<ApiKey, VersionRange> {
     // NOT advertised: only the catch-all answers it, and that body does not match
     // this API's response schema. See the note above supported_api_versions.
     // versions.insert(ApiKey::AlterReplicaLogDirs, VersionRange { min: 0, max: 0 });
-    versions.insert(ApiKey::DescribeLogDirs, VersionRange { min: 0, max: 0 });
+    // v4 carries the log directory's total and usable bytes.
+    versions.insert(ApiKey::DescribeLogDirs, VersionRange { min: 0, max: 4 });
     versions.insert(ApiKey::SaslAuthenticate, VersionRange { min: 0, max: 2 });
     // CreatePartitions: implemented v0-v1 (non-flexible; v2 adds flexible encoding).
     versions.insert(ApiKey::CreatePartitions, VersionRange { min: 0, max: 1 });

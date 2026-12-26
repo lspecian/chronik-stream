@@ -99,6 +99,7 @@ chrono = { workspace = true }
 futures = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 async-trait = { workspace = true }
+libc = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 crc32fast = "1.4"  # CRC32 checksums for WAL replication frames

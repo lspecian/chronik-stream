@@ -106,7 +106,25 @@ pub struct ProtocolHandler {
     /// catalog leader); transaction requests are then refused with
     /// NOT_COORDINATOR so the client finds the coordinator.
     coordinator_elsewhere: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// What DescribeLogDirs answers: the node's data directory, its space,
+    /// and the bytes of each partition it holds. Set by the server once its
+    /// storage is up; until then (and in this crate's tests) the answer lists
+    /// no log directory.
+    log_dirs: std::sync::OnceLock<LogDirsSource>,
 }
+
+/// Describes this broker's log directory for DescribeLogDirs: given the
+/// topics and partitions asked for (`None`: all), the directories with what
+/// each holds of them. Partitions the broker holds no copy of are left out,
+/// as Kafka does.
+pub type LogDirsSource = Arc<
+    dyn Fn(
+            Option<Vec<crate::describe_log_dirs_types::DescribeLogDirsTopic>>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<crate::describe_log_dirs_types::DescribeLogDirsResult>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 /// See [`ProtocolHandler::set_topic_config_check`].
 pub type TopicConfigCheck =
@@ -217,6 +235,7 @@ impl ProtocolHandler {
             topic_defaults: TopicDefaults::default(),
             topic_config_check: None,
             coordinator_elsewhere: None,
+            log_dirs: std::sync::OnceLock::new(),
         }
     }
 
@@ -234,6 +253,7 @@ impl ProtocolHandler {
             topic_defaults: TopicDefaults::default(),
             topic_config_check: None,
             coordinator_elsewhere: None,
+            log_dirs: std::sync::OnceLock::new(),
         }
     }
 
@@ -254,6 +274,7 @@ impl ProtocolHandler {
             topic_defaults: TopicDefaults::default(),
             topic_config_check: None,
             coordinator_elsewhere: None,
+            log_dirs: std::sync::OnceLock::new(),
         }
     }
 
@@ -276,6 +297,7 @@ impl ProtocolHandler {
             topic_defaults: TopicDefaults::default(),
             topic_config_check: None,
             coordinator_elsewhere: None,
+            log_dirs: std::sync::OnceLock::new(),
         }
     }
 
@@ -296,6 +318,12 @@ impl ProtocolHandler {
     pub fn with_coordinator_check(mut self, elsewhere: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.coordinator_elsewhere = Some(elsewhere);
         self
+    }
+
+    /// Where DescribeLogDirs gets its answer (see [`LogDirsSource`]). Only the
+    /// first call has an effect.
+    pub fn set_log_dirs(&self, source: LogDirsSource) {
+        let _ = self.log_dirs.set(source);
     }
 
     fn coordinator_is_elsewhere(&self) -> bool {
@@ -2631,143 +2659,27 @@ impl ProtocolHandler {
         header: RequestHeader,
         body: &mut Bytes,
     ) -> Result<Response> {
-        use crate::describe_log_dirs_types::{
-            DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeLogDirsResult,
-            DescribeLogDirsTopicResult, DescribeLogDirsPartitionResult, error_codes
-        };
+        use crate::describe_log_dirs_types::{DescribeLogDirsRequest, DescribeLogDirsResponse, error_codes};
         use crate::parser::Decoder;
 
-        tracing::info!("Handling DescribeLogDirs request v{}", header.api_version);
-
         let mut decoder = Decoder::new(body);
-
-        // Decode request
         let request = DescribeLogDirsRequest::decode(&mut decoder, header.api_version)?;
 
-        tracing::debug!("DescribeLogDirs request - topics: {:?}", request.topics.as_ref().map(|t| t.len()));
-
-        // Use default data directory path (ProtocolHandler doesn't have access to config)
-        let data_dir_str = "/data".to_string();
-
-        // Calculate actual disk usage
-        let (total_bytes, usable_bytes) = if let Ok(metadata) = std::fs::metadata(&data_dir_str) {
-            // Try to get filesystem stats
-            #[cfg(unix)]
-            {
-                
-                let total = metadata.len() as i64;
-                // On Unix, we can get more accurate disk space info
-                // For now, use a simple heuristic
-                (total, total / 2) // Assume 50% available
-            }
-            #[cfg(not(unix))]
-            {
-                (1_000_000_000, 500_000_000) // 1GB total, 500MB available as default
-            }
-        } else {
-            (1_000_000_000, 500_000_000) // Default values
+        // The server's storage answers: each partition's stored bytes on this
+        // node and the data directory's filesystem space. Up to v2.23.11 this
+        // named "/data" whatever the data directory was, gave the size of the
+        // directory's inode (4096) as its total and half of it as usable, and
+        // summed the raw segments the metadata recorded as a partition's size.
+        let results = match self.log_dirs.get() {
+            Some(source) => source(request.topics).await,
+            None => Vec::new(),
         };
-
-        // Build response based on requested topics
-        let mut topics_result = Vec::new();
-
-        if let Some(requested_topics) = &request.topics {
-            // Return info for specific topics
-            for topic_req in requested_topics {
-                let mut partitions_result = Vec::new();
-
-                for partition in &topic_req.partitions {
-                    // Get partition size from metadata store if available
-                    let (size, offset_lag) = if let Some(ref metadata_store) = self.metadata_store {
-                        // Get segments for this partition to calculate size
-                        match metadata_store.list_segments(&topic_req.topic, Some(*partition as u32)).await {
-                            Ok(segments) => {
-                                let total_size: i64 = segments.iter()
-                                    .map(|s| s.size.max(0)) // stored bytes of each raw segment the node holds
-                                    .sum();
-                                (total_size, 0) // offset_lag is 0 (no replication lag)
-                            }
-                            Err(_) => (0, 0)
-                        }
-                    } else {
-                        (0, 0)
-                    };
-
-                    partitions_result.push(DescribeLogDirsPartitionResult {
-                        partition: *partition,
-                        size,
-                        offset_lag,
-                        is_future_key: false,
-                    });
-                }
-
-                topics_result.push(DescribeLogDirsTopicResult {
-                    topic: topic_req.topic.clone(),
-                    partitions: partitions_result,
-                });
-            }
-        } else {
-            // Return info for ALL topics
-            if let Some(ref metadata_store) = self.metadata_store {
-                match metadata_store.list_topics().await {
-                    Ok(topics) => {
-                        for topic_meta in topics {
-                            let mut partitions_result = Vec::new();
-
-                            // Get all partitions for this topic
-                            for partition_idx in 0..topic_meta.config.partition_count {
-                                if let Ok(segments) = metadata_store.list_segments(&topic_meta.name, Some(partition_idx)).await {
-                                    let total_size: i64 = segments.iter()
-                                        .map(|s| s.size.max(0)) // stored bytes of each raw segment the node holds
-                                        .sum();
-
-                                    partitions_result.push(DescribeLogDirsPartitionResult {
-                                        partition: partition_idx as i32,
-                                        size: total_size,
-                                        offset_lag: 0,
-                                        is_future_key: false,
-                                    });
-                                }
-                            }
-
-                            if !partitions_result.is_empty() {
-                                topics_result.push(DescribeLogDirsTopicResult {
-                                    topic: topic_meta.name,
-                                    partitions: partitions_result,
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to list topics for DescribeLogDirs: {}", e);
-                    }
-                }
-            }
-        }
-
-        // Build result for the single log directory
-        let result = DescribeLogDirsResult {
-            error_code: error_codes::NONE,
-            log_dir: data_dir_str,
-            topics: topics_result,
-            total_bytes,
-            usable_bytes,
-        };
-
         let response = DescribeLogDirsResponse {
             throttle_time_ms: 0,
             error_code: error_codes::NONE,
-            results: vec![result],
+            results,
         };
-
-        tracing::info!("DescribeLogDirs response - {} log dirs, {} topics",
-            response.results.len(),
-            response.results.iter().map(|r| r.topics.len()).sum::<usize>()
-        );
-
-        // Encode response
         let body_bytes = response.encode_to_bytes(header.api_version)?;
-
         Ok(Self::make_response(&header, ApiKey::DescribeLogDirs, body_bytes.freeze()))
     }
 

@@ -131,6 +131,11 @@ impl KafkaProtocolHandler {
         })
     }
 
+    /// What DescribeLogDirs answers with (the node's storage).
+    pub fn set_log_dirs(&self, source: chronik_protocol::handler::LogDirsSource) {
+        self.protocol_handler.set_log_dirs(source);
+    }
+
     /// Who coordinates consumer groups and transactional ids (cluster catalog).
     pub fn set_group_coordination(&self, coordination: Arc<dyn crate::consumer_group::Coordination>) {
         self.group_manager.set_coordination(coordination);
