@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A topic deleted and created again at once could lose records of the new topic, or give them the wrong offsets.** Each node removes a deleted topic's data (WAL, archives, Parquet, vectors, hot indexes, recorded offsets) by name, in the background, after the catalog applied the deletion; the topic created again under the name was served as soon as its creation was applied, with nothing ordering the two. On one node, 200 partitions deleted, created again and written at once from one client: 145 of them started at the old topic's end offset instead of 0 (their first write read the old archive's end before the purge removed it). On three nodes, 4,000 of 240,000 acknowledged records of the new topic were gone, and no partition started at 0 on any node. A deleted topic's name is now held on each node from the moment the catalog applies the deletion (on the raft thread, so before any later entry can create it again) until that node's purge has finished (`topic_purges.rs`); produce, DeleteRecords, fetch and the replica fetcher wait for it, at most 5 s, and then answer the retriable `UNKNOWN_TOPIC_OR_PARTITION`. The replica fetcher leaves such a topic out of its plan and reads its positions again once a purge has finished, and the purge drops what readers cached of the old topic while it ran. Tests: `tests/cluster/e2e/topic_recreate.sh` (single node, also across a restart), `topic_recreate_cluster.sh`.
+
 ## [2.23.11] - 2026-12-25
 
 ### Added

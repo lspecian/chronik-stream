@@ -410,6 +410,10 @@ impl IntegratedKafkaServerBuilder {
         let store = self.catalog_store.clone().context("catalog store not initialized")?;
         let bus = self.metadata_event_bus.clone().context("metadata_event_bus not initialized")?;
         let mut changes = catalog.subscribe();
+        // Subscribed first: every deletion held from here on reaches the loop
+        // below, which releases it (see `topic_purges`).
+        let purges = catalog.topic_purges();
+        purges.listening();
         tokio::spawn(async move {
             use chronik_common::metadata::catalog::CatalogChange;
             use crate::metadata_events::MetadataEvent as ServerEvent;
@@ -419,11 +423,16 @@ impl IntegratedKafkaServerBuilder {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         // Missed changes: tell listeners to re-read everything.
                         warn!("Catalog change listener lagged by {}; re-announcing the catalog", n);
+                        purges.announcements_lost();
                         CatalogChange::Reset
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
                 store.handle_change(&change).await;
+                if let CatalogChange::TopicDeleted(name) = &change {
+                    // Its purge, started by that, holds the name itself now.
+                    purges.deletion_handled(name);
+                }
                 let events: Vec<ServerEvent> = {
                     let state = catalog.read();
                     let assignment_event = |topic: &str, partition: u32| {
@@ -2016,13 +2025,30 @@ impl IntegratedKafkaServerBuilder {
             columnar: self.wal_indexer.clone(),
             metadata: metadata.clone(),
         };
+        // Writers and readers of a topic wait while this node purges it, so a
+        // topic created again under the name is not touched before (see
+        // `topic_purges`).
+        let purges = self.cluster_catalog.as_ref().map(|c| c.topic_purges());
+        if let (Some(purges), Some(handler)) = (&purges, &self.produce_handler_base) {
+            handler.attach_topic_purges(purges.clone());
+        }
         let runtime = tokio::runtime::Handle::current();
 
         let on_delete = purge.clone();
+        let bus = self.metadata_event_bus.clone();
         metadata.on_topic_deleted(Arc::new(move |topic: String| {
             let purge = on_delete.clone();
+            let bus = bus.clone();
+            // Taken here, before the bridge releases the deletion it handles.
+            let held = purges.as_ref().map(|p| p.purging(&topic));
             runtime.spawn(async move {
                 purge.purge_topic(&topic).await;
+                drop(held);
+                // The replica fetcher left a topic created again under the
+                // name out of its plan while this ran: plan again.
+                if let Some(bus) = bus {
+                    bus.publish(crate::metadata_events::MetadataEvent::TopicCreated);
+                }
             });
         }));
         info!("✅ Topic deletion cleanup wired (archive, WAL, offsets, epochs)");
