@@ -101,8 +101,15 @@ expect "_value unchanged" "$(grep -c -F "\"v\":\"$want\"" <<<"$r")" "1"
 plan=$(curl -s -m 30 -X POST localhost:6092/_sql/explain -H 'Content-Type: application/json' \
   -d "{\"query\":\"SELECT COUNT(*) FROM ${V}_cold WHERE severity = 'ERROR'\"}")
 scan=$(grep -oE '(ParquetExec|DataSourceExec)[^\\]*' <<<"$plan" | head -1)
-echo "  cold scan: ${scan:0:220}"
-expect "the cold scan reads severity only" "$(grep -c 'projection=\[severity\]' <<<"$scan")" "1"
+# The scan reads the columns it outputs plus those its predicate needs. With
+# the filter applied while decoding (#267) it outputs none (no projection is
+# printed) and reads severity for the predicate; without, it outputs severity.
+proj=$(grep -oE 'projection=\[[^]]*\]' <<<"$scan" | head -1)
+pcols=$(grep -oE ', predicate=[^,]*' <<<"$scan" | head -1 | grep -oE '[A-Za-z_]+@[0-9]+' | sed 's/@.*//' | sort -u | tr '\n' ' ')
+echo "  cold scan: ${proj:-no projection}, predicate columns: ${pcols:-none}"
+reads_only=0
+case "$proj" in ""|"projection=[severity]") [ "$pcols" = "severity " ] && reads_only=1 ;; esac
+expect "the cold scan reads severity only" "$reads_only" "1"
 
 panics=$(grep -c panicked "$LOG-server.log")
 expect "panics" "$panics" "0"
