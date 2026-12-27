@@ -41,8 +41,12 @@ pub fn used() -> u64 {
 }
 
 /// Reserve `bytes` for a build in memory, or `None` (build on disk) when they
-/// do not fit.
+/// do not fit, or while the process is short of memory
+/// ([`crate::memory_pressure::high`]).
 pub fn reserve(bytes: u64) -> Option<BuildReservation> {
+    if crate::memory_pressure::high() {
+        return None;
+    }
     reserve_in(&BUDGET, bytes)
 }
 
@@ -84,8 +88,14 @@ impl std::fmt::Debug for Budget {
     }
 }
 
-/// The memory this process may use: the machine's, or its cgroup's limit
-/// when lower (a container).
+/// The memory this process may use: the machine's, or the lowest limit of
+/// its cgroup and the cgroups above it when lower (a container, a systemd
+/// unit with `MemoryMax`).
+///
+/// Up to v2.23.11 only the root of the cgroup tree was read. A container
+/// sees its own cgroup there, but a service on a host does not: under
+/// `MemoryMax=8G` every budget derived from this was a share of the whole
+/// machine (251 GB on the test host), and the broker was killed (#275).
 pub fn memory_limit() -> Option<u64> {
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
         s.lines()
@@ -93,14 +103,54 @@ pub fn memory_limit() -> Option<u64> {
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
             .map(|kb| kb * 1024)
     });
-    let cgroup = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .and_then(|v| v.trim().parse::<u64>().ok()); // "max" (no limit) does not parse
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|own| cgroup_limit(&own, |p| std::fs::read_to_string(p).ok()));
     match (machine, cgroup) {
         (Some(m), Some(c)) => Some(m.min(c)),
         (m, c) => m.or(c),
     }
+}
+
+/// The lowest memory limit on the way from the process's cgroup (`own`, the
+/// text of `/proc/self/cgroup`) up to the root, `read` giving a file's text.
+/// cgroup v2 (`0::/path`) reads `memory.max`, v1 (`N:memory:/path`)
+/// `memory.limit_in_bytes`; "max" and v1's huge "no limit" value do not count.
+fn cgroup_limit(own: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let (root, file, path) = own.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (id, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
+        if id == "0" && controllers.is_empty() {
+            Some(("/sys/fs/cgroup", "memory.max", path))
+        } else if controllers.split(',').any(|c| c == "memory") {
+            Some(("/sys/fs/cgroup/memory", "memory.limit_in_bytes", path))
+        } else {
+            None
+        }
+    })?;
+    let mut lowest: Option<u64> = None;
+    let mut dir = path.trim_end_matches('/').to_string();
+    loop {
+        let limit = read(&format!("{root}{dir}/{file}"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v < (1u64 << 62));
+        if let Some(limit) = limit {
+            lowest = Some(lowest.map_or(limit, |l| l.min(limit)));
+        }
+        match dir.rfind('/') {
+            Some(i) => dir.truncate(i),
+            None => break,
+        }
+        if dir.is_empty() {
+            // The root itself, read last.
+            let limit = read(&format!("{root}/{file}")).and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v < (1u64 << 62));
+            if let Some(limit) = limit {
+                lowest = Some(lowest.map_or(limit, |l| l.min(limit)));
+            }
+            break;
+        }
+    }
+    lowest
 }
 
 #[cfg(test)]
@@ -126,6 +176,34 @@ mod tests {
     #[test]
     fn a_zero_budget_builds_everything_on_disk() {
         assert!(reserve_in(budget(0), 1).is_none());
+    }
+
+    #[test]
+    fn a_service_limit_is_found_below_the_root() {
+        let files = std::collections::HashMap::from([
+            ("/sys/fs/cgroup/system.slice/chronik.service/memory.max", "8589934592\n"),
+            ("/sys/fs/cgroup/system.slice/memory.max", "max\n"),
+        ]);
+        let read = |p: &str| files.get(p).map(|v| v.to_string());
+        assert_eq!(cgroup_limit("0::/system.slice/chronik.service\n", read), Some(8 << 30));
+        // A lower limit further up wins.
+        let files = std::collections::HashMap::from([
+            ("/sys/fs/cgroup/a/b/memory.max", "8589934592\n"),
+            ("/sys/fs/cgroup/a/memory.max", "4294967296\n"),
+        ]);
+        let read = |p: &str| files.get(p).map(|v| v.to_string());
+        assert_eq!(cgroup_limit("0::/a/b\n", read), Some(4 << 30));
+        // A container sees its own cgroup as the root.
+        let files = std::collections::HashMap::from([("/sys/fs/cgroup/memory.max", "2147483648\n")]);
+        let read = |p: &str| files.get(p).map(|v| v.to_string());
+        assert_eq!(cgroup_limit("0::/\n", read), Some(2 << 30));
+        // cgroup v1, unlimited ("no limit" is a huge number).
+        let files = std::collections::HashMap::from([
+            ("/sys/fs/cgroup/memory/docker/x/memory.limit_in_bytes", "9223372036854771712\n"),
+        ]);
+        let read = |p: &str| files.get(p).map(|v| v.to_string());
+        assert_eq!(cgroup_limit("12:memory:/docker/x\n4:cpu,cpuacct:/docker/x\n", read), None);
+        assert_eq!(cgroup_limit("0::/user.slice\n", |_| None), None);
     }
 
     #[test]

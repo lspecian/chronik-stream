@@ -26,10 +26,9 @@ use crate::txn_state::CommittedView;
 use chronik_common::{Result, Error};
 use chronik_common::metadata::traits::{MetadataStore, SegmentMetadata as MetadataSegmentMetadata};
 use chronik_columnar::{
-    ParquetSegmentWriter,
     ColumnarConfig,
     PartitioningStrategy,
-    converter::{RecordBatchConverter, KafkaRecord},
+    converter::KafkaRecord,
     json_schema::InferredJsonSchema,
     HotDataBuffer,
     VectorIndexManager, VectorIndexConfig, HnswIndexConfig, EmbeddingPipeline,
@@ -228,6 +227,18 @@ pub struct IndexingStats {
 
     /// Duration of indexing run (milliseconds)
     pub duration_ms: u64,
+}
+
+impl IndexingStats {
+    /// Add what one segment's pass counted.
+    fn add(&mut self, other: &IndexingStats) {
+        self.segments_processed += other.segments_processed;
+        self.records_indexed += other.records_indexed;
+        self.indexes_created += other.indexes_created;
+        self.errors += other.errors;
+        self.bytes_read += other.bytes_read;
+        self.bytes_written += other.bytes_written;
+    }
 }
 
 /// Partitions whose unarchived backlog is pressing (their hot index is
@@ -1243,15 +1254,26 @@ impl WalIndexer {
             // freshness is unchanged.
             let idle_between_runs = Duration::from_secs(config.interval_secs);
             let mut first_run = true;
+            // Segments sealed at the decoded size the indexer's memory allows
+            // (#275); the WAL wakes it when one is.
+            chronik_wal::expansion::set_seal_decoded_bytes(crate::indexer_memory::seal_decoded_bytes());
+            info!(
+                memory_budget = crate::indexer_memory::limit(),
+                seal_decoded_bytes = crate::indexer_memory::seal_decoded_bytes(),
+                "WAL indexer memory"
+            );
 
             loop {
                 if !first_run {
                     // A partition under pressure (request_indexing) cuts the
                     // idle short: records it has not archived are about to
-                    // become unsearchable, which outweighs the headroom.
+                    // become unsearchable, which outweighs the headroom. So
+                    // does a segment sealed by size: records are arriving
+                    // faster than they are archived (#275).
                     tokio::select! {
                         _ = tokio::time::sleep(idle_between_runs) => {}
                         _ = PRESSURE.wake.notified() => {}
+                        _ = chronik_wal::expansion::SEALED.notified() => {}
                     }
                 }
                 first_run = false;
@@ -1402,11 +1424,32 @@ impl WalIndexer {
         let window = Self::archive_build_concurrency();
         let mut picked: Vec<String> = first.clone();
         let mut queue: std::collections::VecDeque<String> = first.into();
-        let mut ahead: std::collections::VecDeque<(String, Option<tokio::task::JoinHandle<Option<PreparedSegment>>>)> =
+        #[allow(clippy::type_complexity)] // a segment, its preparation and its memory
+        let mut ahead: std::collections::VecDeque<(
+            String,
+            Option<tokio::task::JoinHandle<Option<PreparedSegment>>>,
+            tokio::sync::OwnedSemaphorePermit,
+        )> =
             std::collections::VecDeque::new();
+        // Partitions are published at once, each in offset order (`lanes`):
+        // a segment starts once it is the oldest waiting of its partition and
+        // that partition has none in flight. One at a time for the whole node,
+        // a backlog of nine 1 GB segments took 25 s each to reach Parquet, one
+        // after another, with most cores idle (#275).
+        let lanes = window;
+        let mut running = futures::stream::FuturesUnordered::new();
+        let mut busy: HashSet<Option<(String, i32)>> = HashSet::new();
         let mut processed = 0usize;
         loop {
-            while ahead.len() < window {
+            while ahead.len() + running.len() < window {
+                // What archiving it will hold, reserved before it is read; it
+                // waits while that does not fit (`indexer_memory`).
+                let Some(next) = queue.front() else { break };
+                let size = segment_sizes.get(next).copied().unwrap_or(0);
+                let topic = Self::segment_partition(next).map(|(t, _)| t).unwrap_or_default();
+                let Some(memory) = crate::indexer_memory::try_reserve(crate::indexer_memory::estimate(&topic, size)) else {
+                    break;
+                };
                 let Some(segment) = queue.pop_front() else { break };
                 let prepare = (window > 1).then(|| {
                     tokio::spawn(Self::prepare_segment(
@@ -1417,7 +1460,7 @@ impl WalIndexer {
                         committed.clone(),
                     ))
                 });
-                ahead.push_back((segment, prepare));
+                ahead.push_back((segment, prepare, memory));
             }
             if queue.is_empty() && picked.len() < config.max_segments_per_run {
                 let more = Self::pick_segments(
@@ -1431,35 +1474,56 @@ impl WalIndexer {
                     continue;
                 }
             }
-            let Some((segment_id, prepare)) = ahead.pop_front() else { break };
-            let prepared = match prepare {
-                Some(handle) => handle.await.ok().flatten(),
-                None => None,
-            };
-            if processed > 0 && config.segment_pause_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(config.segment_pause_ms)).await;
+            let mut seen = HashSet::new();
+            let mut i = 0;
+            while i < ahead.len() && running.len() < lanes {
+                let lane = Self::segment_partition(&ahead[i].0);
+                if busy.contains(&lane) || !seen.insert(lane.clone()) {
+                    i += 1;
+                    continue;
+                }
+                let Some((segment, prepare, memory)) = ahead.remove(i) else { break };
+                busy.insert(lane);
+                let pause = processed > 0 && config.segment_pause_ms > 0;
+                processed += 1;
+                running.push(async move {
+                    let prepared = match prepare {
+                        Some(handle) => handle.await.ok().flatten(),
+                        None => None,
+                    };
+                    if pause {
+                        tokio::time::sleep(Duration::from_millis(config.segment_pause_ms)).await;
+                    }
+                    let mut stats = IndexingStats::default();
+                    let result = Self::index_segment(
+                        config,
+                        wal_manager,
+                        object_store,
+                        segment_index,
+                        metadata_store,
+                        vector_index_manager,
+                        &segment,
+                        &mut stats,
+                        is_leader,
+                        hot_buffer,
+                        replication_progress,
+                        cold_flush_listener,
+                        hot_vector_index,
+                        hot_archive_source,
+                        prepared,
+                        committed,
+                    )
+                    .await;
+                    drop(memory);
+                    (segment, stats, result)
+                });
             }
-            processed += 1;
+            let Some((segment_id, segment_stats, result)) = futures::StreamExt::next(&mut running).await else { break };
+            busy.remove(&Self::segment_partition(&segment_id));
             let segment_id = &segment_id;
-            let errors_before = stats.errors;
-            match Self::index_segment(
-                config,
-                wal_manager,
-                object_store,
-                segment_index,
-                metadata_store,
-                vector_index_manager,
-                segment_id,
-                &mut stats,
-                is_leader,
-                hot_buffer,
-                replication_progress,
-                cold_flush_listener,
-                hot_vector_index,
-                hot_archive_source,
-                prepared,
-                committed,
-            ).await {
+            let clean = segment_stats.errors == 0;
+            stats.add(&segment_stats);
+            match result {
                 Ok(Indexed::Held { range, why, stable_end }) => {
                     // Not a failure and not done: it stays sealed in the WAL
                     // (served and replicated from there) and is looked at
@@ -1489,7 +1553,7 @@ impl WalIndexer {
                     debug!(segment = %segment_id, "Successfully indexed segment");
                     // Record only fully clean passes: a segment whose upload or
                     // Parquet write failed must be retried on the next run.
-                    if stats.errors == errors_before {
+                    if clean {
                         // The held segments archived with it are done too.
                         let mut finished: Vec<(String, u64)> = Vec::new();
                         {
@@ -2100,15 +2164,24 @@ impl WalIndexer {
     fn decode_segment(records: Vec<WalRecord>) -> Result<(HashMap<TopicPartition, Vec<CanonicalRecord>>, usize)> {
         let mut tp_records: HashMap<TopicPartition, Vec<CanonicalRecord>> = HashMap::new();
         let mut count = 0;
+        // Bytes read and what they decoded to, per topic: the ratio the WAL
+        // seals segments by and the indexer reserves memory by (#275).
+        let mut sizes: HashMap<String, (u64, u64)> = HashMap::new();
         for record in records {
             match record {
                 WalRecord::V2 { topic, partition, flags, canonical_data, .. } => {
                     let canonical_record = CanonicalRecord::from_wal_payload(flags, &canonical_data)
                         .map_err(|e| Error::Internal(format!("Failed to decode WAL batch: {}", e)))?;
                     count += canonical_record.records.len();
+                    let size = sizes.entry(topic.clone()).or_default();
+                    size.0 += canonical_data.len() as u64;
+                    size.1 += decoded_bytes(&canonical_record);
                     tp_records.entry(TopicPartition::new(topic, partition)).or_default().push(canonical_record);
                 }
             }
+        }
+        for (topic, (read, decoded)) in sizes {
+            chronik_wal::expansion::record(&topic, read, decoded);
         }
         Ok((tp_records, count))
     }
@@ -2481,15 +2554,11 @@ impl WalIndexer {
                 }
             }
 
-            // Clone records for each remaining step that needs them; the last
-            // one (vector) takes the original.
+            // The vectors get a copy of what a consumer is given; Parquet
+            // takes the records themselves (one copy of a segment fewer, #275).
+            let records_for_vector = is_vector.then(|| view.visible(&canonical_records));
             let records_for_columnar = if is_columnar {
-                Some(canonical_records.clone())
-            } else {
-                None
-            };
-            let records_for_vector = if is_vector {
-                Some(view.visible(&canonical_records))
+                Some(canonical_records)
             } else {
                 drop(canonical_records);
                 None
@@ -3172,8 +3241,7 @@ impl WalIndexer {
         if canonical_records.is_empty() {
             return Ok((0, -1));
         }
-        let scanned = canonical_records;
-        let canonical_records = view.visible(&scanned);
+        let mut canonical_records = canonical_records;
 
         // Get topic config to read columnar settings
         let topic_config = metadata_store.get_topic(&tp.topic).await
@@ -3185,31 +3253,6 @@ impl WalIndexer {
             ColumnarConfig::default()
         };
 
-        // Convert CanonicalRecords to KafkaRecords for the converter
-        // Note: Embeddings are generated asynchronously and populated later
-        // when vector search is enabled for this topic
-        let mut kafka_records: Vec<KafkaRecord> = canonical_records
-            .iter()
-            .flat_map(|cr| {
-                cr.records.iter().map(|entry| KafkaRecord {
-                    topic: tp.topic.clone(),
-                    partition: tp.partition,
-                    offset: entry.offset,
-                    timestamp_ms: entry.timestamp,
-                    timestamp_type: match cr.timestamp_type {
-                        TimestampType::CreateTime => 0,
-                        TimestampType::LogAppendTime => 1,
-                    },
-                    key: entry.key.clone(),
-                    value: entry.value.clone(),
-                    headers: entry.headers.iter()
-                        .map(|h| (h.key.clone(), h.value.clone()))
-                        .collect(),
-                    embedding: None, // TODO: Populate from embedding service for vector-enabled topics
-                })
-            })
-            .collect();
-
         // Idempotent flush (#41): never re-write offsets that are already in a
         // cold segment. The in-memory "already indexed" guard is empty after a
         // restart, so the indexer re-reads sealed WAL segments it has already
@@ -3219,37 +3262,68 @@ impl WalIndexer {
         // offset once per copy. The ranges cold covers live in the metadata
         // store (they survive restarts), so drop exactly the offsets inside
         // them — not everything below the highest, which lost whole segments
-        // whenever they were indexed out of order.
+        // whenever they were indexed out of order. They cannot change while
+        // this runs: every Parquet write of the partition holds its flush lock.
         //
         // What is returned for the hot buffer is the end of the contiguous run
         // cold holds from its lowest offset (`cold_prefix_end`): the hot buffer
         // hides every offset at or below it, so it must never move past a gap
         // a segment indexed later will fill.
         let mut cold = Self::cold_ranges(metadata_store, tp).await?;
-        let before = kafka_records.len();
-        kafka_records.retain(|r| !range_covers(&cold, r.offset));
-        let dropped = before - kafka_records.len();
-        if dropped > 0 {
-            debug!(
-                topic = %tp.topic,
-                partition = tp.partition,
-                dropped,
-                remaining = kafka_records.len(),
-                "Skipping offsets already present in cold Parquet (idempotent flush)"
-            );
-        }
         // The offsets the file stands for: all that were read and cold does
         // not cover, with or without a row.
-        let (Some((min_offset, max_offset)), false) = (uncovered_range(&scanned, &cold), kafka_records.is_empty()) else {
+        let covers = uncovered_range(&canonical_records, &cold);
+        view.retain_visible(&mut canonical_records);
+
+        // The rows, moved out of the records rather than copied, off the
+        // indexer's runtime: this is the CPU-heavy part of a flush, and
+        // partitions flush at once (#275).
+        let blocking = |what: &'static str, e: tokio::task::JoinError| Error::Internal(format!("Parquet {what} task failed: {e}"));
+        let (topic_name, partition, covered) = (tp.topic.clone(), tp.partition, cold.clone());
+        let auto_projection = topic_config.is_some()
+            && chronik_columnar::projection::ProjectionMode::of(
+                &topic_config.as_ref().map(|tc| tc.config.config.clone()).unwrap_or_default(),
+            )
+            .ok()
+                == Some(chronik_columnar::projection::ProjectionMode::Auto);
+        let (kafka_records, inferred) = tokio::task::spawn_blocking(move || {
+            let kafka_records: Vec<KafkaRecord> = canonical_records
+                .into_iter()
+                .flat_map(|cr| {
+                    let timestamp_type = match cr.timestamp_type {
+                        TimestampType::CreateTime => 0,
+                        TimestampType::LogAppendTime => 1,
+                    };
+                    let (topic_name, covered) = (&topic_name, &covered);
+                    cr.records.into_iter().filter(|entry| !range_covers(covered, entry.offset)).map(move |entry| KafkaRecord {
+                        topic: topic_name.clone(),
+                        partition,
+                        offset: entry.offset,
+                        timestamp_ms: entry.timestamp,
+                        timestamp_type,
+                        key: entry.key,
+                        value: entry.value,
+                        headers: entry.headers.into_iter().map(|h| (h.key, h.value)).collect(),
+                        embedding: None, // TODO: Populate from embedding service for vector-enabled topics
+                    })
+                })
+                .collect();
+            // Every record of the flush: a sample decided a field's type by
+            // which records it happened to hold, and the stored type is
+            // permanent (#218). Inference reads only each value's top level.
+            let inferred = auto_projection.then(|| {
+                let values: Vec<&[u8]> = kafka_records.iter().filter_map(|r| r.value.as_deref()).collect();
+                InferredJsonSchema::infer(&values, 64)
+            }).flatten();
+            (kafka_records, inferred)
+        })
+        .await
+        .map_err(|e| blocking("row", e))?;
+        let (Some((min_offset, max_offset)), false) = (covers, kafka_records.is_empty()) else {
             // Everything here is already in cold, or is nothing a query is
             // given. Nothing to write.
             return Ok((0, cold_prefix_end(&cold)));
         };
-        drop(scanned);
-
-        // Calculate timestamp ranges for naming
-        let min_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
-        let max_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
 
         // The typed columns this topic projects out of its values (issue #73;
         // chronik-columnar/src/projection.rs). In `auto` mode (the default)
@@ -3260,34 +3334,34 @@ impl WalIndexer {
         // partition's first records held does not fix it for the others (#237).
         let mut topic_cfg: std::collections::HashMap<String, String> =
             topic_config.as_ref().map(|tc| tc.config.config.clone()).unwrap_or_default();
-        if topic_config.is_some()
-            && chronik_columnar::projection::ProjectionMode::of(&topic_cfg).ok()
-                == Some(chronik_columnar::projection::ProjectionMode::Auto)
-        {
-            // Every record of the flush: a sample decided a field's type by
-            // which records it happened to hold, and the stored type is
-            // permanent (#218). Inference reads only each value's top level.
-            let sample_values: Vec<&[u8]> = kafka_records.iter().filter_map(|r| r.value.as_deref()).collect();
-            if let Some(inferred) = InferredJsonSchema::infer(&sample_values, 64) {
-                topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, &inferred).await;
-            }
+        if let Some(inferred) = &inferred {
+            topic_cfg = Self::store_inferred_columns(metadata_store.as_ref(), &tp.topic, topic_cfg, inferred).await;
         }
         let (columns, problem) = chronik_columnar::projection::effective_columns(&topic_cfg);
         if let Some(problem) = problem {
             warn!(topic = %tp.topic, "columnar projection config ignored in part: {}", problem);
         }
 
-        // Convert to Arrow RecordBatch (envelope + projected columns)
-        let converter = RecordBatchConverter::new();
-        let batch = converter
-            .convert_with_columns(&kafka_records, &columns)
-            .map_err(|e| Error::Internal(format!("Failed to convert to RecordBatch: {}", e)))?;
-
-        // Create Parquet writer and write to bytes
-        let schema = (*batch.schema()).clone();
-        let writer = ParquetSegmentWriter::new(schema, columnar_config.clone());
-        let (parquet_bytes, stats) = writer.write_to_bytes(&[batch])
+        // Convert to Arrow (envelope + projected columns) and Parquet, a
+        // slice at a time; each slice's records go once it is written.
+        let writer_config = columnar_config.clone();
+        let (parquet_bytes, stats, rows, min_timestamp, max_timestamp) = tokio::task::spawn_blocking(move || {
+            let rows = kafka_records.len();
+            let min_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
+            let max_timestamp = kafka_records.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
+            // In slices: one batch of a segment over 2 GiB of values cannot
+            // be built (32-bit Arrow offsets; it panicked the broker, #275).
+            let (parquet_bytes, stats) = chronik_columnar::writer::write_records(
+                kafka_records,
+                &columns,
+                writer_config,
+                chronik_columnar::writer::SLICE_BYTES,
+            )
             .map_err(|e| Error::Internal(format!("Failed to write Parquet: {}", e)))?;
+            Ok::<_, Error>((parquet_bytes, stats, rows, min_timestamp, max_timestamp))
+        })
+        .await
+        .map_err(|e| blocking("write", e))??;
 
         let bytes_written = parquet_bytes.len() as u64;
 
@@ -3394,7 +3468,7 @@ impl WalIndexer {
             partition: tp.partition,
             min_offset,
             max_offset,
-            record_count: kafka_records.len(),
+            record_count: rows,
             row_group_count: stats.num_row_groups,
             min_timestamp,
             max_timestamp,
@@ -4979,6 +5053,22 @@ fn only_hidden_left(batches: &[CanonicalRecord], covered: &[(i64, i64)], view: &
         }
     }
     left
+}
+
+/// What a batch takes in memory decoded: its records' keys, values and
+/// headers, and each record's own fields.
+fn decoded_bytes(batch: &CanonicalRecord) -> u64 {
+    const PER_RECORD: u64 = std::mem::size_of::<crate::canonical_record::CanonicalRecordEntry>() as u64;
+    batch
+        .records
+        .iter()
+        .map(|r| {
+            PER_RECORD
+                + r.key.as_ref().map_or(0, |k| k.len() as u64)
+                + r.value.as_ref().map_or(0, |v| v.len() as u64)
+                + r.headers.iter().map(|h| h.key.len() as u64 + h.value.as_ref().map_or(0, |v| v.len() as u64)).sum::<u64>()
+        })
+        .sum()
 }
 
 /// The batches cut where each of `ends` (last offsets, ascending) ends: one

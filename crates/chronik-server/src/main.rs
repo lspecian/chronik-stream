@@ -22,6 +22,32 @@ use chronik_monitoring::init_monitoring;
 static GLOBAL: chronik_monitoring::heap::Counting<mimalloc::MiMalloc> =
     chronik_monitoring::heap::Counting(mimalloc::MiMalloc);
 
+/// Under memory pressure, have mimalloc give back what it keeps for reuse:
+/// purge freed memory at once instead of after its delay, and collect now.
+/// Kept memory was as much again as the live heap during a burst, and a
+/// broker under a 3 GB limit was killed holding 1.2 GB live (#275). Purging
+/// at once all the time cost a fifth of produce throughput, so only then.
+#[allow(unsafe_code)]
+fn purge_allocator(share: f64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// `mi_option_purge_delay` in mimalloc v2's option enum (not exported by
+    /// libmimalloc-sys); its default is 10 ms.
+    const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    static PURGING: AtomicBool = AtomicBool::new(false);
+    let high = share >= chronik_storage::memory_pressure::HIGH - 0.1;
+    if high {
+        // SAFETY: setting an option and collecting are safe from any thread.
+        unsafe {
+            libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+            libmimalloc_sys::mi_collect(true);
+        }
+        PURGING.store(true, Ordering::Relaxed);
+    } else if PURGING.swap(false, Ordering::Relaxed) {
+        // SAFETY: as above.
+        unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 10) };
+    }
+}
+
 /// Bytes mimalloc holds from the system (committed), in use or kept for reuse.
 #[allow(unsafe_code)]
 fn mimalloc_committed() -> u64 {
@@ -1194,6 +1220,7 @@ fn hot_buffer_max_bytes() -> usize {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     chronik_monitoring::heap::set_allocator_held(mimalloc_committed);
+    chronik_storage::memory_pressure::start_sampler(purge_allocator);
 
     // Initialize logging
     std::env::set_var("RUST_LOG", log_filter_with_quiet_dependencies(&cli.log_level));

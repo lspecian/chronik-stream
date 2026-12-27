@@ -832,6 +832,8 @@ impl IntegratedKafkaServerBuilder {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(HotTextConfig::default().merge_max_docs),
             commit_interval_ms,
+            max_bytes: chronik_common::env::bytes("CHRONIK_HOT_TEXT_MAX_BYTES")
+                .unwrap_or_else(HotTextConfig::default_max_bytes),
             ..HotTextConfig::default()
         }));
 

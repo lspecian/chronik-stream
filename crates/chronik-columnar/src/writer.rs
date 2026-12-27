@@ -15,6 +15,74 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{ColumnarConfig, CompressionCodec, StatisticsLevel};
+use crate::converter::{KafkaRecord, RecordBatchConverter};
+use crate::projection::ColumnSpec;
+
+/// Record bytes (key, value, headers) one conversion slice holds at most.
+/// Arrow's string and binary arrays address their bytes with 32-bit offsets,
+/// so one batch cannot hold a column of more than 2 GiB: a segment whose
+/// values passed that panicked the indexer, and the broker with it (#275).
+/// A projected string column holds at most what the values do, so a slice
+/// this size keeps every column far below the limit.
+pub const SLICE_BYTES: usize = 256 << 20;
+
+/// Convert `records` (in offset order) and write them as one Parquet file,
+/// a slice of at most `slice_bytes` of record bytes at a time: each slice is
+/// converted, written into the file and dropped before the next, so neither
+/// an Arrow column nor the memory a conversion holds grows with the segment.
+/// Row groups are cut by the configured row count as before, whatever the
+/// slices.
+pub fn write_records(
+    mut records: Vec<KafkaRecord>,
+    columns: &[ColumnSpec],
+    config: ColumnarConfig,
+    slice_bytes: usize,
+) -> Result<(Vec<u8>, ParquetWriteStats)> {
+    if records.is_empty() {
+        return Err(anyhow!("Cannot write an empty segment"));
+    }
+    let converter = RecordBatchConverter::new();
+    let mut next_slice = |records: &mut Vec<KafkaRecord>| -> Result<RecordBatch> {
+        let rest = records.split_off(slice_len(records, slice_bytes));
+        let batch = converter.convert_with_columns(records, columns)?;
+        *records = rest;
+        Ok(batch)
+    };
+    let first = next_slice(&mut records)?;
+    let props = ParquetSegmentWriter::new((*first.schema()).clone(), config).build_writer_properties()?;
+    let mut buffer = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buffer, first.schema(), Some(props))?;
+    let mut total_rows = first.num_rows();
+    writer.write(&first)?;
+    drop(first);
+    while !records.is_empty() {
+        let batch = next_slice(&mut records)?;
+        total_rows += batch.num_rows();
+        writer.write(&batch)?;
+    }
+    let metadata = writer.close()?;
+    let stats = ParquetWriteStats {
+        num_rows: total_rows,
+        num_row_groups: metadata.row_groups().len(),
+        file_size_bytes: metadata.row_groups().iter().map(|rg| rg.total_byte_size() as u64).sum(),
+    };
+    Ok((buffer, stats))
+}
+
+/// How many of `records` the first slice takes: as many as fit in
+/// `slice_bytes`, and at least one (a single larger record goes alone).
+fn slice_len(records: &[KafkaRecord], slice_bytes: usize) -> usize {
+    let mut bytes = 0usize;
+    for (i, r) in records.iter().enumerate() {
+        bytes += r.key.as_ref().map_or(0, Vec::len)
+            + r.value.as_ref().map_or(0, Vec::len)
+            + r.headers.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len)).sum::<usize>();
+        if bytes > slice_bytes && i > 0 {
+            return i;
+        }
+    }
+    records.len()
+}
 
 /// Writer for creating Parquet segment files from Arrow RecordBatches.
 pub struct ParquetSegmentWriter {
@@ -266,6 +334,75 @@ mod tests {
         assert!(!bytes.is_empty());
         // Parquet magic bytes: PAR1
         assert_eq!(&bytes[..4], b"PAR1");
+    }
+
+    fn sized_records(n: usize, value_len: usize) -> Vec<KafkaRecord> {
+        (0..n)
+            .map(|i| KafkaRecord {
+                topic: "t".into(),
+                partition: 0,
+                offset: i as i64,
+                timestamp_ms: 1_700_000_000_000 + i as i64,
+                timestamp_type: 0,
+                key: None,
+                value: Some(format!("{{\"msg\":\"{}\",\"n\":{}}}", "x".repeat(value_len), i).into_bytes()),
+                headers: vec![],
+                embedding: None,
+            })
+            .collect()
+    }
+
+    fn offsets_of(bytes: Vec<u8>) -> Vec<i64> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap().build().unwrap();
+        let mut out = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let col = batch.column_by_name("_offset").unwrap();
+            let col = col.as_any().downcast_ref::<arrow_array::Int64Array>().unwrap();
+            out.extend(col.iter().map(Option::unwrap));
+        }
+        out
+    }
+
+    /// A segment written in many small slices is one file with every record,
+    /// in offset order, its projected column included, row groups cut by
+    /// rows as when it was written whole.
+    #[test]
+    fn a_segment_is_written_in_slices() {
+        let columns = vec![crate::projection::parse_columns("n:int64:/n").unwrap().remove(0)];
+        let config = ColumnarConfig { row_group_size: 1_000, ..Default::default() };
+        let (whole, whole_stats) = write_records(sized_records(5_000, 100), &columns, config.clone(), usize::MAX).unwrap();
+        let (sliced, stats) = write_records(sized_records(5_000, 100), &columns, config, 10_000).unwrap();
+        assert_eq!(stats.num_rows, 5_000);
+        assert_eq!(stats.num_row_groups, whole_stats.num_row_groups);
+        assert_eq!(offsets_of(sliced.clone()), (0..5_000).collect::<Vec<_>>());
+        assert_eq!(offsets_of(whole), offsets_of(sliced));
+    }
+
+    /// A slice takes records up to its byte budget; one larger record goes
+    /// alone instead of not at all.
+    #[test]
+    fn slices_hold_their_budget_and_a_large_record_goes_alone() {
+        let records = sized_records(10, 1_000);
+        let each = records[0].value.as_ref().unwrap().len();
+        assert_eq!(slice_len(&records, each * 3), 3);
+        assert_eq!(slice_len(&records, each / 2), 1);
+        assert_eq!(slice_len(&records, usize::MAX), 10);
+    }
+
+    /// Values over 2 GiB in one segment: one batch cannot hold them (Arrow's
+    /// offsets are 32-bit; it panicked the indexer and the broker, #275),
+    /// slices can. Needs ~6 GB of memory: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_segment_over_2gib_of_values_is_written() {
+        let records = sized_records(2_300, 1 << 20);
+        let whole = std::panic::catch_unwind(|| RecordBatchConverter::new().convert(&records).map(|_| ()));
+        assert!(!matches!(whole, Ok(Ok(()))), "one batch held more than 2 GiB of values");
+        let (bytes, stats) = write_records(records, &[], ColumnarConfig::default(), SLICE_BYTES).unwrap();
+        assert_eq!(stats.num_rows, 2_300);
+        assert_eq!(offsets_of(bytes).len(), 2_300);
     }
 
     #[test]
