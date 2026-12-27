@@ -711,11 +711,14 @@ impl CanonicalRecord {
         }
         buf.put_u16(attributes);
 
-        // Write last_offset_delta
-        let last_offset_delta = if self.records.is_empty() {
-            0
-        } else {
-            (self.records.len() - 1) as i32
+        // Write last_offset_delta: the last record's offset from the base.
+        // It was the record count less one, which is that only when offsets
+        // have no gaps; a batch rebuilt from archived records can have them
+        // (aborted records are not archived), and a consumer takes the next
+        // fetch offset from it.
+        let last_offset_delta = match self.records.last() {
+            Some(last) => (last.offset - self.base_offset) as i32,
+            None => 0,
         };
         buf.put_i32(last_offset_delta);
 
@@ -1268,6 +1271,28 @@ fn write_varlong(buf: &mut Vec<u8>, value: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch whose offsets have a gap (records left out, as aborted ones
+    /// are in archives) says its last record's offset: a consumer takes its
+    /// next fetch offset from it. It said the record count less one.
+    #[test]
+    fn a_batch_with_an_offset_gap_ends_at_its_last_record() {
+        let entry = |offset: i64| CanonicalRecordEntry {
+            offset,
+            timestamp: 1_700_000_000_000,
+            key: None,
+            value: Some(b"v".to_vec()),
+            headers: vec![],
+            attributes: 0,
+        };
+        let batch = CanonicalRecord::from_entries(vec![entry(10), entry(11), entry(15)], CompressionType::None, TimestampType::CreateTime).unwrap();
+        let wire = batch.to_kafka_batch().unwrap();
+        // last_offset_delta: after base offset (8), length (4), leader epoch (4), magic (1), crc (4), attributes (2).
+        let delta = i32::from_be_bytes(wire[23..27].try_into().unwrap());
+        assert_eq!(delta, 5);
+        let back = CanonicalRecord::from_kafka_batch(&wire).unwrap();
+        assert_eq!(back.records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![10, 11, 15]);
+    }
 
     #[test]
     fn test_varint_roundtrip() {

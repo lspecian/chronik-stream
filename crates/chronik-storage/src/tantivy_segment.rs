@@ -1,6 +1,6 @@
 //! Tantivy-based segment storage for CanonicalRecord (Tantivy 0.24 API).
 
-use crate::canonical_record::{CanonicalRecord, CanonicalRecordEntry, RecordHeader, CompressionType};
+use crate::canonical_record::{CanonicalRecord, CanonicalRecordEntry, RecordHeader, CompressionType, TimestampType};
 use crate::object_store::ObjectStore;
 use crate::text_analysis;
 use chronik_common::{Result, Error};
@@ -1054,6 +1054,69 @@ impl TantivySegmentReader {
         Ok(records)
     }
 
+    /// The records of offsets `start..end` as the batches they were written
+    /// in: each record's batch fields (producer id and epoch, sequence,
+    /// transactional and control flags, leader epoch, timestamp type) are
+    /// archived with it, and consecutive records of one batch are served as
+    /// one again. Up to v2.23.11 the fetch tier served every archived record
+    /// as one batch without a producer: a follower copying it lost the
+    /// producers' sequences (a resend after a failover was written twice)
+    /// and a `read_committed` consumer saw no transaction.
+    pub fn query_batches_by_offset_range(&self, start: i64, end: i64) -> Result<Vec<CanonicalRecord>> {
+        let searcher = self.reader.searcher();
+        let query = RangeQuery::new(
+            std::ops::Bound::Included(Term::from_field_i64(self.schema_fields.offset, start)),
+            std::ops::Bound::Excluded(Term::from_field_i64(self.schema_fields.offset, end)),
+        );
+        let doc_addresses = searcher
+            .search(&query, &tantivy::collector::DocSetCollector)
+            .map_err(|e| Error::Internal(format!("Search failed: {}", e)))?;
+        let f = &self.schema_fields;
+        let int = |doc: &TantivyDocument, field: Field, default: i64| doc.get_first(field).and_then(|v| v.as_i64()).unwrap_or(default);
+        let flag = |doc: &TantivyDocument, field: Field| doc.get_first(field).and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut rows = Vec::with_capacity(doc_addresses.len());
+        for address in doc_addresses {
+            let doc: TantivyDocument = searcher.doc(address).map_err(|e| Error::Internal(format!("Failed to retrieve doc: {}", e)))?;
+            let batch = ArchivedBatch {
+                base_offset: int(&doc, f.base_offset, -1),
+                partition_leader_epoch: int(&doc, f.partition_leader_epoch, -1) as i32,
+                producer_id: int(&doc, f.producer_id, -1),
+                producer_epoch: int(&doc, f.producer_epoch, -1) as i16,
+                is_transactional: flag(&doc, f.is_transactional),
+                is_control: flag(&doc, f.is_control),
+                log_append_time: doc.get_first(f.timestamp_type).and_then(|v| v.as_u64()) == Some(TimestampType::LogAppendTime as u64),
+            };
+            let sequence = int(&doc, f.sequence, -1) as i32;
+            rows.push((self.doc_to_record(&doc)?, batch, sequence));
+        }
+        rows.sort_by_key(|(r, _, _)| r.offset);
+        let mut batches: Vec<CanonicalRecord> = Vec::new();
+        let mut current: Option<ArchivedBatch> = None;
+        for (record, batch, sequence) in rows {
+            if current.as_ref() != Some(&batch) || batches.is_empty() {
+                let mut fresh = CanonicalRecord::from_entries(
+                    vec![record],
+                    CompressionType::None,
+                    if batch.log_append_time { TimestampType::LogAppendTime } else { TimestampType::CreateTime },
+                )?;
+                fresh.partition_leader_epoch = batch.partition_leader_epoch;
+                fresh.producer_id = batch.producer_id;
+                fresh.producer_epoch = batch.producer_epoch;
+                fresh.base_sequence = if batch.producer_id >= 0 { sequence } else { -1 };
+                fresh.is_transactional = batch.is_transactional;
+                fresh.is_control = batch.is_control;
+                batches.push(fresh);
+                current = Some(batch);
+            } else {
+                let last = batches.last_mut().expect("a batch was started");
+                last.base_timestamp = last.base_timestamp.min(record.timestamp);
+                last.max_timestamp = last.max_timestamp.max(record.timestamp);
+                last.records.push(record);
+            }
+        }
+        Ok(batches)
+    }
+
     fn doc_to_record(&self, doc: &TantivyDocument) -> Result<CanonicalRecordEntry> {
         let offset = doc.get_first(self.schema_fields.offset)
             .and_then(|v| v.as_i64())
@@ -1084,6 +1147,18 @@ impl TantivySegmentReader {
 
         Ok(CanonicalRecordEntry { offset, timestamp, key, value, headers, attributes })
     }
+}
+
+/// The batch an archived record was written in, as its document records it.
+#[derive(Debug, PartialEq)]
+struct ArchivedBatch {
+    base_offset: i64,
+    partition_leader_epoch: i32,
+    producer_id: i64,
+    producer_epoch: i16,
+    is_transactional: bool,
+    is_control: bool,
+    log_append_time: bool,
 }
 
 #[cfg(test)]
@@ -1357,6 +1432,45 @@ mod tests {
             compressed_records_wire_bytes: None,
             original_v1_wire_format: None,
             original_v2_wire_format: None,
+        }
+    }
+
+    /// Archived records come back as the batches they were written in, with
+    /// their producer, sequence and transaction flags; a range starting
+    /// inside a batch starts it there, its sequence moved on.
+    #[test]
+    fn archived_records_come_back_as_their_batches() {
+        let mut w = TantivySegmentWriter::new("t".into(), 0, 0).unwrap();
+        let idem = create_test_canonical_record(0, 4); // producer 1234, epoch 5, sequence 100
+        let mut txn = create_test_canonical_record(4, 3);
+        txn.producer_id = 77;
+        txn.producer_epoch = 2;
+        txn.base_sequence = 9;
+        txn.is_transactional = true;
+        let mut plain = create_test_canonical_record(7, 2);
+        plain.producer_id = -1;
+        plain.producer_epoch = -1;
+        plain.base_sequence = -1;
+        for b in [&idem, &txn, &plain] {
+            w.write_batch(b).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let (path, _) = w.commit_and_serialize(out.path()).unwrap();
+        let reader = TantivySegmentReader::from_archive_bytes(bytes::Bytes::from(std::fs::read(&path).unwrap())).unwrap();
+
+        let batches = reader.query_batches_by_offset_range(2, 100).unwrap();
+        let shape: Vec<_> = batches
+            .iter()
+            .map(|b| (b.base_offset, b.records.len(), b.producer_id, b.producer_epoch, b.base_sequence, b.is_transactional))
+            .collect();
+        assert_eq!(shape, vec![(2, 2, 1234, 5, 102, false), (4, 3, 77, 2, 9, true), (7, 2, -1, -1, -1, false)]);
+        assert_eq!(batches[1].records.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![4, 5, 6]);
+        // Encoded, each says what it holds: a decoder reads the same back.
+        for b in &batches {
+            let wire = b.to_kafka_batch().unwrap();
+            let back = CanonicalRecord::from_kafka_batch(&wire).unwrap();
+            assert_eq!((back.base_offset, back.producer_id, back.base_sequence, back.is_transactional), (b.base_offset, b.producer_id, b.base_sequence, b.is_transactional));
+            assert_eq!(back.records.iter().map(|r| r.offset).collect::<Vec<_>>(), b.records.iter().map(|r| r.offset).collect::<Vec<_>>());
         }
     }
 
