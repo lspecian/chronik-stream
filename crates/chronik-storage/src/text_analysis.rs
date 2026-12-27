@@ -7,7 +7,7 @@
 //! and JSON fields automatically benefit without schema changes.
 
 use tantivy::tokenizer::{
-    LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, Token, TokenFilter, TokenStream, Tokenizer,
+    LowerCaser, SimpleTokenizer, TextAnalyzer, Token, TokenFilter, TokenStream, Tokenizer,
 };
 use tantivy::Index;
 
@@ -37,40 +37,46 @@ const ENGLISH_STOP_WORDS: &[&str] = &[
 
 /// Build the Chronik text analyzer pipeline.
 ///
-/// Pipeline: SimpleTokenizer → LowerCaser → StopWordFilter → Stemmer (English, cached)
+/// Pipeline: SimpleTokenizer → LowerCaser → stop words and English stems (one cached lookup)
 ///
 /// The language is currently hardcoded to English. Per-topic language
 /// configuration is planned for a future release (see ROADMAP_SEARCH_QUALITY.md).
 pub fn build_analyzer() -> TextAnalyzer {
-    let stop_words: Vec<String> = ENGLISH_STOP_WORDS.iter().map(|s| s.to_string()).collect();
-
     TextAnalyzer::builder(SimpleTokenizer::default())
         .filter(LowerCaser)
-        .filter(StopWordFilter::remove(stop_words))
-        .filter(CachedEnglishStemmer)
+        .filter(StopWordsAndStems)
         .build()
 }
 
+fn is_stop_word(word: &str) -> bool {
+    ENGLISH_STOP_WORDS.contains(&word)
+}
+
 /// Words up to this many bytes are cached; longer ones (hashes, ids, base64)
-/// rarely repeat and are stemmed directly.
+/// rarely repeat and are stemmed directly. No stop word is this long.
 const STEM_CACHE_MAX_WORD: usize = 32;
 /// Cached words per thread. When full the cache starts over: a log's
 /// vocabulary is small, so it refills with the words that matter at once.
 const STEM_CACHE_ENTRIES: usize = 1 << 16;
 
+/// A word's stem, or `None` for a stop word.
+type WordCache = std::collections::HashMap<String, Option<String>, rustc_hash::FxBuildHasher>;
+
 thread_local! {
-    static STEMS: std::cell::RefCell<std::collections::HashMap<String, String>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static WORDS: std::cell::RefCell<WordCache> = std::cell::RefCell::new(WordCache::default());
 }
 
-/// English Snowball stemming, as Tantivy's `Stemmer::new(Language::English)`
-/// (the same `frostem` algorithm, so the same terms), with each thread's
-/// recent words remembered. Stemming was ~12% of archive indexing CPU on log
-/// data, where the same few thousand words make up nearly every record.
+/// Stop-word removal and English Snowball stemming in one step, giving what
+/// Tantivy's `StopWordFilter` followed by `Stemmer::new(Language::English)`
+/// gives (the same `frostem` algorithm, so the same terms and positions).
+/// Each thread remembers its recent words, stop words included, so a word is
+/// looked up once, with a fast hash: on log data the same few thousand words
+/// make up nearly every record, and two lookups with the default (SipHash)
+/// hasher cost more than the stemming they saved (#274).
 #[derive(Clone, Copy, Default)]
-pub struct CachedEnglishStemmer;
+pub struct StopWordsAndStems;
 
-impl TokenFilter for CachedEnglishStemmer {
+impl TokenFilter for StopWordsAndStems {
     type Tokenizer<T: Tokenizer> = CachedStemmerFilter<T>;
 
     fn transform<T: Tokenizer>(self, tokenizer: T) -> CachedStemmerFilter<T> {
@@ -101,32 +107,47 @@ pub struct CachedStemmerStream<T> {
 
 impl<T: TokenStream> TokenStream for CachedStemmerStream<T> {
     fn advance(&mut self) -> bool {
-        if !self.tail.advance() {
-            return false;
-        }
-        let stemmer = &self.stemmer;
-        let token = self.tail.token_mut();
-        if token.text.len() > STEM_CACHE_MAX_WORD {
-            let stem = stemmer.stem(&token.text).into_owned();
-            token.text = stem;
-            return true;
-        }
-        STEMS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(stem) = cache.get(token.text.as_str()) {
-                if *stem != token.text {
-                    token.text.clear();
-                    token.text.push_str(stem);
+        loop {
+            if !self.tail.advance() {
+                return false;
+            }
+            let stemmer = &self.stemmer;
+            let token = self.tail.token_mut();
+            if token.text.len() > STEM_CACHE_MAX_WORD {
+                let stem = stemmer.stem(&token.text).into_owned();
+                token.text = stem;
+                return true;
+            }
+            let keep = WORDS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                match cache.get(token.text.as_str()) {
+                    Some(None) => return false,
+                    Some(Some(stem)) => {
+                        if *stem != token.text {
+                            token.text.clear();
+                            token.text.push_str(stem);
+                        }
+                        return true;
+                    }
+                    None => {}
                 }
-                return;
+                if cache.len() >= STEM_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                if is_stop_word(&token.text) {
+                    cache.insert(token.text.clone(), None);
+                    return false;
+                }
+                let stem = stemmer.stem(&token.text).into_owned();
+                cache.insert(std::mem::replace(&mut token.text, stem.clone()), Some(stem));
+                true
+            });
+            // A stop word is dropped and its position left unused, as
+            // Tantivy's StopWordFilter leaves it.
+            if keep {
+                return true;
             }
-            let stem = stemmer.stem(&token.text).into_owned();
-            if cache.len() >= STEM_CACHE_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(std::mem::replace(&mut token.text, stem.clone()), stem);
-        });
-        true
+        }
     }
 
     fn token(&self) -> &Token {
@@ -206,22 +227,20 @@ mod tests {
     }
 
 
-    /// The cache changes nothing: every token is what Tantivy's own English
-    /// stemmer gives, first sight or cached, short word or long.
+    /// The cache changes nothing: every token, position and offset is what
+    /// Tantivy's own stop-word filter and English stemmer give, first sight or
+    /// cached, short word or long, stop word or not.
     #[test]
-    fn cached_stemmer_matches_tantivy_stemmer() {
+    fn cached_words_match_tantivy_filters() {
         let reference = || {
+            let stop: Vec<String> = ENGLISH_STOP_WORDS.iter().map(|s| s.to_string()).collect();
             TextAnalyzer::builder(SimpleTokenizer::default())
                 .filter(LowerCaser)
+                .filter(tantivy::tokenizer::StopWordFilter::remove(stop))
                 .filter(tantivy::tokenizer::Stemmer::new(tantivy::tokenizer::Language::English))
                 .build()
         };
-        let cached = || {
-            TextAnalyzer::builder(SimpleTokenizer::default())
-                .filter(LowerCaser)
-                .filter(CachedEnglishStemmer)
-                .build()
-        };
+        let cached = || build_analyzer();
         let tokens = |mut a: TextAnalyzer, text: &str| {
             let mut out = Vec::new();
             let mut s = a.token_stream(text);
@@ -233,13 +252,40 @@ mod tests {
         };
         let text = "Connection connections connected CONNECTING charging charges caching \
                     generously generalization ponies caresses sky skies dying lying \
-                    Running runs ran a1b2c3 x 2025-09-23T00:00:01Z \
+                    Running runs ran a1b2c3 x 2025-09-23T00:00:01Z The IS a An THE \
+                    the and to of in for is on that by this with it from as be at \
                     abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzations \
                     conditionalizationsconditionalizations relational rational";
         // Twice in a row: the second pass is served from the cache.
         for _ in 0..2 {
             assert_eq!(tokens(cached(), text), tokens(reference(), text));
         }
+    }
+
+    /// Past a full cache (it starts over) stop words are still dropped and
+    /// stems still right.
+    #[test]
+    fn cached_words_survive_a_full_cache() {
+        let stop: Vec<String> = ENGLISH_STOP_WORDS.iter().map(|s| s.to_string()).collect();
+        let mut reference = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(LowerCaser)
+            .filter(tantivy::tokenizer::StopWordFilter::remove(stop))
+            .filter(tantivy::tokenizer::Stemmer::new(tantivy::tokenizer::Language::English))
+            .build();
+        let mut cached = build_analyzer();
+        let mut text = String::new();
+        for i in 0..(STEM_CACHE_ENTRIES + 5_000) {
+            text.push_str(&format!("the connecting{i} and runs "));
+        }
+        let all = |a: &mut TextAnalyzer| {
+            let mut out = Vec::new();
+            let mut s = a.token_stream(&text);
+            while s.advance() {
+                out.push((s.token().text.clone(), s.token().position));
+            }
+            out
+        };
+        assert_eq!(all(&mut cached), all(&mut reference));
     }
 
     #[test]
