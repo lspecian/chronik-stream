@@ -87,6 +87,29 @@ impl Requirement {
             covered &= TermFilter::covers(schema.get_field_entry(term.field()));
             terms.push((term.field().field_id(), term.serialized_value_bytes().to_vec()));
         });
+        // `_all` also matches a word at any JSON path, which no path-bound
+        // term names: the filters hold such words without their path (#297).
+        if let QueryDsl::Match(m) = dsl {
+            if let Some(("_all", raw)) = m.field_value.iter().next().map(|(k, v)| (k.as_str(), v)) {
+                if let Ok(json) = schema.get_field(chronik_storage::json_index::JSON_FIELD) {
+                    let text = match raw {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Object(o) => match o.get("query") {
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        },
+                        other => other.to_string(),
+                    };
+                    let Ok(tokens) = crate::handlers::analyzed_tokens(index, json, &text) else {
+                        return Requirement::Unknown;
+                    };
+                    terms.extend(tokens.iter().map(|t| {
+                        (chronik_storage::term_filter::ANY_JSON_PATH, chronik_storage::term_filter::any_path_key(t))
+                    }));
+                }
+            }
+        }
         // No terms: an AllQuery (e.g. a stop-word-only match): any archive
         // may match. So it may when a term is of a field the filters do not
         // hold (`{"term": {"offset": 7}}`): absent from every filter, it
