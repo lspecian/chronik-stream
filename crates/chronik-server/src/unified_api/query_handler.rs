@@ -223,7 +223,7 @@ impl BackendAdapter for ServerBackendAdapter {
         let mut merged: Vec<(i32, i64, f32)> = Vec::with_capacity(k * 2);
         let mut seen: std::collections::HashSet<(i32, i64)> = std::collections::HashSet::new();
         if let Some(ref hot_idx) = self.state.hot_vector_index {
-            match hot_idx.search_topic(topic, &query_vector, k).await {
+            match hot_idx.search_topic(topic, &query_vector, k, super::vector_handler::hot_metric(&self.state, topic).await).await {
                 Ok(hits) => {
                     for h in hits {
                         if seen.insert((h.partition, h.offset)) {

@@ -135,7 +135,7 @@ Configure vector search via topic configuration:
 
 | Config Key | Values | Default | Description |
 |------------|--------|---------|-------------|
-| `vector.index.type` | `hnsw`, `flat` | `hnsw` | Index type |
+| `vector.index.type` | `hnsw` | `hnsw` | Index type (the only one built) |
 | `vector.index.m` | integer | `16` | HNSW connections per layer |
 | `vector.index.ef_construction` | integer | `200` | Build-time search width |
 | `vector.index.ef_search` | integer | `50` | Query-time search width |

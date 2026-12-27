@@ -1147,6 +1147,24 @@ impl VectorIndexManager {
         configs.contains_key(topic)
     }
 
+    /// The metric this node searches a topic's indexed vectors by: that of a
+    /// partition index it holds (loaded or built), else the one the topic was
+    /// registered with, else None (nothing indexed yet). The hot vector index
+    /// searches by the same, so its distances merge with these.
+    pub async fn topic_metric(&self, topic: &str) -> Option<DistanceMetric> {
+        if let Some(metric) = self
+            .indexes
+            .read()
+            .await
+            .iter()
+            .find(|(key, _)| key.topic == topic)
+            .map(|(_, index)| index.config.metric)
+        {
+            return Some(metric);
+        }
+        self.topic_configs.read().await.get(topic).map(|c| c.metric)
+    }
+
     /// Add vectors to the index for a topic-partition
     pub async fn add_vectors(
         &self,

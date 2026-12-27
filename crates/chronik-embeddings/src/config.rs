@@ -459,27 +459,32 @@ impl HnswConfig {
     /// Parse from topic config.
     pub fn from_topic_config(config: &HashMap<String, String>) -> Result<Self> {
         let mut result = Self::default();
+        // Each setting by its documented name, `vector.index.<name>` (CLAUDE.md,
+        // the vector guide, the operator), or `vector.hnsw.<name>`. Up to
+        // v2.23.11 only the second was read: the documented names were
+        // accepted and changed nothing.
+        let get = |name: &str| {
+            config
+                .get(&format!("vector.index.{}", name))
+                .or_else(|| config.get(&format!("vector.hnsw.{}", name)))
+        };
 
-        // vector.hnsw.m
-        if let Some(v) = config.get("vector.hnsw.m") {
+        if let Some(v) = get("m") {
             result.m = v.parse()
                 .map_err(|_| anyhow!("Invalid hnsw.m: {}", v))?;
         }
 
-        // vector.hnsw.ef_construction
-        if let Some(v) = config.get("vector.hnsw.ef_construction") {
+        if let Some(v) = get("ef_construction") {
             result.ef_construction = v.parse()
                 .map_err(|_| anyhow!("Invalid hnsw.ef_construction: {}", v))?;
         }
 
-        // vector.hnsw.ef_search
-        if let Some(v) = config.get("vector.hnsw.ef_search") {
+        if let Some(v) = get("ef_search") {
             result.ef_search = v.parse()
                 .map_err(|_| anyhow!("Invalid hnsw.ef_search: {}", v))?;
         }
 
-        // vector.hnsw.metric
-        if let Some(v) = config.get("vector.hnsw.metric") {
+        if let Some(v) = get("metric") {
             result.metric = v.parse()?;
         }
 
@@ -632,6 +637,29 @@ mod tests {
         assert_eq!(config.m, 32);
         assert_eq!(config.ef_construction, 200);
         assert_eq!(config.metric, DistanceMetric::Cosine);
+    }
+
+    #[test]
+    fn the_documented_index_names_are_read() {
+        let topic_config: HashMap<String, String> = [
+            ("vector.index.m", "24"),
+            ("vector.index.ef_construction", "300"),
+            ("vector.index.ef_search", "80"),
+            ("vector.index.metric", "dot"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let config = HnswConfig::from_topic_config(&topic_config).unwrap();
+        assert_eq!((config.m, config.ef_construction, config.ef_search), (24, 300, 80));
+        assert_eq!(config.metric, DistanceMetric::InnerProduct);
+
+        // The documented name wins over the other one.
+        let both: HashMap<String, String> = [("vector.index.metric", "euclidean"), ("vector.hnsw.metric", "cosine")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(HnswConfig::from_topic_config(&both).unwrap().metric, DistanceMetric::Euclidean);
     }
 
     #[test]

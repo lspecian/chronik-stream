@@ -34,6 +34,10 @@
 #      all found (more than the cap the indexer's index does not hold yet).
 #   5. vhs_restart: 8 records found while hot; graceful stop, start: they and
 #      every earlier topic's records found as soon as the broker serves.
+#   6. vhs_alter: vector.field changed while records flow: records produced
+#      after the change are found by the new field at once.
+#   7. vhs_euc_a / vhs_euc_b: euclidean by vector.hnsw.metric / vector.index.metric;
+#      a record scores the same while hot and once indexed, in both topics.
 #
 # Usage: vector_hot_settings.sh <binary> <label>
 # Needs: KAFKA_HOME, kcat, curl, jq; the fake_embedder example, from
@@ -156,6 +160,63 @@ expect "vhs_restart found after the restart" "$(wait_found vhs_restart r $R 30)"
 expect "vhs_trim found after the restart" "$(found vhs_trim t 50)" "50"
 expect "vhs_field found after the restart" "$(found vhs_field f $N)" "$N"
 expect "vhs_search found after the restart" "$(found vhs_search s $S)" "$S"
+
+echo "-- 6. vhs_alter: vector.field changed from \$.msg to \$.alt while records flow"
+# Up to v2.23.11 the produce path kept a topic's vector settings for 60 s
+# after a change: records produced meanwhile were embedded from the old field,
+# and the indexer took those vectors over.
+produce_alt() { # tag, count: the text under `alt`, something else under `msg`
+  seq 1 "$2" | while read -r i; do
+    printf '{"msg":"unrelated %s %d","alt":"%s"}\n' "$1" "$i" "$(text "$1" "$i" vhs_alter)"
+  done | timeout 60 kcat -P -b $B -t vhs_alter -p 0 -X acks=1 2>/dev/null
+}
+create vhs_alter 'vector.enabled=true,searchable=false,vector.field=$.msg'
+produce vhs_alter a $N json
+expect "found by \$.msg before the change" "$(wait_found vhs_alter a $N)" "$N"
+$K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name vhs_alter \
+  --add-config 'vector.field=$.alt' >/dev/null 2>&1
+sleep 1
+produce_alt b $N
+found_b() { local n=0 i r o
+  for i in $(seq 1 $N); do o=$((N + i - 1))
+    r=$(vsearch vhs_alter "$(text b "$i" vhs_alter)" 1 | jq -r '.results[0] | select(. != null) | select(.score < 0.0001) | .offset' 2>/dev/null)
+    [ "$r" = "$o" ] && n=$((n + 1))
+  done; echo $n; }
+f=0; for _ in $(seq 20); do f=$(found_b); [ "$f" = "$N" ] && break; sleep 1; done
+expect "records after the change found by \$.alt as soon as produced" "$f" "$N"
+expect "embedded by the indexer" "$(wait_vectors vhs_alter $((2 * N)) 240)" "$((2 * N))"
+expect "records after the change found by \$.alt (indexer's index)" "$(found_b)" "$N"
+
+echo "-- 7. euclidean topics: vhs_euc_a (vector.hnsw.metric), vhs_euc_b (vector.index.metric)"
+# Fewer records than the hot cap set at step 4 (10): more would make the
+# indexer embed them at once, and the first search would not read the hot index.
+E=8
+# Up to v2.23.11 hot vectors were always scored by cosine, so a euclidean
+# topic's fresh records scored on another scale than its indexed ones; and
+# the documented name, vector.index.metric, was not read at all.
+for t in vhs_euc_a vhs_euc_b; do
+  m=hnsw; [ $t = vhs_euc_b ] && m=index
+  create $t "vector.enabled=true,searchable=false,vector.$m.metric=euclidean"
+  seq 1 $E | sed 's/^/metric probe record /' | timeout 60 kcat -P -b $B -t $t -p 0 -X acks=1 2>/dev/null
+done
+# offset:score of every record for one query, sorted by offset.
+scores() { vsearch "$1" "metric probe query" $E | jq -r '.results[] | "\(.offset):\(.score)"' 2>/dev/null | sort -n; }
+same_scores() { # two score lists, offsets equal, scores within 0.1%
+  awk -F: 'NR==FNR { a[$1]=$2; next } ($1 in a) { d=a[$1]-$2; if (d<0) d=-d; m=a[$1]<0?-a[$1]:a[$1]; if (d <= 0.001*m+1e-6) n++ } END { print n+0 }' <(echo "$1") <(echo "$2"); }
+wait_found_n() { local c=0; for _ in $(seq 20); do c=$(scores "$1" | grep -c .); [ "$c" = "$E" ] && break; sleep 1; done; echo $c; }
+expect "vhs_euc_a: every record found while hot" "$(wait_found_n vhs_euc_a)" "$E"
+hot_a=$(scores vhs_euc_a)
+expect "vhs_euc_a: none indexed yet when searched while hot" "$(vectors vhs_euc_a)" "0"
+expect "vhs_euc_a embedded by the indexer" "$(wait_vectors vhs_euc_a $E 240)" "$E"
+expect "vhs_euc_b embedded by the indexer" "$(wait_vectors vhs_euc_b $E 240)" "$E"
+# A restart starts the hot index empty: what is searched next is the indexed vectors only.
+kill -TERM $pid; wait $pid
+start CHRONIK_HOT_VECTOR_MAX_VECTORS=10 || { echo "FAIL: server did not restart"; exit 1; }
+expect "vhs_euc_a: every record found once indexed" "$(wait_found_n vhs_euc_a)" "$E"
+expect "vhs_euc_b: every record found once indexed" "$(wait_found_n vhs_euc_b)" "$E"
+cold_a=$(scores vhs_euc_a); cold_b=$(scores vhs_euc_b)
+expect "vhs_euc_a: a record scores the same while hot and once indexed" "$(same_scores "$hot_a" "$cold_a")" "$E"
+expect "vhs_euc_b (documented name) scores as vhs_euc_a" "$(same_scores "$cold_a" "$cold_b")" "$E"
 
 expect "panics" "$(grep -c panicked "$LOG-server.log")" "0"
 if [ $fail = 0 ]; then echo "RESULT $LABEL: PASS"; else echo "RESULT $LABEL: FAIL"; exit 1; fi

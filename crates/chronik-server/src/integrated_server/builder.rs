@@ -727,6 +727,29 @@ impl IntegratedKafkaServerBuilder {
         // Step 6: Finalize and start background tasks
         let (produce_handler_base, wal_handler) = self.finalize_produce_handler(produce_handler_inner, wal_manager).await;
 
+        // A topic's cached settings (searchable, throttle, what the hot vector
+        // path embeds) follow each catalog change of a topic at once.
+        if let Some(catalog) = &self.cluster_catalog {
+            let mut changes = catalog.subscribe();
+            let handler = produce_handler_base.clone();
+            tokio::spawn(async move {
+                use chronik_common::metadata::catalog::CatalogChange;
+                loop {
+                    match changes.recv().await {
+                        Ok(CatalogChange::TopicCreated(_))
+                        | Ok(CatalogChange::TopicConfigChanged(_))
+                        | Ok(CatalogChange::TopicDeleted(_))
+                        | Ok(CatalogChange::Reset)
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            handler.topic_configs_changed()
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            });
+        }
+
         // Store all components
         self.produce_handler_base = Some(produce_handler_base);
         self.wal_produce_handler = Some(wal_handler);
@@ -840,7 +863,7 @@ impl IntegratedKafkaServerBuilder {
         Arc<std::sync::OnceLock<chronik_columnar::hot_vector_batcher::MicroBatcherHandle>>,
     )> {
         use chronik_columnar::hot_vector_index::{
-            HotDistanceMetric, HotVectorConfig, HotVectorIndex,
+            HotVectorConfig, HotVectorIndex,
         };
 
         let enabled = std::env::var("CHRONIK_HOT_VECTOR_ENABLED")
@@ -860,12 +883,9 @@ impl IntegratedKafkaServerBuilder {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(max_vectors.saturating_mul(10))
             .max(max_vectors);
-        // Metric is fixed to Cosine for Phase 2 first pass — matches OpenAI
-        // text-embedding-3-* and the default VectorIndexConfig.
         let config = HotVectorConfig {
             max_vectors_per_partition: max_vectors,
             hard_max_vectors_per_partition: hard_max_vectors,
-            metric: HotDistanceMetric::Cosine,
         };
         let idx = Arc::new(HotVectorIndex::new(config));
         // A partition holding as many vectors as the vector index lacks
