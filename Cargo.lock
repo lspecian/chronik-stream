@@ -1905,6 +1905,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "rayon",
  "reqwest 0.12.28",
+ "rustc-hash",
  "serde",
  "serde_bytes",
  "serde_json",
