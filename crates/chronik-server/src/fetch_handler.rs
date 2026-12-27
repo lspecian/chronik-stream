@@ -1225,14 +1225,21 @@ impl FetchHandler {
             return Ok(None);
         }
         tracing::debug!("RAW→TANTIVY: checking Tantivy segment index for {}-{}", topic, partition);
-        // The archive keeps records, not batches: they are served as one
-        // batch rebuilt from them, cut to the fetch's budget (the whole
+        // The archive keeps records with the batch each was written in: they
+        // are served as those batches again, producer, sequence and
+        // transaction flags included, cut to the fetch's budget (the whole
         // archived range to the bound used to go into one response).
-        match self.fetch_from_tantivy_for_records(topic, partition, fetch_offset, high_watermark, max_bytes).await {
-            Ok(mut records) if !records.is_empty() => {
-                cap_to_byte_budget(&mut records, max_bytes);
-                let bytes = Self::encode_kafka_records(&records)?;
-                tracing::debug!("RAW→TANTIVY: returning {} records ({} bytes) from Tantivy segments", records.len(), bytes.len());
+        match self.fetch_batches_from_tantivy(topic, partition, fetch_offset, high_watermark, max_bytes).await {
+            Ok(batches) if !batches.is_empty() => {
+                let budget = fetch_byte_budget(max_bytes);
+                let mut bytes = Vec::new();
+                for batch in &batches {
+                    if !bytes.is_empty() && bytes.len() >= budget {
+                        break;
+                    }
+                    bytes.extend_from_slice(&batch.to_kafka_batch()?);
+                }
+                tracing::debug!("RAW→TANTIVY: returning {} batches ({} bytes) from Tantivy segments", batches.len(), bytes.len());
                 Ok(Some(bytes))
             }
             Ok(_) => {
@@ -2177,6 +2184,22 @@ impl FetchHandler {
         high_watermark: i64,
         max_bytes: i32,
     ) -> Result<Vec<CanonicalRecordEntry>> {
+        let batches = self.fetch_batches_from_tantivy(topic, partition, fetch_offset, high_watermark, max_bytes).await?;
+        Ok(batches.into_iter().flat_map(|b| b.records).collect())
+    }
+
+    /// The archived records of `fetch_offset..high_watermark`, as the batches
+    /// they were written in (`query_batches_by_offset_range`), in offset
+    /// order, each offset once, read archive by archive until about
+    /// `max_bytes` are gathered.
+    async fn fetch_batches_from_tantivy(
+        &self,
+        topic: &str,
+        partition: i32,
+        fetch_offset: i64,
+        high_watermark: i64,
+        max_bytes: i32,
+    ) -> Result<Vec<CanonicalRecord>> {
         let segment_index = match self.segment_index.get() {
             Some(idx) => idx,
             None => return Ok(vec![]),
@@ -2238,7 +2261,7 @@ impl FetchHandler {
             };
 
             // Query for records in the offset range
-            let entries = match reader.query_by_offset_range(fetch_offset, high_watermark) {
+            let entries = match reader.query_batches_by_offset_range(fetch_offset, high_watermark) {
                 Ok(e) => e,
                 Err(e) => {
                     warn!(
@@ -2254,7 +2277,11 @@ impl FetchHandler {
                 entries.len(), segment_metadata.segment_id
             );
 
-            gathered += entries.iter().map(|e| e.value.as_ref().map_or(0, |v| v.len()) + e.key.as_ref().map_or(0, |k| k.len())).sum::<usize>();
+            gathered += entries
+                .iter()
+                .flat_map(|b| &b.records)
+                .map(|e| e.value.as_ref().map_or(0, |v| v.len()) + e.key.as_ref().map_or(0, |k| k.len()))
+                .sum::<usize>();
             all_entries.extend(entries);
         }
 
@@ -2264,13 +2291,27 @@ impl FetchHandler {
             return Ok(vec![]);
         }
 
-        // Sort entries by offset, each offset once: two archives must never
-        // cover one offset (merges swap atomically), but a consumer must not
+        // In offset order, each offset once: two archives must never cover
+        // one offset (merges swap atomically), but a consumer must not
         // receive a record twice if they ever did.
-        all_entries.sort_by_key(|e| e.offset);
-        all_entries.dedup_by_key(|e| e.offset);
-
-        let records = all_entries;
+        all_entries.sort_by_key(|b| b.base_offset);
+        let mut served = i64::MIN;
+        let mut records = Vec::with_capacity(all_entries.len());
+        for mut batch in all_entries {
+            batch.records.retain(|r| r.offset > served);
+            let Some(last) = batch.records.last().map(|r| r.offset) else { continue };
+            if batch.records[0].offset != batch.base_offset {
+                // Its first records were served from another archive: the
+                // rest start the batch, their sequence moved on as well.
+                let skipped = (batch.records[0].offset - batch.base_offset) as i32;
+                batch.base_offset = batch.records[0].offset;
+                if batch.base_sequence >= 0 {
+                    batch.base_sequence = batch.base_sequence.wrapping_add(skipped);
+                }
+            }
+            served = last;
+            records.push(batch);
+        }
 
         debug!(
             "Returning {} records from Tantivy segments for {}-{} range {}-{}",

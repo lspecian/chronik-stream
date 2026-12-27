@@ -14,8 +14,10 @@
 # empty answers in a loop.
 #
 # One node, small WAL segments, a searchable topic of one partition: a
-# tombstone, an empty value and another tombstone, then 3,000 fillers, all
-# archived and their WAL gone. A consumer must read offsets 0 and 2 as NULL
+# tombstone, an empty value and another tombstone, then 3,000 fillers (from an
+# idempotent producer: their archived batches carry its id and sequences, and
+# are served as those batches again, a CRC-checking consumer reading every
+# offset once), all archived and their WAL gone. A consumer must read offsets 0 and 2 as NULL
 # and 1 as empty (kcat `%S`: -1 for NULL):
 #   - while the records are in the WAL;
 #   - from the raw segments, before and after a restart;
@@ -60,7 +62,7 @@ write() {
 }
 fillers() { # topic count
   seq 1 "$2" | awk '{ printf "f%d\tfiller record %d, long enough that a few hundred of them fill a WAL segment: %s\n", $1, $1, "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" }' \
-    | kcat -P -b $B -t "$1" -p 0 -K '\t' -X acks=1 2>/dev/null
+    | kcat -P -b $B -t "$1" -p 0 -K '\t' -X enable.idempotence=true 2>/dev/null
 }
 raw() { ls "$D"/segments/segments/$T/0/*.segment 2>/dev/null; }
 wal_holds_start() { # does the WAL still hold offset 0? its oldest segment file is the first one written
@@ -93,7 +95,8 @@ expect "from the raw segments, after a restart" "$(first3 $T)" "$WANT"
 # may still hold a segment it read): the search archive serves them.
 stop; rm -f "$D"/segments/segments/$T/0/*.segment; start
 expect "from the search archive (raw segments gone)" "$(first3 $T)" "$WANT"
-expect "from the search archive: every record" "$(timeout 60 kcat -C -b $B -t $T -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | wc -l)" "3003"
+expect "from the search archive: every record" "$(timeout 60 kcat -C -b $B -t $T -p 0 -o beginning -e -q -X check.crcs=true -f '%o\n' 2>/dev/null | wc -l)" "3003"
+expect "from the search archive: every offset once, in order" "$(timeout 60 kcat -C -b $B -t $T -p 0 -o beginning -e -q -f '%o\n' 2>/dev/null | awk '$1 != NR - 1 { bad++ } END { print bad + 0 }')" "0"
 
 # acks=0: the fetch buffer, uncompressed and compressed.
 for z in none gzip; do

@@ -37,6 +37,43 @@ use tracing::{info, warn};
 
 use crate::produce_handler::ProduceHandler;
 
+/// Run `attempt` until it succeeds, waiting 1 s after the first failure and
+/// twice as long after each next one, at most 30 s, with a warning each time.
+async fn until_done<T, E, F, Fut>(topic: &str, what: &str, attempt: F) -> T
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    retrying(topic, what, std::time::Duration::from_secs(1), std::time::Duration::from_secs(30), attempt).await
+}
+
+/// [`until_done`] with its first and longest wait given.
+async fn retrying<T, E, F, Fut>(
+    topic: &str,
+    what: &str,
+    first: std::time::Duration,
+    longest: std::time::Duration,
+    mut attempt: F,
+) -> T
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut wait = first;
+    loop {
+        match attempt().await {
+            Ok(done) => return done,
+            Err(e) => {
+                warn!("Deleted topic {}: could not {} ({}), trying again in {:?}", topic, what, e, wait);
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(longest);
+            }
+        }
+    }
+}
+
 /// Everything a deleted topic's removal touches on this node.
 #[derive(Clone)]
 pub struct TopicPurge {
@@ -86,33 +123,34 @@ impl TopicPurge {
         if let Err(e) = chronik_storage::txn_state::remove_topic(self.store.as_ref(), topic).await {
             warn!("Deleted topic {}: could not remove its transaction state: {}", topic, e);
         }
-        let partitions =
-            match chronik_storage::archive::archived_partitions(self.store.as_ref(), self.index.as_ref(), topic).await {
-                Ok(partitions) => partitions,
-                Err(e) => {
-                    warn!("Deleted topic {}: cannot list its archive to remove it: {}", topic, e);
-                    return 0;
-                }
-            };
+        // Until the archive is gone: the topic's name is held while this runs
+        // (`topic_purges`), and a topic created again under it must not start
+        // on top of the old archive. Up to v2.23.11 a store that failed to
+        // list returned early, leaving the archive and the cached archive end
+        // the new topic's first offsets were taken from.
+        let partitions = until_done(topic, "list its archive", || {
+            chronik_storage::archive::archived_partitions(self.store.as_ref(), self.index.as_ref(), topic)
+        })
+        .await;
         let mut removed = 0usize;
         for partition in &partitions {
-            // The indexer holds this while it archives; without it a pass in
-            // flight re-archives what this removes.
-            let lock = self.wal_manager.archive_lock(topic, *partition);
-            let _archiving = lock.lock().await;
-            match chronik_storage::archive::truncate_archive(
-                self.store.as_ref(),
-                self.index.as_ref(),
-                self.metadata.as_ref(),
-                topic,
-                *partition,
-                0,
-            )
-            .await
-            {
-                Ok(cut) => removed += cut.removed,
-                Err(e) => warn!("Deleted topic {}: could not remove the archive of partition {}: {}", topic, partition, e),
-            }
+            let cut = until_done(topic, &format!("remove the archive of partition {partition}"), || async {
+                // The indexer holds this while it archives; without it a
+                // pass in flight re-archives what this removes.
+                let lock = self.wal_manager.archive_lock(topic, *partition);
+                let _archiving = lock.lock().await;
+                chronik_storage::archive::truncate_archive(
+                    self.store.as_ref(),
+                    self.index.as_ref(),
+                    self.metadata.as_ref(),
+                    topic,
+                    *partition,
+                    0,
+                )
+                .await
+            })
+            .await;
+            removed += cut.removed;
         }
         // What readers cached of the old topic while this ran (an archive's
         // end is cached for seconds): a topic created again under the name
@@ -356,6 +394,25 @@ pub fn start_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step of a purge that fails is tried again, waiting longer each time
+    /// up to 30 s, until it succeeds; it is never given up on.
+    #[tokio::test]
+    async fn a_failed_purge_step_is_tried_again_until_it_succeeds() {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let got = retrying("t", "list its archive", ms(10), ms(300), || {
+            let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { if n < 7 { Err(format!("store down ({n})")) } else { Ok(vec![0, 3]) } }
+        })
+        .await;
+        assert_eq!(got, vec![0, 3]);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 8);
+        // 10 + 20 + 40 + 80 + 160 + 300 + 300 ms.
+        let waited = started.elapsed();
+        assert!(waited >= ms(910) && waited < ms(2000), "waited {waited:?}");
+    }
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
