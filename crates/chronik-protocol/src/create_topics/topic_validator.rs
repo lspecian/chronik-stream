@@ -201,7 +201,7 @@ impl TopicValidator {
     /// - vector.batch_size: positive integer (1-2048)
     /// - vector.quantization: "f32" | "f16" | "int8" | "binary"
     /// - vector.active_model: model ID string
-    /// - vector.index.type: "hnsw" | "flat"
+    /// - vector.index.type: "hnsw" (the only index built)
     /// - vector.index.m: positive integer (HNSW M parameter, default 16)
     /// - vector.index.ef_construction: positive integer (default 200)
     /// - vector.index.ef_search: positive integer (default 50)
@@ -277,8 +277,9 @@ impl TopicValidator {
                     }
                 }
                 "vector.index.type" => {
-                    if !["hnsw", "flat"].contains(&value.as_str()) {
-                        error!("Invalid vector.index.type value: {} (expected hnsw/flat)", value);
+                    // The only index built (`flat` was accepted and built as HNSW).
+                    if value != "hnsw" {
+                        error!("Invalid vector.index.type value: {} (expected hnsw)", value);
                         return Err(error_codes::INVALID_CONFIG);
                     }
                 }
@@ -686,11 +687,12 @@ mod tests {
 
     #[test]
     fn test_vector_index_type_valid() {
-        for idx_type in &["hnsw", "flat"] {
-            let mut configs = HashMap::new();
-            configs.insert("vector.index.type".to_string(), idx_type.to_string());
-            assert!(TopicValidator::validate_configs(&configs, 1).is_ok());
-        }
+        let mut configs = HashMap::new();
+        configs.insert("vector.index.type".to_string(), "hnsw".to_string());
+        assert!(TopicValidator::validate_configs(&configs, 1).is_ok());
+        // No flat index exists: refused rather than built as HNSW.
+        configs.insert("vector.index.type".to_string(), "flat".to_string());
+        assert!(TopicValidator::validate_configs(&configs, 1).is_err());
     }
 
     #[test]

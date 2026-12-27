@@ -937,7 +937,7 @@ curl http://localhost:6092/_vector/topics
 | `vector.embedding.provider` | `openai`, `external` | `openai` | Embedding provider |
 | `vector.embedding.model` | model name | `text-embedding-3-small` | Model to use |
 | `vector.field` | `value`, `key`, `$.json.path` | `value` | Field to embed |
-| `vector.index.metric` | `cosine`, `euclidean`, `dot` | `cosine` | Distance metric |
+| `vector.index.metric` | `cosine`, `euclidean`, `dot` | `cosine` | Distance metric (fresh and indexed vectors alike; `vector.hnsw.metric` also read) |
 
 **See [docs/VECTOR_SEARCH_GUIDE.md](docs/VECTOR_SEARCH_GUIDE.md) for full documentation.**
 

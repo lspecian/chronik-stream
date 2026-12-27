@@ -2579,7 +2579,7 @@ mod tests {
     /// next, which are not embedded while the index holds the offset.
     #[tokio::test]
     async fn a_divergent_tail_takes_its_vectors_with_it() {
-        use chronik_columnar::hot_vector_index::{HotDistanceMetric, HotVectorConfig, HotVectorIndex};
+        use chronik_columnar::hot_vector_index::{HotVectorConfig, HotVectorIndex};
         use chronik_columnar::{HnswIndexConfig, VectorEntry, VectorIndexConfig, VectorIndexManager};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2595,7 +2595,6 @@ mod tests {
         let hot = Arc::new(HotVectorIndex::new(HotVectorConfig {
             max_vectors_per_partition: 1000,
             hard_max_vectors_per_partition: 10_000,
-            metric: HotDistanceMetric::Cosine,
         }));
         for p in [partition, 1] {
             let entries = (0..100)

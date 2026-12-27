@@ -32,6 +32,16 @@ pub enum HotDistanceMetric {
     DotProduct,
 }
 
+impl From<crate::vector_index::DistanceMetric> for HotDistanceMetric {
+    fn from(metric: crate::vector_index::DistanceMetric) -> Self {
+        match metric {
+            crate::vector_index::DistanceMetric::Euclidean => Self::Euclidean,
+            crate::vector_index::DistanceMetric::Cosine => Self::Cosine,
+            crate::vector_index::DistanceMetric::DotProduct => Self::DotProduct,
+        }
+    }
+}
+
 impl HotDistanceMetric {
     #[inline]
     fn score(self, a: &[f32], b: &[f32]) -> f32 {
@@ -85,8 +95,6 @@ pub struct HotVectorConfig {
     /// until the indexer embeds them. Nothing else drops a vector the
     /// indexer's index does not hold.
     pub hard_max_vectors_per_partition: usize,
-    /// Distance metric used by queries.
-    pub metric: HotDistanceMetric,
 }
 
 impl Default for HotVectorConfig {
@@ -94,7 +102,6 @@ impl Default for HotVectorConfig {
         Self {
             max_vectors_per_partition: 50_000,
             hard_max_vectors_per_partition: 500_000,
-            metric: HotDistanceMetric::Cosine,
         }
     }
 }
@@ -185,7 +192,7 @@ impl HotVectorPartition {
 
     /// Brute-force top-k search. At 50K vectors × 1536 dims this is ~10ms on
     /// a modern CPU — fine for the hot path's latency budget.
-    fn search(&self, query: &[f32], k: usize) -> Result<Vec<HotVectorHit>> {
+    fn search(&self, query: &[f32], k: usize, metric: HotDistanceMetric) -> Result<Vec<HotVectorHit>> {
         if let Some(dims) = self.dimensions.filter(|d| *d != query.len()) {
             return Err(anyhow!(
                 "query dim mismatch for {}-{}: expected {}, got {}",
@@ -198,7 +205,6 @@ impl HotVectorPartition {
         if k == 0 || self.vectors.is_empty() {
             return Ok(Vec::new());
         }
-        let metric = self.config.metric;
 
         // Keep a top-k heap by distance (min-distance == best).
         let mut hits: Vec<HotVectorHit> = self
@@ -473,6 +479,7 @@ impl HotVectorIndex {
         partition: i32,
         query: &[f32],
         k: usize,
+        metric: HotDistanceMetric,
     ) -> Result<Vec<HotVectorHit>> {
         let Some(entry) = self.partitions.get(&(topic.to_string(), partition)) else {
             return Ok(Vec::new());
@@ -481,17 +488,20 @@ impl HotVectorIndex {
         drop(entry);
         let guard = part.read().await;
         let start = std::time::Instant::now();
-        let result = guard.search(query, k);
+        let result = guard.search(query, k, metric);
         chronik_monitoring::MetricsRecorder::record_hot_vector_search(start.elapsed());
         result
     }
 
-    /// Search every partition of a topic and return the merged top-k.
+    /// Search every partition of a topic and return the merged top-k, by
+    /// `metric`: the one the topic's indexed vectors are searched by, so hot
+    /// and indexed distances compare (see `VectorIndexManager::topic_metric`).
     pub async fn search_topic(
         &self,
         topic: &str,
         query: &[f32],
         k: usize,
+        metric: HotDistanceMetric,
     ) -> Result<Vec<HotVectorHit>> {
         let keys: Vec<(String, i32)> = self
             .partitions
@@ -501,7 +511,7 @@ impl HotVectorIndex {
             .collect();
         let mut all = Vec::new();
         for (t, p) in keys {
-            match self.search_partition(&t, p, query, k).await {
+            match self.search_partition(&t, p, query, k, metric).await {
                 Ok(mut hits) => all.append(&mut hits),
                 Err(e) => trace!(%t, p, "hot vector search_partition error: {}", e),
             }
@@ -602,7 +612,6 @@ mod tests {
         HotVectorConfig {
             max_vectors_per_partition: 100,
             hard_max_vectors_per_partition: 1000,
-            metric: HotDistanceMetric::Cosine,
         }
     }
 
@@ -619,7 +628,7 @@ mod tests {
 
         // Query close to offset 0.
         let hits = idx
-            .search_partition("t", 0, &v(&[1.0, 0.0, 0.0]), 2)
+            .search_partition("t", 0, &v(&[1.0, 0.0, 0.0]), 2, HotDistanceMetric::Cosine)
             .await
             .unwrap();
         assert_eq!(hits.len(), 2);
@@ -665,7 +674,6 @@ mod tests {
         let idx = HotVectorIndex::new(HotVectorConfig {
             max_vectors_per_partition: 5,
             hard_max_vectors_per_partition: 5,
-            metric: HotDistanceMetric::Cosine,
         });
         for i in 0..50 {
             idx.add_vector("t", 0, i, v(&[i as f32, 0.0]))
@@ -733,7 +741,7 @@ mod tests {
         idx.add_vector("t", 1, 0, v(&[0.99, 0.0])).await.unwrap();
         idx.add_vector("t", 2, 0, v(&[0.0, 1.0])).await.unwrap();
 
-        let hits = idx.search_topic("t", &v(&[1.0, 0.0]), 2).await.unwrap();
+        let hits = idx.search_topic("t", &v(&[1.0, 0.0]), 2, HotDistanceMetric::Cosine).await.unwrap();
         assert_eq!(hits.len(), 2);
         // The two closest should be partition 0 offset 0 and partition 1 offset 0.
         let parts: std::collections::HashSet<i32> = hits.iter().map(|h| h.partition).collect();
@@ -753,7 +761,7 @@ mod tests {
     async fn missing_partition_returns_empty() {
         let idx = HotVectorIndex::new(cfg());
         let hits = idx
-            .search_partition("nope", 0, &v(&[1.0, 0.0]), 5)
+            .search_partition("nope", 0, &v(&[1.0, 0.0]), 5, HotDistanceMetric::Cosine)
             .await
             .unwrap();
         assert!(hits.is_empty());
@@ -782,7 +790,7 @@ mod tests {
         assert_eq!(idx.vector_count("t", 1).await, 10, "other partitions untouched");
         assert!(idx.get_cached_vector("t", 0, 5).await.is_some());
         assert!(idx.get_cached_vector("t", 0, 6).await.is_none());
-        let hits = idx.search_partition("t", 0, &v(&[1.0, 9.0]), 10).await.unwrap();
+        let hits = idx.search_partition("t", 0, &v(&[1.0, 9.0]), 10, HotDistanceMetric::Cosine).await.unwrap();
         assert!(hits.iter().all(|h| h.offset < 6), "{:?}", hits.iter().map(|h| h.offset).collect::<Vec<_>>());
 
         // Handed over before the cut, embedded after it.
@@ -807,12 +815,12 @@ mod tests {
         let before = idx.cut_mark("t");
 
         idx.forget_topic("t");
-        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10).await.unwrap().is_empty());
+        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10, HotDistanceMetric::Cosine).await.unwrap().is_empty());
         assert!(idx.get_cached_vector("t", 1, 0).await.is_none());
         assert_eq!(idx.vector_count("t2", 0).await, 1, "other topics untouched");
 
         assert!(!idx.add_vector_since("t", 2, 1, v(&[1.0, 0.0]), before).await.unwrap());
-        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10).await.unwrap().is_empty());
+        assert!(idx.search_topic("t", &v(&[1.0, 0.0]), 10, HotDistanceMetric::Cosine).await.unwrap().is_empty());
         // The topic created again starts empty and takes its own records.
         assert!(idx.add_vector_since("t", 0, 0, v(&[0.0, 1.0]), idx.cut_mark("t")).await.unwrap());
         assert_eq!(idx.get_cached_vector("t", 0, 0).await, Some(v(&[0.0, 1.0])));

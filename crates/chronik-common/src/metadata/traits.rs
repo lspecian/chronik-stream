@@ -188,6 +188,8 @@ pub fn check_topic_config_value(name: &str, value: &str) -> std::result::Result<
         }
         // The only format written. `arrow` was accepted and written as Parquet.
         "columnar.format" => (!one_of(&["parquet"])).then_some("parquet"),
+        // The only index built. `flat` was accepted and built as HNSW.
+        "vector.index.type" => (!one_of(&["hnsw"])).then_some("hnsw"),
         "columnar.compression" => {
             (!one_of(&["zstd", "snappy", "lz4", "gzip", "none"])).then_some("zstd, snappy, lz4, gzip or none")
         }
@@ -1211,6 +1213,7 @@ mod topic_config_tests {
             ("columnar.statistics", "all"),
             ("columnar.partitioning", "weekly"),
             ("columnar.bloom_filter.columns", " ; "),
+            ("vector.index.type", "flat"),
         ] {
             let refused = c.set(name, value).unwrap_err();
             assert!(refused.contains(name), "{refused}");
@@ -1219,6 +1222,7 @@ mod topic_config_tests {
         for (name, value) in [
             ("columnar.enabled", "true"),
             ("columnar.format", "parquet"),
+            ("vector.index.type", "hnsw"),
             ("columnar.compression.level", "19"),
             ("columnar.bloom_filter.columns", "trace_id;span_id"),
             ("columnar.dictionary.columns", "service, level"),

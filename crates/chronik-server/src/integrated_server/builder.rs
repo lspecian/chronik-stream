@@ -863,7 +863,7 @@ impl IntegratedKafkaServerBuilder {
         Arc<std::sync::OnceLock<chronik_columnar::hot_vector_batcher::MicroBatcherHandle>>,
     )> {
         use chronik_columnar::hot_vector_index::{
-            HotDistanceMetric, HotVectorConfig, HotVectorIndex,
+            HotVectorConfig, HotVectorIndex,
         };
 
         let enabled = std::env::var("CHRONIK_HOT_VECTOR_ENABLED")
@@ -883,12 +883,9 @@ impl IntegratedKafkaServerBuilder {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(max_vectors.saturating_mul(10))
             .max(max_vectors);
-        // Metric is fixed to Cosine for Phase 2 first pass — matches OpenAI
-        // text-embedding-3-* and the default VectorIndexConfig.
         let config = HotVectorConfig {
             max_vectors_per_partition: max_vectors,
             hard_max_vectors_per_partition: hard_max_vectors,
-            metric: HotDistanceMetric::Cosine,
         };
         let idx = Arc::new(HotVectorIndex::new(config));
         // A partition holding as many vectors as the vector index lacks

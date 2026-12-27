@@ -269,6 +269,34 @@ pub(crate) async fn topic_embedder(
     state.embedding_provider.clone()
 }
 
+/// The metric to search a topic's hot vectors by: the one its indexed
+/// vectors are searched by on this node, so the two merge on one scale; for a
+/// topic with nothing indexed yet, the one its config names (cosine unless
+/// `vector.index.metric` says otherwise). Up to v2.23.11 hot vectors were
+/// always scored by cosine.
+pub(crate) async fn hot_metric(
+    state: &UnifiedApiState,
+    topic: &str,
+) -> chronik_columnar::hot_vector_index::HotDistanceMetric {
+    use chronik_columnar::hot_vector_index::HotDistanceMetric;
+    if let Some(manager) = &state.vector_index_manager {
+        if let Some(metric) = manager.topic_metric(topic).await {
+            return metric.into();
+        }
+    }
+    match state.metadata_store.get_topic(topic).await {
+        Ok(Some(meta)) => match chronik_embeddings::VectorSearchConfig::from_topic_config(&meta.config.config) {
+            Ok(c) => match c.hnsw.metric {
+                chronik_embeddings::config::DistanceMetric::Cosine => HotDistanceMetric::Cosine,
+                chronik_embeddings::config::DistanceMetric::Euclidean => HotDistanceMetric::Euclidean,
+                chronik_embeddings::config::DistanceMetric::InnerProduct => HotDistanceMetric::DotProduct,
+            },
+            Err(_) => HotDistanceMetric::Cosine,
+        },
+        _ => HotDistanceMetric::Cosine,
+    }
+}
+
 /// Search by text query endpoint
 pub async fn search(
     State(state): State<UnifiedApiState>,
@@ -352,7 +380,7 @@ pub async fn search(
             // holds the default model's vectors, so only a search of that
             // model reads it.
             if let (Some(hot_idx), Some(qvec)) = (&state.hot_vector_index, &query_vector) {
-                match hot_idx.search_topic(&topic, qvec, search_k).await {
+                match hot_idx.search_topic(&topic, qvec, search_k, hot_metric(&state, &topic).await).await {
                     Ok(hot_hits) if !hot_hits.is_empty() => {
                         results = merge_hot_cold_results(hot_hits, results, search_k);
                     }
@@ -931,7 +959,7 @@ pub async fn hybrid_search(
     // searched with the query vector the cold search used (default model
     // only: those are the vectors the hot index holds).
     if let (Some(hot_idx), Some(qvec)) = (&state.hot_vector_index, &query_vector) {
-        if let Ok(hot_hits) = hot_idx.search_topic(&topic, qvec, search_k).await {
+        if let Ok(hot_hits) = hot_idx.search_topic(&topic, qvec, search_k, hot_metric(&state, &topic).await).await {
             if !hot_hits.is_empty() {
                 vector_results = merge_hot_cold_results(hot_hits, vector_results, search_k);
             }
