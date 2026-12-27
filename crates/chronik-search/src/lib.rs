@@ -18,6 +18,7 @@ pub mod prefilter;
 pub mod topic_aggs;
 pub mod result_cache;
 pub mod term_patterns;
+pub mod json_any_path;
 pub mod warmup;
 #[cfg(test)]
 mod test_archives;

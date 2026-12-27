@@ -385,6 +385,12 @@ impl PatternList {
         Ok(Self { file, dictionary_terms, max_doc, sections })
     }
 
+    /// The prefix (path, end of path, string type) of every string path the
+    /// segment holds.
+    pub fn prefixes(&self) -> impl Iterator<Item = &[u8]> {
+        self.sections.iter().map(|s| s.prefix.as_slice())
+    }
+
     /// The section of the terms starting with `prefix`; `None` when the
     /// segment has no string term at that path.
     pub fn section(&self, prefix: &[u8]) -> Option<&SectionInfo> {

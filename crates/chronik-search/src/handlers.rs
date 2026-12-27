@@ -74,7 +74,8 @@ fn extract_simple_query_text(dsl: &QueryDsl) -> Option<String> {
                 .field_value
                 .keys()
                 .next()
-                .is_some_and(|f| matches!(f.as_str(), "value" | "_value" | "_all"))
+                // `_all` goes structured: it also searches the JSON fields (#297).
+                .is_some_and(|f| matches!(f.as_str(), "value" | "_value"))
                 // The simple path matches any word: an AND or
                 // minimum_should_match query goes structured.
                 && m.field_value.values().next().is_some_and(MatchOptions::is_any_word) =>
@@ -1979,7 +1980,7 @@ pub(crate) fn query_columns(
 }
 
 /// Analyze `text` with the tokenizer `field` is indexed with.
-fn analyzed_tokens(
+pub(crate) fn analyzed_tokens(
     index: &tantivy::Index,
     field: tantivy::schema::Field,
     text: &str,
@@ -2773,12 +2774,16 @@ pub(crate) fn build_tantivy_query(
                 return Ok(exact);
             }
 
-            // Handle _all meta-field: search across all TEXT and JSON fields
+            // `_all`: every text field, and every string path of the JSON
+            // field (`AnyJsonPathQuery`; the query parser looked a word up at
+            // the JSON field's empty path, where nothing is, #297).
+            let mut all_json = None;
             let fields = if field_name == "_all" {
+                all_json = schema.get_field(chronik_storage::json_index::JSON_FIELD).ok();
                 schema.fields()
                     .filter_map(|(field, entry)| {
                         match entry.field_type() {
-                            FieldType::Str(_) | FieldType::JsonObject(_) => Some(field),
+                            FieldType::Str(_) => Some(field),
                             _ => None,
                         }
                     })
@@ -2796,7 +2801,7 @@ pub(crate) fn build_tantivy_query(
                 }
             };
 
-            if fields.is_empty() {
+            if fields.is_empty() && all_json.is_none() {
                 return Ok(Box::new(AllQuery));
             }
 
@@ -2830,16 +2835,31 @@ pub(crate) fn build_tantivy_query(
             }
 
             let query_parser = QueryParser::for_index(idx, fields.clone());
+            // One word: in the text fields, or (`_all`) at any JSON path.
+            let word_query = |word: &str| -> Result<Box<dyn TantivyQuery>> {
+                let text: Option<Box<dyn TantivyQuery>> = if fields.is_empty() {
+                    None
+                } else {
+                    Some(query_parser.parse_query(word).map_err(|e| Error::InvalidInput(format!("Invalid query: {}", e)))?)
+                };
+                let Some(json) = all_json else {
+                    return Ok(text.unwrap_or_else(|| Box::new(tantivy::query::EmptyQuery)));
+                };
+                let tokens = analyzed_tokens(idx, json, word)?;
+                let mut either: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
+                either.extend(text.map(|q| (Occur::Should, q)));
+                either.push((Occur::Should, Box::new(crate::json_any_path::AnyJsonPathQuery::new(json, tokens))));
+                Ok(Box::new(BooleanQuery::new(either)))
+            };
             let query: Box<dyn TantivyQuery> = if words.len() <= 1 {
-                query_parser.parse_query(&query_text)
-                    .map_err(|e| Error::InvalidInput(format!("Invalid query: {}", e)))?
+                word_query(&query_text)?
             } else {
                 // One sub-query per word, skipping stop words, combined as
                 // the operator / minimum_should_match asks.
                 let mut sub_queries: Vec<Box<dyn TantivyQuery>> = Vec::new();
                 for word in &words {
                     if chronik_storage::text_analysis::has_tokens(word) {
-                        if let Ok(sub_q) = query_parser.parse_query(word) {
+                        if let Ok(sub_q) = word_query(word) {
                             sub_queries.push(sub_q);
                         }
                     }

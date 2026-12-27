@@ -99,10 +99,16 @@ impl SchemaFields {
 
 /// Index a JSON-object record value into the segment's JSON field; anything
 /// else (non-JSON, arrays, scalars) is left to the `value` text field.
-/// Returns whether it was a JSON object.
-fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8]) -> bool {
+/// Returns whether it was a JSON object; with `text`, its values (not its
+/// keys) are written there for the `value` text field ([`json_value_text`]).
+fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8], text: Option<&mut String>) -> bool {
     match crate::json_index::json_object(value) {
         Some(object) => {
+            if let Some(text) = text {
+                for v in object.values() {
+                    json_value_text(v, text);
+                }
+            }
             doc.add_object(
                 json_field,
                 object.into_iter().map(|(k, v)| (k, v.into())).collect(),
@@ -110,6 +116,30 @@ fn add_json_document(doc: &mut TantivyDocument, json_field: Field, value: &[u8])
             true
         }
         None => false,
+    }
+}
+
+/// The text a JSON value is searched by under `value`: its strings as they
+/// read (escapes decoded), numbers and booleans as written, one per line,
+/// nested values included, keys left out. Up to v2.23.11 `value` indexed the
+/// raw JSON text: a word after an escape (`"one\ntwo"` held the token
+/// `ntwo`, so every line of a stack trace after the first was missed by its
+/// first word) went unfound, and a key (`{"narwhal": 1}`) was a hit (#297).
+fn json_value_text(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    fn push(out: &mut String, s: &str) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    }
+    match value {
+        Value::String(s) => push(out, s),
+        Value::Number(n) => push(out, &n.to_string()),
+        Value::Bool(b) => push(out, if *b { "true" } else { "false" }),
+        Value::Null => {}
+        Value::Array(items) => items.iter().for_each(|v| json_value_text(v, out)),
+        Value::Object(map) => map.values().for_each(|v| json_value_text(v, out)),
     }
 }
 
@@ -137,8 +167,12 @@ pub fn archive_document(
     }
     if let Some(ref v) = record.value {
         doc.add_bytes(fields.value, v);
-        let json = add_json_document(&mut doc, fields.json, v);
-        if !json || value_text_for_json {
+        let mut text = String::new();
+        if add_json_document(&mut doc, fields.json, v, value_text_for_json.then_some(&mut text)) {
+            if value_text_for_json {
+                doc.add_text(fields.value_text, text);
+            }
+        } else {
             doc.add_text(fields.value_text, String::from_utf8_lossy(v));
         }
     }

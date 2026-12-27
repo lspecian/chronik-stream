@@ -17,24 +17,36 @@
 # (the same query made volatile, which the cache refuses), and within 60 s a
 # repeat must be served from the cache and be fast.
 #
-# Usage: sql_cache_fill_off_request.sh <binary> <label>
+# Mode "few" (#298): the same with a topic of a few large Parquet files (six
+# partitions, files merged), so a request has at most a handful of parts to
+# compute; up to v2.23.11 a request computed up to eight itself, and a
+# regexp count's second ask took 10 times its first. Its shapes add that
+# regexp count.
+#
+# Usage: sql_cache_fill_off_request.sh <binary> <label> [few]
 # Needs: KAFKA_HOME, kcat, jq.
 set -u
-BIN=${1:?binary under test}; LABEL=${2:?label}
+BIN=${1:?binary under test}; LABEL=${2:?label}; MODE=${3:-many}
 K="${KAFKA_HOME:?set KAFKA_HOME to a Kafka distribution}/bin"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
 for tool in jq kcat; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 77; }; done
 D=tests/cluster/data/cache-fill-$LABEL; LOG=tests/cluster/logs/cache-fill-$LABEL
-B=localhost:9092; T=fill-test; V=fill_test; PARTS=48; WAVE=100000; WAVES=3; N=$((WAVE * WAVES))
+B=localhost:9092; T=fill-test; V=fill_test; PARTS=48; WAVE=100000; WAVES=3
+MERGE="CHRONIK_COLUMNAR_MERGE=false"
+if [ "$MODE" = few ]; then
+  PARTS=6; WAVE=600000; WAVES=4
+  MERGE="CHRONIK_COLUMNAR_MERGE=true CHRONIK_COLUMNAR_MERGE_DELAY_SECS=5 CHRONIK_COLUMNAR_MERGE_INTERVAL_SECS=10 CHRONIK_COLUMNAR_MERGE_GRACE_SECS=1"
+fi
+N=$((WAVE * WAVES))
 fail=0
 ok() { echo "  ok   $1"; }
 bad() { echo "  FAIL $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D" "$(dirname "$LOG")"
-echo "=== $LABEL ($BIN)"
+echo "=== $LABEL ($BIN) mode $MODE"
 tests/cluster/stop.sh >/dev/null 2>&1
 . tests/cluster/ports_free.sh
-CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_WAL_ROTATION_SIZE=100KB CHRONIK_COLUMNAR_MERGE=false \
+env CHRONIK_ADVERTISED_ADDR=localhost CHRONIK_WAL_ROTATION_SIZE=100KB $MERGE \
   "$BIN" start --data-dir "$D/data" > "$LOG-server.log" 2>&1 &
 pid=$!
 stop() { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
@@ -58,7 +70,7 @@ metric() { curl -s -m 5 localhost:13092/metrics 2>/dev/null | awk -v m="$1" '$1 
 # Each wave is in Parquet before the next starts: one file per partition and wave.
 for w in $(seq $WAVES); do
   awk -v from=$(((w - 1) * WAVE)) -v n=$WAVE 'BEGIN { split("info warn error debug", lv, " "); for (o = from; o < from + n; o++)
-    printf "k%d\t{\"level\":\"%s\",\"service\":\"svc-%d\",\"latency\":%d}\n", o, lv[o % 4 + 1], o % 7, (o * 37) % 1000 }' \
+    printf "k%d\t{\"level\":\"%s\",\"service\":\"svc-%d\",\"latency\":%d,\"msg\":\"request %d from host-%d took %d ms with status %s\"}\n", o, lv[o % 4 + 1], o % 7, (o * 37) % 1000, o, o % 97, (o * 37) % 1000, (o % 13 == 0 ? "timeout" : "ok") }' \
     | kcat -P -b $B -t $T -K '\t' -X acks=all 2>/dev/null
   for _ in $(seq 120); do
     c=$(ask "SELECT COUNT(*) AS c FROM ${V}_cold WHERE random() >= 0" | jq -R -r 'split(" ")[1] | fromjson | .[0].c // 0' 2>/dev/null)
@@ -67,8 +79,14 @@ for w in $(seq $WAVES); do
 done
 [ "${c:-0}" = $N ] && ok "all $N records are in Parquet" || bad "$c of $N records are in Parquet"
 files=$(find "$D/data" -name '*.parquet' | wc -l)
-echo "  $c of $N records in $files Parquet files"
-[ "$files" -ge 100 ] && ok "enough Parquet files to mean something" || bad "only $files Parquet files"
+if [ "$MODE" = few ]; then
+  for _ in $(seq 90); do files=$(find "$D/data" -name '*.parquet' | wc -l); [ "$files" -le 8 ] && break; sleep 2; done
+  echo "  $c of $N records in $files Parquet files"
+  [ "$files" -le 8 ] && ok "few Parquet files ($files)" || bad "$files Parquet files, want at most 8"
+else
+  echo "  $c of $N records in $files Parquet files"
+  [ "$files" -ge 100 ] && ok "enough Parquet files to mean something" || bad "only $files Parquet files"
+fi
 sleep 5
 
 shapes() {
@@ -76,6 +94,9 @@ cat <<EOF
 SELECT service, COUNT(*) AS n, AVG(latency) AS a FROM ${V}_cold WHERE _timestamp > now() - INTERVAL '24 hours' GROUP BY service|SELECT service, COUNT(*) AS n, AVG(latency) AS a FROM ${V}_cold WHERE _timestamp > now() - INTERVAL '24 hours' AND random() >= 0 GROUP BY service
 SELECT level, COUNT(*) AS n FROM ${V}_cold GROUP BY level|SELECT level, COUNT(*) AS n FROM ${V}_cold WHERE random() >= 0 GROUP BY level
 SELECT COUNT(*) AS c, MAX(latency) AS mx FROM ${V}_cold|SELECT COUNT(*) AS c, MAX(latency) AS mx FROM ${V}_cold WHERE random() >= 0
+EOF
+[ "$MODE" = few ] && cat <<EOF
+SELECT COUNT(*) AS c FROM ${V}_cold WHERE regexp_like(CAST(msg AS VARCHAR), '(?i)\\btimeout\\b')|SELECT COUNT(*) AS c FROM ${V}_cold WHERE regexp_like(CAST(msg AS VARCHAR), '(?i)\\btimeout\\b') AND random() >= 0
 EOF
 }
 
@@ -88,6 +109,7 @@ while IFS='|' read -r q r; do
     read -r t got <<< "$(ask "$q")"
     times="$times $t"
     [ "$got" = "$want" ] || bad "shape $n ask $i: got $(head -c 120 <<< "$got"), want $(head -c 120 <<< "$want")"
+    case "$got" in \{*) bad "shape $n ask $i failed: $(head -c 160 <<< "$got")";; esac
     ms=$(awk -v t="$t" 'BEGIN { printf "%d", t * 1000 }')
     [ $i = 1 ] && first=$((first + ms)); [ $i = 2 ] && second=$((second + ms))
   done
