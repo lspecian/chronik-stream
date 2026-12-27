@@ -1906,8 +1906,11 @@ impl GroupCommitWal {
             created_at.elapsed()
         };
 
-        let should_seal = current_size >= config.rotation_size_bytes
-            || segment_age.as_secs() >= config.rotation_age_secs;
+        // Also once its records would be more, decoded, than the indexer
+        // should hold of one segment (`expansion`, #275).
+        let by_size = current_size >= config.rotation_size_bytes
+            || crate::expansion::due(&queue.topic, current_size);
+        let should_seal = by_size || segment_age.as_secs() >= config.rotation_age_secs;
 
         if !should_seal {
             return Ok(());
@@ -1951,14 +1954,19 @@ impl GroupCommitWal {
         );
 
         // Rotate to new segment
-        Self::rotate_to_new_segment(
+        let rotated = Self::rotate_to_new_segment(
             queue,
             &mut file,
             base_dir,
             #[cfg(all(target_os = "linux", feature = "async-io"))]
             io_uring_handle,
         )
-        .await
+        .await;
+        if by_size {
+            // Records keep coming: archive this one now.
+            crate::expansion::SEALED.notify_one();
+        }
+        rotated
     }
 
     /// Discard every record at or above `target_offset` from a partition's WAL.

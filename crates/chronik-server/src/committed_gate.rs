@@ -296,8 +296,18 @@ impl HotShadows {
         let topic_owned = topic.to_string();
         let metadata_store = Arc::clone(&self.metadata_store);
         let docs = HotDoc::of_batch(record);
-        // Queued until added: throttled topics count these as pending.
-        hot.note_queued(topic, partition, docs.len());
+        // Queued until added: throttled topics count these as pending. At
+        // the hot index's memory bound the batch is left to the archive.
+        if !hot.try_queue(topic, partition, &docs) {
+            drop(ticket);
+            let (records, last) = (docs.len() as u64, docs.last().map(HotDoc::offset).unwrap_or(-1));
+            tokio::spawn(async move {
+                if let Err(e) = hot.note_skipped(&topic_owned, partition, records, last).await {
+                    tracing::debug!(topic = %topic_owned, partition, "hot_text_index note_skipped failed: {}", e);
+                }
+            });
+            return;
+        }
         tokio::spawn(async move {
             // HP-3 Item 1: per-topic hot opt-out. Already gated on
             // is_topic_searchable at the call site; this is the extra check
@@ -315,7 +325,7 @@ impl HotShadows {
                 ticket.add(docs).await;
             } else {
                 drop(ticket);
-                hot.note_added(&topic_owned, partition, docs.len());
+                hot.note_done(&topic_owned, partition, &docs);
             }
         });
     }

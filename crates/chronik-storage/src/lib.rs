@@ -35,6 +35,8 @@ pub mod reindex;
 pub mod archive_health;
 pub mod scratch;
 pub mod build_memory;
+pub mod indexer_memory;
+pub mod memory_pressure;
 // v2.2.7 Phase 5: Deleted metadata_wal_adapter.rs (old WAL adapter, replaced by Raft)
 
 pub use canonical_record::{

@@ -126,6 +126,20 @@ fn hot_order(a: &HotHit, b: &HotHit, sort: Option<&SortSpec>) -> std::cmp::Order
     }
 }
 
+/// What the records of `docs` (documents of one batch, as
+/// [`HotDoc::of_batch`] makes them) take in memory.
+fn docs_bytes(docs: &[HotDoc]) -> u64 {
+    let Some(first) = docs.first() else { return 0 };
+    let size = |r: &chronik_storage::canonical_record::CanonicalRecordEntry| {
+        64 + r.key.as_ref().map_or(0, |k| k.len() as u64) + r.value.as_ref().map_or(0, |v| v.len() as u64)
+    };
+    if docs.len() == first.batch.records.len() && docs.iter().all(|d| Arc::ptr_eq(&d.batch, &first.batch)) {
+        first.batch.records.iter().map(size).sum()
+    } else {
+        docs.iter().map(|d| size(&d.batch.records[d.index])).sum()
+    }
+}
+
 /// Configuration for the hot text index.
 #[derive(Debug, Clone)]
 pub struct HotTextConfig {
@@ -164,6 +178,13 @@ pub struct HotTextConfig {
     /// Segments merge only while they hold fewer documents than this
     /// (`CHRONIK_HOT_TEXT_MERGE_MAX_DOCS`; 0 never merges). See `hot_merge_policy`.
     pub merge_max_docs: usize,
+    /// Memory bound of the whole hot index, every partition together
+    /// (`CHRONIK_HOT_TEXT_MAX_BYTES`, default an eighth of the memory the
+    /// process may use; 0: none). At it an add indexes nothing, as at a
+    /// partition's hard cap: the archive covers those records. The document
+    /// caps alone let 3 partitions take 1.4 GB, more with more partitions
+    /// or larger records (#274).
+    pub max_bytes: u64,
 }
 
 impl HotTextConfig {
@@ -171,6 +192,12 @@ impl HotTextConfig {
     /// is kept until its archive is written (up to about a minute of ingest).
     pub fn default_hard_max(max_docs_per_partition: usize) -> usize {
         max_docs_per_partition.saturating_mul(10)
+    }
+
+    /// The memory bound when none is configured: an eighth of the memory
+    /// the process may use.
+    pub fn default_max_bytes() -> u64 {
+        chronik_storage::build_memory::memory_limit().map_or(0, |m| m / 8)
     }
 }
 
@@ -202,6 +229,7 @@ impl Default for HotTextConfig {
             busy_docs_per_tick: 500,
             commit_interval_ms: 100,
             merge_max_docs: 10_000,
+            max_bytes: Self::default_max_bytes(),
         }
     }
 }
@@ -897,6 +925,8 @@ pub struct HotTextIndex {
     /// Records handed to the hot index by produce and not yet added (the
     /// hand-off is asynchronous, and under a burst it queues).
     queued: DashMap<(String, i32), usize>,
+    /// Bytes of those records, every partition together (see `try_queue`).
+    queued_bytes: std::sync::atomic::AtomicU64,
     /// Records of throttled topics admitted by produce and not yet handed
     /// over (see `try_reserve`).
     reserved: DashMap<(String, i32), usize>,
@@ -1022,7 +1052,7 @@ impl HotTextIndex {
                 if let Err(e) = self.add_batch(topic, partition, &docs).await {
                     trace!(topic, partition, "hot_text_index add_batch failed: {}", e);
                 }
-                self.note_added(topic, partition, docs.len());
+                self.note_done(topic, partition, &docs);
             }
         }
     }
@@ -1040,6 +1070,7 @@ impl HotTextIndex {
             unarchived_warned_at: std::sync::atomic::AtomicU64::new(0),
             held: DashMap::new(),
             queued: DashMap::new(),
+            queued_bytes: std::sync::atomic::AtomicU64::new(0),
             reserved: DashMap::new(),
             orders: DashMap::new(),
             hidden: DashMap::new(),
@@ -1269,6 +1300,57 @@ impl HotTextIndex {
         *self.queued.entry((topic.to_string(), partition)).or_insert(0) += n;
     }
 
+    /// Queue `docs` (one batch) for adding, unless the hot index is at its
+    /// memory bound (`max_bytes`), the records already queued take a quarter
+    /// of it, or the process is short of memory
+    /// (`chronik_storage::memory_pressure`): then `false`, and the batch is left to the archive, as
+    /// records an add leaves out at a partition's hard cap are. Produce hands
+    /// batches over faster than a burst can be indexed, and every one waited
+    /// in memory: 4 GB of them when a broker under an 8 GB limit was killed
+    /// (#274). One batch is always taken when nothing is queued. Pair with
+    /// [`Self::note_done`].
+    pub fn try_queue(&self, topic: &str, partition: i32, docs: &[HotDoc]) -> bool {
+        use std::sync::atomic::Ordering;
+        let bytes = docs_bytes(docs);
+        let max = self.config.max_bytes;
+        if max > 0 && chronik_storage::memory_pressure::high() {
+            return false;
+        }
+        if max > 0 {
+            if chronik_monitoring::heap::part_bytes(chronik_monitoring::heap::Part::HotText) >= max {
+                return false;
+            }
+            let budget = max / 4;
+            let mut queued = self.queued_bytes.load(Ordering::Acquire);
+            loop {
+                if queued > 0 && queued.saturating_add(bytes) > budget {
+                    return false;
+                }
+                match self.queued_bytes.compare_exchange_weak(queued, queued + bytes, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(now) => queued = now,
+                }
+            }
+        } else {
+            self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
+        self.note_queued(topic, partition, docs.len());
+        true
+    }
+
+    /// Queued `docs` were added, or given up: see [`Self::try_queue`].
+    pub fn note_done(&self, topic: &str, partition: i32, docs: &[HotDoc]) {
+        use std::sync::atomic::Ordering;
+        let bytes = docs_bytes(docs);
+        let _ = self.queued_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |q| Some(q.saturating_sub(bytes)));
+        self.note_added(topic, partition, docs.len());
+    }
+
+    /// Bytes of records queued for adding, every partition together.
+    pub fn queued_bytes(&self) -> u64 {
+        self.queued_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// See [`Self::note_queued`].
     pub fn note_added(&self, topic: &str, partition: i32, n: usize) {
         if let Some(mut v) = self.queued.get_mut(&(topic.to_string(), partition)) {
@@ -1310,7 +1392,9 @@ impl HotTextIndex {
         // and then thrown away, and that CPU was the archiver's. Index what
         // fits, oldest first so the hot range stays contiguous; the archive
         // covers the rest.
-        let room = self.config.hard_max_docs_per_partition.saturating_sub(guard.doc_count);
+        let full = self.config.max_bytes > 0
+            && chronik_monitoring::heap::part_bytes(chronik_monitoring::heap::Part::HotText) >= self.config.max_bytes;
+        let room = if full { 0 } else { self.config.hard_max_docs_per_partition.saturating_sub(guard.doc_count) };
         let docs = if docs.len() > room {
             chronik_monitoring::MetricsRecorder::record_hot_text_skipped_full((docs.len() - room) as u64);
             let last = docs.iter().map(HotDoc::offset).max();
