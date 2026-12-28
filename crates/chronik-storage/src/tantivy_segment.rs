@@ -329,7 +329,7 @@ impl TantivySegmentWriter {
     }
 
     /// Whether a JSON-object value is also indexed as one text under `value`
-    /// (`TopicConfig::is_value_text_indexed`; default on). Off, it is indexed
+    /// (`TopicConfig::is_value_text_indexed`; default off). Off, it is indexed
     /// by its fields only.
     pub fn set_value_text_for_json(&mut self, on: bool) {
         self.value_text_for_json = on;
@@ -421,7 +421,7 @@ impl TantivySegmentWriter {
             compression: CompressionType::None,
         };
 
-        Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: true, single_segment: false, _count_guard: WriterCountGuard })
+        Ok(Self { index, writer, schema_fields, metadata, build, value_text_for_json: false, single_segment: false, _count_guard: WriterCountGuard })
     }
 
     pub fn write_batch(&mut self, canonical: &CanonicalRecord) -> Result<()> {

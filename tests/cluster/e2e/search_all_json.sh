@@ -9,8 +9,12 @@
 # stack trace), and a key matched. With `searchable.value.index=false` `_all`
 # found nothing at all.
 #
-# One node, two searchable topics of one partition, value index on and off,
-# the issue's three records each. Every query is counted (size 0, exact
+# The value text is off unless a topic sets it (#274; on up to v2.23.11):
+# a topic that sets nothing finds JSON records by field and `_all`, not by
+# `value`.
+#
+# One node, three searchable topics of one partition, value index on, off and
+# not set, the issue's three records each. Every query is counted (size 0, exact
 # total) and paged (size 10), while the records are in the hot index, once
 # they are archived, and after a restart with the hot index off.
 #
@@ -23,7 +27,7 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
 command -v kcat >/dev/null || { echo "SKIP: kcat not installed"; exit 77; }
 D=tests/cluster/data/all-json-$LABEL; LOG=tests/cluster/logs/all-json-$LABEL
-B=localhost:9092; ON=alljson-on; OFF=alljson-off
+B=localhost:9092; ON=alljson-on; OFF=alljson-off; DEF=alljson-default
 fail=0
 expect() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 rm -rf "$D"; mkdir -p "$D" "$(dirname "$LOG")"
@@ -41,13 +45,14 @@ stop() { [ -n "$pid" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; };
 trap stop EXIT
 start || { echo "FAIL: server did not start"; exit 1; }
 
-for t in $ON $OFF; do
+for t in $ON $OFF $DEF; do
   $K/kafka-topics.sh --bootstrap-server $B --create --topic $t --partitions 1 --replication-factor 1 >/dev/null 2>&1
 done
 $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $ON --add-config searchable=true,searchable.value.index=true >/dev/null 2>&1
 $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $OFF --add-config searchable=true,searchable.value.index=false >/dev/null 2>&1
+$K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name $DEF --add-config searchable=true >/dev/null 2>&1
 sleep 3
-for t in $ON $OFF; do
+for t in $ON $OFF $DEF; do
   printf '%s\n' \
     '{"msg": "plain words here", "attrs": {"note": "zebracorn seen"}}' \
     '{"msg": "line one\nquokkafin second line", "attrs": {}}' \
@@ -81,6 +86,10 @@ $OFF|{"match":{"_all":"quokkafin"}}|1
 $OFF|{"match":{"_all":"narwhalex"}}|0
 $OFF|{"match":{"_all":{"query":"line plain","operator":"and"}}}|0
 $OFF|{"match":{"_all":"plain nothing"}}|2
+$DEF|{"match":{"msg":"quokkafin"}}|1
+$DEF|{"match":{"_all":"quokkafin"}}|1
+$DEF|{"match":{"value":"quokkafin"}}|0
+$DEF|{"match":{"_all":"zebracorn"}}|1
 EOF
 }
 round() {
@@ -91,12 +100,12 @@ round() {
   done < <(cases)
 }
 
-for _ in $(seq 30); do [ "$(count $OFF '{"match_all":{}}')" = 3 ] && [ "$(count $ON '{"match_all":{}}')" = 3 ] && break; sleep 1; done
+for _ in $(seq 30); do [ "$(count $OFF '{"match_all":{}}')" = 3 ] && [ "$(count $ON '{"match_all":{}}')" = 3 ] && [ "$(count $DEF '{"match_all":{}}')" = 3 ] && break; sleep 1; done
 round "hot"
 
 archives() { find "$D/data" -path "*alljson*" \( -name '*.tar' -o -name '*.tar.gz' \) 2>/dev/null | wc -l; }
-for _ in $(seq 90); do [ "$(archives)" -ge 2 ] && break; sleep 2; done
-expect "both topics archived" "$([ "$(archives)" -ge 2 ] && echo yes || echo no)" yes
+for _ in $(seq 90); do [ "$(archives)" -ge 3 ] && break; sleep 2; done
+expect "all three topics archived" "$([ "$(archives)" -ge 3 ] && echo yes || echo no)" yes
 sleep 5
 round "archived, hot index on"
 

@@ -914,9 +914,9 @@ pub struct HotTextIndex {
     /// partition entries so it survives an idle partition being reaped. Only
     /// offsets at or below it may be trimmed.
     archived: DashMap<(String, i32), i64>,
-    /// Topics with `searchable.value.index=false`: their JSON-object values are
-    /// indexed by field only (`set_value_text_indexed`).
-    value_text_off: DashMap<String, ()>,
+    /// Topics with `searchable.value.index=true`: their JSON-object values are
+    /// also indexed as one text under `value` (`set_value_text_indexed`).
+    value_text_on: DashMap<String, ()>,
     /// When the last "evicted before archived" warning was logged (unix s).
     unarchived_warned_at: std::sync::atomic::AtomicU64,
     /// Docs each partition held at its last commit, readable without the
@@ -1066,7 +1066,7 @@ impl HotTextIndex {
             live_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             burst_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             archived: DashMap::new(),
-            value_text_off: DashMap::new(),
+            value_text_on: DashMap::new(),
             unarchived_warned_at: std::sync::atomic::AtomicU64::new(0),
             held: DashMap::new(),
             queued: DashMap::new(),
@@ -1359,13 +1359,13 @@ impl HotTextIndex {
     }
 
     /// The topic's `searchable.value.index`: whether its JSON-object values
-    /// are also indexed as one text under `value` (on unless set off). Applies
-    /// to records added from now on.
+    /// are also indexed as one text under `value` (off unless set on, as the
+    /// topic config). Applies to records added from now on.
     pub fn set_value_text_indexed(&self, topic: &str, on: bool) {
         if on {
-            self.value_text_off.remove(topic);
+            self.value_text_on.insert(topic.to_string(), ());
         } else {
-            self.value_text_off.insert(topic.to_string(), ());
+            self.value_text_on.remove(topic);
         }
     }
 
@@ -1407,7 +1407,7 @@ impl HotTextIndex {
         } else {
             docs
         };
-        let value_text = !self.value_text_off.contains_key(topic);
+        let value_text = self.value_text_on.contains_key(topic);
         guard.add_batch(docs, value_text)?;
         // Counted from here, not from the next commit (see pending_docs).
         self.held.insert((topic.to_string(), partition), guard.doc_count);
@@ -2072,17 +2072,19 @@ mod tests {
     /// `searchable.value.index=false`: a JSON-object value is indexed by its
     /// fields only, so a whole-text search no longer finds it while its field
     /// does, and its hit still carries the whole value; a value that is not a
-    /// JSON object is still found by text. Another topic keeps the default.
+    /// JSON object is still found by text. Another topic sets it on. A topic
+    /// never set is off, as the topic config is by default.
     #[tokio::test]
     async fn a_topic_can_index_json_values_by_field_only() {
         use tantivy::query::QueryParser;
         let idx = HotTextIndex::new(HotTextConfig::default());
-        idx.set_value_text_indexed("lean", false);
+        idx.set_value_text_indexed("full", true);
         let docs = vec![
             make_doc(0, r#"{"Body":"payment refused","n":1}"#),
             make_doc(1, "plain refused line"),
         ];
-        for topic in ["lean", "full"] {
+        idx.set_value_text_indexed("lean", false);
+        for topic in ["lean", "full", "unset"] {
             idx.add_batch(topic, 0, &docs).await.unwrap();
             idx.commit(topic, 0).await.unwrap();
         }
@@ -2094,6 +2096,7 @@ mod tests {
         let lean = text("lean").await;
         assert_eq!(lean.iter().map(|h| h.offset).collect::<Vec<_>>(), vec![1]);
         assert_eq!(text("full").await.len(), 2);
+        assert_eq!(text("unset").await.iter().map(|h| h.offset).collect::<Vec<_>>(), vec![1]);
 
         let by_field = idx
             .search_topic_structured(

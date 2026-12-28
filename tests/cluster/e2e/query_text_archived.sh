@@ -37,7 +37,7 @@ expect() {
 }
 api() { echo $((6091 + $1)); }
 search_count() { curl -s -m 30 -XPOST "localhost:$(api 1)/$T/_search" -H 'Content-Type: application/json' \
-  -d "{\"query\":{\"match\":{\"value\":\"$WORD\"}},\"size\":0,\"track_total_hits\":true}" | jq -r '.hits.total.value // 0'; }
+  -d "{\"query\":{\"match\":{\"_all\":\"$WORD\"}},\"size\":0,\"track_total_hits\":true}" | jq -r '.hits.total.value // 0'; }
 
 echo "=== $LABEL ($CHRONIK_BIN)"
 PORT=$MOCK_PORT DIMS=$DIMS "$MOCK" > "$DIR/logs/mock-embedder.log" 2>&1 &

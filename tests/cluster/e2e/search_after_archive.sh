@@ -53,7 +53,7 @@ expect() {
 # `marker`, record 43 (offset 42) holds it in `note`.
 make_topic() { # topic
   $K/kafka-topics.sh --bootstrap-server $B --create --topic "$1" --partitions 1 --replication-factor 3 >/dev/null 2>&1
-  $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name "$1" --add-config searchable=true >/dev/null 2>&1
+  $K/kafka-configs.sh --bootstrap-server $B --alter --entity-type topics --entity-name "$1" --add-config searchable=true,searchable.value.index=true >/dev/null 2>&1
   sleep 5
   seq 1 3000 | awk '{
       m = ($1 == 42) ? "quixoticbellwether" : "ordinary";
