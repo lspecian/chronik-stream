@@ -198,6 +198,8 @@ mod tests {
             original_v2_wire_format: None,
         };
         let mut w = TantivySegmentWriter::new_in_ram("t".into(), 0, 0).unwrap();
+        // With the `value` text, so `value` queries are filtered as well.
+        w.set_value_text_for_json(true);
         w.write_batch(&batch).unwrap();
         let index = w.commit().unwrap().0;
         let filter = TermFilter::build(&index).unwrap();

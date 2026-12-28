@@ -1122,14 +1122,14 @@ impl WalIndexer {
         Self::upload_archive(&self.config, &self.object_store, &tp, local.covering(covers), Some(key_suffix)).await
     }
 
-    /// The topic's `searchable.value.index` (on when the topic is unknown).
+    /// The topic's `searchable.value.index` (off when the topic is unknown, as by default).
     async fn value_text_indexed(&self, topic: &str) -> bool {
         self.metadata_store
             .get_topic(topic)
             .await
             .ok()
             .flatten()
-            .is_none_or(|t| t.config.is_value_text_indexed())
+            .is_some_and(|t| t.config.is_value_text_indexed())
     }
 
     /// Object store holding this node's cold Tantivy/Parquet segments. Exposed

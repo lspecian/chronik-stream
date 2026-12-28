@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`searchable.value.index` is off by default (#274).** A searchable topic's JSON records were indexed twice: by field, and again as one text under `value`. That text is a fifth of every archive and 22% of the CPU of loading a searchable topic (12M records at full speed: 1,936 and 1,795 → 1,460 and 1,432 CPU-seconds), and since #297 `_all` finds a word in any JSON field without it. A query naming `value` no longer finds a JSON record unless its topic sets `searchable.value.index=true`; records whose value is not a JSON object are still indexed under `value`, and `_all` finds both. `/_query` and hybrid vector search now match on `_all` (they matched on `value`). Applies to records indexed from now on: archives written before keep their `value` text until reindexed.
 - **Searchable topics index with about 14% less CPU (#274).** Every word of a record was looked up twice, once in the stop-word list and once in the stem cache, both with the default (SipHash) hasher: the cache cost more than the stemming it saved (8.8% of all broker CPU while loading a searchable topic, against 0.5% for stemming itself). Stop words and stems are now one cached lookup with a fast hash (`StopWordsAndStems`, `text_analysis.rs`), giving the same terms and positions as before; the hot index and archive builds both use it. 12M log, span and metric records into a searchable topic at full speed: 1,977 and 2,002 → 1,691 and 1,736 CPU-seconds (ABAB, dell-2).
 
 ### Fixed

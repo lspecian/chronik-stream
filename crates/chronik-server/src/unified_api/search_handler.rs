@@ -378,8 +378,9 @@ pub(crate) struct TextHit {
 }
 
 /// Full-text hits for `query` over a topic's records: the hot index and the
-/// archives, through the same search `/{topic}/_search` runs (a `match` on the
-/// record's value).
+/// archives, through the same search `/{topic}/_search` runs (a `match` on
+/// `_all`: the value text and every JSON field, so a JSON record is found
+/// whether or not its topic indexes the value text, `searchable.value.index`).
 ///
 /// `/_query` and hybrid search used to read only the hot index and the index
 /// layouts from before v2.20 (in-memory REST indexes and `{topic}-{partition}`
@@ -400,7 +401,7 @@ pub(crate) async fn text_hits(
         .clone()
         .ok_or_else(|| "text search is not enabled".to_string())?;
     let mut request: chronik_search::api::SearchRequest =
-        serde_json::from_value(serde_json::json!({ "query": { "match": { "value": query } }, "size": k }))
+        serde_json::from_value(serde_json::json!({ "query": { "match": { "_all": query } }, "size": k }))
             .map_err(|e| format!("building the text query: {e}"))?;
 
     let response = match (scope, state.query_router.clone()) {

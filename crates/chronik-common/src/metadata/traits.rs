@@ -335,16 +335,16 @@ impl TopicConfig {
     /// is indexed by its fields only, not a second time as one text under
     /// `value` (archives and the hot index). Its fields stay searchable by
     /// name (`Body`, `user.name`); a query on `value` no longer finds it, and
-    /// still finds records whose value is not a JSON object. On by default:
-    /// the whole-text index is a fifth of an archive and a large share of
-    /// the indexing CPU, for topics whose queries name their fields.
+    /// still finds records whose value is not a JSON object. Off unless set
+    /// `true` (on up to v2.23.11): the whole-text index is a fifth of an
+    /// archive and 22% of the CPU of loading a searchable topic, and `_all`
+    /// finds a word in any JSON field without it (#274, #297).
     ///
     /// Only consulted when `is_searchable()` is already true.
     pub fn is_value_text_indexed(&self) -> bool {
-        !self
-            .config
+        self.config
             .get("searchable.value.index")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
     /// Create a searchable topic config
@@ -1112,6 +1112,17 @@ mod topic_config_tests {
     use super::TopicConfig;
 
     const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+    /// The value text of JSON records is off unless a topic sets it on (#274).
+    #[test]
+    fn the_value_text_is_off_unless_set() {
+        let mut c = TopicConfig::default();
+        assert!(!c.is_value_text_indexed());
+        c.config.insert("searchable.value.index".into(), "true".into());
+        assert!(c.is_value_text_indexed());
+        c.config.insert("searchable.value.index".into(), "FALSE".into());
+        assert!(!c.is_value_text_indexed());
+    }
 
     #[test]
     fn a_config_left_out_or_deleted_returns_to_its_default() {

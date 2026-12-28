@@ -221,7 +221,7 @@ for msg in consumer:
 ```bash
 curl -s -X POST http://localhost:6092/orders/_search \
   -H 'Content-Type: application/json' \
-  -d '{"query": {"match": {"value": "refund"}}}'
+  -d '{"query": {"match": {"_all": "refund"}}}'
 ```
 
 Returns the two matching records, ranked by BM25. `_source.value` holds the record value as a string.
@@ -365,7 +365,7 @@ Instead of Kafka + Kafka Connect + Elasticsearch: records on a `searchable=true`
 # Full-text search on one topic (Elasticsearch-style query DSL)
 curl -X POST http://localhost:6092/support-tickets/_search \
   -H 'Content-Type: application/json' \
-  -d '{"query": {"match": {"value": "login timeout error"}}}'
+  -d '{"query": {"match": {"_all": "login timeout error"}}}'
 ```
 
 ### Semantic Retrieval
