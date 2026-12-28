@@ -1000,6 +1000,9 @@ mod tests {
                 original_v2_wire_format: None,
             };
             let mut w = TantivySegmentWriter::new("t".into(), 0, base).unwrap();
+            // With the `value` text (off by default), whose terms the merged
+            // archive's filter is checked for below.
+            w.set_value_text_for_json(true);
             w.write_batch(&batch).unwrap();
             let out = tempfile::tempdir().unwrap();
             let (path, _) = w.commit_and_serialize(out.path()).unwrap();

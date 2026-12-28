@@ -1262,6 +1262,8 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let mut w = TantivySegmentWriter::new_in_ram("t".into(), 0, 0).unwrap();
+        // With the `value` text (off by default): full text on `value` is checked below.
+        w.set_value_text_for_json(true);
         let mut batch = create_test_canonical_record(0, 50);
         for (i, r) in batch.records.iter_mut().enumerate() {
             r.value = Some(format!(r#"{{"n":{i},"Body":"payment refused for order {i}"}}"#).into_bytes());

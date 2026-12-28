@@ -325,6 +325,8 @@ mod tests {
     /// The WAL build of `[base, last]` and its metadata.
     fn wal_archive(batches: &[CanonicalRecord], base: i64, last: i64, out: &Path) -> (PathBuf, SegmentMetadata) {
         let mut w = TantivySegmentWriter::new_in_ram("t".into(), PARTITION, base).unwrap();
+        // As the hot index here (`archive_document(.., true)`): with the `value` text.
+        w.set_value_text_for_json(true);
         for c in batches {
             let mut c = c.clone();
             c.records.retain(|r| r.offset >= base && r.offset <= last);
